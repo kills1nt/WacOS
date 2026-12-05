@@ -1,15 +1,19 @@
 // Desenho comum do shell: Direct2D numa DIB de 32 bits (como o menu de contexto), acrílico,
 // fontes e os ícones próprios (pasta azul do Arquivos, lixeira).
 #include "shell.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
 #include "../comum/docicone.h"
+#include "../comum/semaforo.h"  // semaforo::Leopard(): a fonte do tema Mac OS X (issue #283)
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
+#include "../comum/gpu.h"
 #include <dwmapi.h>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <algorithm>
 #include <cmath>
@@ -32,9 +36,35 @@ bool ui::Init() {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw))) return false;
     if (shell::Setting(L"wacos_ui", L"1") != L"0") { for (auto f : { L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; } }  // Arke's type
+    // issue #283: no tema Mac OS X (Leopard) todo o texto é em Lucida (Grande no Mac; a Lucida Sans Unicode do Windows
+    // é o mesmo desenho), não a SF do macOS novo
+    else if (semaforo::Leopard() && HasFamily(L"Lucida Sans Unicode")) family = L"Lucida Sans Unicode";
     else for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; }
     if (!HasFamily(L"Segoe Fluent Icons")) iconFamily = L"Segoe MDL2 Assets";
     Log(L"fonte: %ls, ícones: %ls", family.c_str(), iconFamily.c_str());
+    // Fontes carregadas numa thread logo no começo: o DirectWrite abre o arquivo de cada fonte no primeiro texto
+    // desenhado com ela, e com o disco ocupado a 1ª abertura da Estante da Ilha (ícones) parou a interface 2,9 s
+    // (pilha de 22/11/2026 19:55, issue #32). A fábrica é compartilhada: o que esta thread carrega fica no cache.
+    std::thread([fam = family, ic = iconFamily] {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        DWORD t0 = GetTickCount();
+        for (const std::wstring& f : { fam, ic, std::wstring(L"SF Pro Display"), std::wstring(L"SF Pro Rounded"), std::wstring(L"Segoe UI") })
+            for (DWRITE_FONT_WEIGHT w : { DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_BOLD }) {
+                IDWriteTextFormat* tf = nullptr;
+                if (FAILED(cjk::Format(dw, f.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"", &tf)) || !tf) continue;
+                IDWriteTextLayout* tl = nullptr;
+                const wchar_t txt[] = L"Ag 0123 \xE7B8\xE8C8\xE73E\xE7C3";
+                if (SUCCEEDED(dw->CreateTextLayout(txt, (UINT32)wcslen(txt), tf, 400, 40, &tl)) && tl) {
+                    DWRITE_TEXT_METRICS m{}; tl->GetMetrics(&m);
+                    DWRITE_OVERHANG_METRICS o{}; tl->GetOverhangMetrics(&o);
+                    tl->Release();
+                }
+                tf->Release();
+                if (f == ic) break;  // ícones: um peso basta
+            }
+        Log(L"fontes: carregadas em %lu ms (fora da interface)", GetTickCount() - t0);
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    }).detach();
     return true;
 }
 
@@ -45,15 +75,38 @@ const arke::Look& ui::K() {
     return arke::Get(t == L"claro" ? 0 : t == L"escuro" ? 1 : -1);  // auto: Arke's own theme (or Windows' without Arke)
 }
 
+// Dark() roda a cada peça de vidro de cada quadro (~300 vezes por segundo). Lendo o Registro toda vez, a interface
+// parava quando ele demorava (RegOpenKeyEx: 1,1 s, pilha de 22/11/2026, 15:14). O Windows avisa quando a chave muda
+// (o aviso já está lá quando o RegSetValue volta): só então lê de novo.
+static bool TemaDoWindowsEscuro() {
+    static std::mutex mx;
+    static HKEY k;
+    static HANDLE mudou;
+    static std::atomic<bool> escuro{ false }, pronto{ false };
+    if (pronto && (!mudou || WaitForSingleObject(mudou, 0) != WAIT_OBJECT_0)) return escuro;
+    std::lock_guard<std::mutex> l(mx);
+    if (!k) {
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                          0, KEY_QUERY_VALUE | KEY_NOTIFY, &k) == ERROR_SUCCESS)
+            mudou = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        else k = nullptr;
+    }
+    if (k) {
+        if (mudou) RegNotifyChangeKeyValue(k, FALSE, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_THREAD_AGNOSTIC, mudou, TRUE);
+        DWORD v = 1, cb = sizeof(v);
+        RegGetValueW(k, nullptr, L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
+        escuro = v == 0;
+    }
+    pronto = true;
+    return escuro;
+}
+
 bool ui::Dark() {  // ajuste "tema": auto (segue o Windows), claro ou escuro
     std::wstring t = shell::Setting(L"tema", L"auto");
     if (t == L"claro") return false;
     if (t == L"escuro") return true;
     if (ArkeUI()) return K().dark;  // auto under the Arke design: the theme Arke shows
-    DWORD v = 1, cb = sizeof(v);
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
-    return v == 0;
+    return TemaDoWindowsEscuro();
 }
 
 float ui::Scale(HWND h) { return GetDpiForWindow(h) / 96.f; }
@@ -118,9 +171,13 @@ IDCompositionDevice* g_dcomp;
 
 ID2D1DeviceContext* ui::Gpu() {
     if (g_dc) return g_dc;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
+    // na placa que liga a tela (a do DWM), não no "padrão": em notebook com GPU híbrida o padrão pode ser a dedicada e cada
+    // quadro atravessava as duas placas (comum/gpu.h, issue #33)
+    bool naTela = false;
+    HRESULT hr = gpu::CriarNaTela(D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &g_d3d, nullptr, &naTela);
     if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &g_d3d, nullptr, nullptr);
     if (FAILED(hr)) { Log(L"erro: D3D11 0x%08X", (unsigned)hr); return nullptr; }
+    { wchar_t nome[128]; gpu::NomeDoAdaptador(g_d3d, nome, 128); Log(L"GPU: interface em %ls%ls", nome, naTela ? L" (a placa da tela)" : L" (padrão)"); }
     g_d3d->QueryInterface(IID_PPV_ARGS(&g_dxgi));
     // a captura de janelas (fotogpu.cpp) escreve quadros neste dispositivo de outras threads
     if (ID3D11Multithread* mt = nullptr; SUCCEEDED(g_d3d->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
@@ -255,6 +312,33 @@ void ui::GpuMotion(GpuSurface& s, float scale, float cx, float cy, float opacity
     g_dcomp->Commit();
 }
 
+// A curva vira trechos retos entre as amostras (a cada passoMs): o DWM toca sozinho, no ritmo da tela
+void ui::GpuMotionAnim(GpuSurface& s, float cx, float cy, const std::vector<float>& escala, const std::vector<float>& opac, float passoMs) {
+    if (!s.visual || !g_dcomp || escala.size() < 2 || opac.size() < 2) return;
+    float dt = std::max(passoMs, 1.f) / 1000.f;
+    auto curva = [&](const std::vector<float>& v) -> IDCompositionAnimation* {
+        IDCompositionAnimation* an = nullptr;
+        if (FAILED(g_dcomp->CreateAnimation(&an))) return nullptr;
+        for (size_t i = 0; i + 1 < v.size(); i++) an->AddCubic(i * dt, v[i], (v[i + 1] - v[i]) / dt, 0, 0);
+        an->End((v.size() - 1) * dt, v.back());
+        return an;
+    };
+    IDCompositionScaleTransform* st = nullptr;
+    if (SUCCEEDED(g_dcomp->CreateScaleTransform(&st))) {
+        st->SetCenterX(cx); st->SetCenterY(cy);
+        if (IDCompositionAnimation* a = curva(escala)) { st->SetScaleX(a); st->SetScaleY(a); a->Release(); }
+        s.visual->SetTransform(st);
+        st->Release();
+    }
+    IDCompositionEffectGroup* e = nullptr;
+    if (SUCCEEDED(g_dcomp->CreateEffectGroup(&e))) {
+        if (IDCompositionAnimation* a = curva(opac)) { e->SetOpacity(a); a->Release(); }
+        s.visual->SetEffect(e);
+        e->Release();
+    }
+    g_dcomp->Commit();
+}
+
 void ui::GpuOffset(GpuSurface& s, float x, float y) {
     if (!s.visual) return;
     s.visual->SetOffsetX(x);
@@ -287,6 +371,33 @@ void ui::GpuFree(GpuSurface& s) {
     if (s.target) s.target->Release();
     if (s.swap) s.swap->Release();
     s = GpuSurface{ s.hwnd };
+}
+
+// Painéis de tela cheia (Launchpad, Mission Control, Dashboard, Mesas) guardavam os dois buffers do tamanho da tela
+// depois de fechar: ~40 MB cada numa tela 3440x1440, para sempre. Com vídeo integrado isso sai da RAM do PC (8 GB no
+// issue #10). Escondido há 2 minutos, o buffer é solto; a próxima pintura (que esses painéis fazem antes de aparecer)
+// cria outro em poucos ms.
+namespace {
+struct Soltavel { ui::GpuSurface* s; ULONGLONG escondida; };
+std::vector<Soltavel> g_soltaveis;
+}
+void ui::GpuSoltarEscondida(GpuSurface& s) {
+    for (auto& x : g_soltaveis) if (x.s == &s) return;
+    g_soltaveis.push_back({ &s, 0 });
+    static UINT_PTR t = SetTimer(nullptr, 0, 20000, [](HWND, UINT, UINT_PTR, DWORD) {
+        ULONGLONG agora = GetTickCount64();
+        for (auto& x : g_soltaveis) {
+            if (!x.s->swap || !x.s->hwnd || IsWindowVisible(x.s->hwnd)) { x.escondida = 0; continue; }
+            if (!x.escondida) { x.escondida = agora; continue; }
+            if (agora - x.escondida < 120000) continue;
+            wchar_t c[64] = {}; GetClassNameW(x.s->hwnd, c, 64);
+            Log(L"GPU: %ls escondida há 2 min: buffers de %dx%d soltos (~%d MB)", c, x.s->w, x.s->h, (int)(2.0 * x.s->w * x.s->h * 4 / (1024 * 1024)));
+            GpuFree(*x.s);  // fica a hwnd; GpuBegin cria tudo de novo
+            if (g_dcomp) g_dcomp->Commit();
+            x.escondida = 0;
+        }
+    });
+    (void)t;
 }
 
 // Relógio de quadros: uma thread que espera a composição da tela (DwmFlush) e avisa a janela.
@@ -544,6 +655,20 @@ void ui::FrameAck(HWND hwnd, UINT msg) {
     for (auto* c : g_clocks) if (c->hwnd == hwnd && c->msg == msg) { c->acks = true; c->pending = false; return; }
 }
 
+// Um quadro por vez na fila, para todas as animações: o quadro saiu da fila = o relógio pode mandar o próximo. Sem
+// isso, a 174 Hz, um desenho de mais de 5,7 ms enchia a fila de quadros, e mensagem postada passa na frente do mouse e
+// do teclado: a animação e o resto da interface engasgavam juntos. É gancho da thread (vale também dentro dos laços de
+// menu e de arrastar).
+static LRESULT CALLBACK QuadroSaiu(int code, WPARAM w, LPARAM l) {
+    if (code >= 0 && w == PM_REMOVE && l) {
+        auto* m = (const MSG*)l;
+        if (m->message >= WM_USER)
+            for (auto* c : g_clocks)
+                if (c->hwnd == m->hwnd && c->msg == m->message) { c->pending = false; break; }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
 void ui::FrameClock(HWND hwnd, UINT msg, bool on) {
     for (auto* c : g_clocks)
         if (c->hwnd == hwnd && c->msg == msg) {
@@ -553,14 +678,35 @@ void ui::FrameClock(HWND hwnd, UINT msg, bool on) {
         }
     if (!on) return;
     auto* c = new Clock{ hwnd, msg, true, CreateEventW(nullptr, FALSE, FALSE, nullptr) };
+    {
+        static thread_local HHOOK gancho;
+        DWORD me = GetCurrentThreadId();
+        if (GetWindowThreadProcessId(hwnd, nullptr) == me) {
+            if (!gancho) gancho = SetWindowsHookExW(WH_GETMESSAGE, QuadroSaiu, nullptr, me);
+            c->acks = gancho != nullptr;
+        }
+    }
     g_clocks.push_back(c);
     std::thread([c] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         DWORD since = GetTickCount(); unsigned frames = 0;
+        // modo leve (leve.cpp): numa tela de 120/144/165 Hz, um quadro a cada `passo` da tela (~60 por segundo). As
+        // animações andam por tempo real: só ficam com menos quadros, e a GPU integrada desenha metade ou um terço
+        unsigned vsync = 0, passo = 1;
+        auto medePasso = [&passo] {
+            DWM_TIMING_INFO ti{ sizeof(ti) };
+            passo = 1;
+            if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.rateRefresh.uiDenominator) {
+                double hz = (double)ti.rateRefresh.uiNumerator / ti.rateRefresh.uiDenominator;
+                if (hz > 75) passo = (unsigned)std::lround(hz / 60.0);
+            }
+        };
+        if (leve::Ativo()) medePasso();
         for (;;) {
-            if (!c->on) { WaitForSingleObject(c->wake, INFINITE); since = GetTickCount(); frames = 0; continue; }
+            if (!c->on) { WaitForSingleObject(c->wake, INFINITE); since = GetTickCount(); frames = 0; vsync = 0; if (leve::Ativo()) medePasso(); else passo = 1; continue; }
             DwmFlush();
             if (!c->on) continue;
+            if (passo > 1 && (vsync++ % passo) != 0) continue;  // modo leve: pula este quadro da tela
             // janela destruída não precisa de quadros: desliga sozinho (janela escondida pode precisar: os
             // widgets animam pela janela invisível do relógio deles)
             if (!IsWindow(c->hwnd)) { c->on = false; continue; }
@@ -585,13 +731,15 @@ void ui::Acrylic(HWND h, DWORD tint) {
     float a = backdrop::AdjustAlpha((tint >> 24) / 255.f);
     tint = (tint & 0x00FFFFFFu) | ((DWORD)std::lround(std::clamp(a, 0.f, 1.f) * 255) << 24);
     ACCENT_POLICY ap{ 4 /*ACCENT_ENABLE_ACRYLICBLURBEHIND*/, 0, tint, 0 };
+    // issue #335: sem transparência no Windows o acrílico vira a cor da tinta, opaca (preta no escuro): cinza sólido
+    if (backdrop::SemTransparencia()) { ap.state = 1 /*ACCENT_ENABLE_GRADIENT*/; ap.gradient = ui::Dark() ? 0xFF262423u : 0xFFEDEBEBu; }
     WCA_DATA d{ 19 /*WCA_ACCENT_POLICY*/, &ap, sizeof(ap) };
     fn(h, &d);
 }
 
 IDWriteTextFormat* ui::Format(float size, DWRITE_FONT_WEIGHT w, bool icons, DWRITE_TEXT_ALIGNMENT a) {
     IDWriteTextFormat* tf = nullptr;
-    dw->CreateTextFormat((icons ? iconFamily : family).c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+    cjk::Format(dw, (icons ? iconFamily : family).c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL,
                          DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
     tf->SetTextAlignment(a);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -601,7 +749,7 @@ IDWriteTextFormat* ui::Format(float size, DWRITE_FONT_WEIGHT w, bool icons, DWRI
 
 IDWriteTextFormat* ui::FormatFace(const wchar_t* face, float size, DWRITE_FONT_WEIGHT w) {
     IDWriteTextFormat* tf = nullptr;
-    if (FAILED(dw->CreateTextFormat(face, nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) || !tf)
+    if (FAILED(cjk::Format(dw, face, nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) || !tf)
         return Format(size, w);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -623,9 +771,7 @@ ID2D1Bitmap* ui::Bitmap(ID2D1RenderTarget* rt, UINT w, UINT h, const std::vector
     return b;
 }
 
-bool ui::ShellImage(const std::wstring& name, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra, bool iconOnly) {
-    IShellItemImageFactory* f = nullptr;
-    if (FAILED(SHCreateItemFromParsingName(name.c_str(), nullptr, IID_PPV_ARGS(&f)))) return false;
+static bool ImagemDoItem(IShellItemImageFactory* f, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra, bool iconOnly) {
     HBITMAP hb = nullptr;
     HRESULT hr = f->GetImage(SIZE{ px, px }, SIIGBF_RESIZETOFIT | (iconOnly ? SIIGBF_ICONONLY : 0), &hb);
     f->Release();
@@ -649,6 +795,18 @@ bool ui::ShellImage(const std::wstring& name, int px, UINT& w, UINT& h, std::vec
         for (size_t i = 0; i < bgra.size(); i += 4)
             for (int c = 0; c < 3; c++) bgra[i + c] = (BYTE)(bgra[i + c] * bgra[i + 3] / 255);
     return true;
+}
+
+bool ui::ShellImage(const std::wstring& name, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra, bool iconOnly) {
+    IShellItemImageFactory* f = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(name.c_str(), nullptr, IID_PPV_ARGS(&f)))) return false;
+    return ImagemDoItem(f, px, w, h, bgra, iconOnly);
+}
+
+bool ui::ShellImageId(const std::vector<BYTE>& idList, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra) {
+    IShellItemImageFactory* f = nullptr;
+    if (idList.empty() || FAILED(SHCreateItemFromIDList((PCIDLIST_ABSOLUTE)idList.data(), IID_PPV_ARGS(&f)))) return false;
+    return ImagemDoItem(f, px, w, h, bgra, true);
 }
 
 bool ui::FileImage(const std::wstring& path, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra) {
@@ -777,20 +935,63 @@ std::wstring ui::PackIcon(const std::wstring& name) {
 
 // Corta a margem transparente e centraliza num quadrado: todos os ícones ocupam o mesmo espaço,
 // como no Mac (cada ícone do Windows vem com uma margem diferente).
+// quando o app só tem ícone pequeno (32/48 px) e se pede 256, o Windows devolve o desenho do modo "Ícones
+// extra grandes" do Explorador: uma moldura de sombra fraca (~5 px, alfa <= ~80) colada na borda, o miolo
+// transparente e o ícone pequeno no centro. A moldura encosta na borda, o corte não tirava nada e o ícone aparecia
+// minúsculo dentro de um quadro (Launchpad, Dock, Spotlight). Reconhece a moldura pelo meio de cada lado (fraca na
+// borda, vazia logo depois) e devolve a largura a pular; 0 = não é a moldura.
+static int MolduraDoWindows(UINT w, UINT h, const std::vector<BYTE>& bgra) {
+    if (w != h || w < 96 || bgra.size() < (size_t)w * h * 4) return 0;
+    int n = (int)w, t = std::max(3, (int)std::lround(n * 6.0 / 256));
+    auto A = [&](int x, int y) { return (int)bgra[((size_t)y * w + x) * 4 + 3]; };
+    for (int lado = 0; lado < 4; lado++) {
+        int maxBorda = 0, maxMiolo = 0;
+        for (int d = 0; d < n / 4; d++) {
+            int x = lado < 2 ? n / 2 : lado == 2 ? d : n - 1 - d;
+            int y = lado == 0 ? d : lado == 1 ? n - 1 - d : n / 2;
+            (d < t ? maxBorda : maxMiolo) = std::max(d < t ? maxBorda : maxMiolo, A(x, y));
+        }
+        if (maxBorda == 0 || maxBorda > 100 || maxMiolo > 8) return 0;
+    }
+    return t + 2;
+}
+
+// Amplia (bilinear, pixels pré-multiplicados) um quadrado pequeno: o estilo do Tahoe (quadrado cinza) e o desenho na
+// tela partem de um bitmap maior e ficam lisos em vez de serrilhados.
+static void Amplia(UINT& s, std::vector<BYTE>& px, UINT alvo) {
+    if (s >= alvo || s < 2) return;
+    std::vector<BYTE> out((size_t)alvo * alvo * 4);
+    float k = (float)s / alvo;
+    for (UINT y = 0; y < alvo; y++) for (UINT x = 0; x < alvo; x++) {
+        float sx = std::clamp((x + 0.5f) * k - 0.5f, 0.f, s - 1.f), sy = std::clamp((y + 0.5f) * k - 0.5f, 0.f, s - 1.f);
+        UINT ix = std::min((UINT)sx, s - 2), iy = std::min((UINT)sy, s - 2);
+        float fx = sx - ix, fy = sy - iy;
+        const BYTE* p00 = &px[((size_t)iy * s + ix) * 4];
+        const BYTE* p01 = p00 + 4; const BYTE* p10 = p00 + (size_t)s * 4; const BYTE* p11 = p10 + 4;
+        BYTE* o = &out[((size_t)y * alvo + x) * 4];
+        for (int c = 0; c < 4; c++)
+            o[c] = (BYTE)std::lround((p00[c] * (1 - fx) + p01[c] * fx) * (1 - fy) + (p10[c] * (1 - fx) + p11[c] * fx) * fy);
+    }
+    px.swap(out);
+    s = alvo;
+}
+
 void ui::TrimToSquare(UINT& w, UINT& h, std::vector<BYTE>& bgra) {
     int x0 = (int)w, y0 = (int)h, x1 = -1, y1 = -1;
-    for (int y = 0; y < (int)h; y++)
-        for (int x = 0; x < (int)w; x++)
+    int m = MolduraDoWindows(w, h, bgra);  // > 0: a moldura do Windows fica de fora
+    for (int y = m; y < (int)h - m; y++)
+        for (int x = m; x < (int)w - m; x++)
             if (bgra[((size_t)y * w + x) * 4 + 3] > 24) { x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y); }
     if (x1 < 0) return;
     int cw = x1 - x0 + 1, ch = y1 - y0 + 1, s = std::max(cw, ch);
-    if (s >= (int)w - 1 && s >= (int)h - 1) return;  // já sem margem
+    if (!m && s >= (int)w - 1 && s >= (int)h - 1) return;  // já sem margem
     std::vector<BYTE> out((size_t)s * s * 4, 0);
     int ox = (s - cw) / 2, oy = (s - ch) / 2;
     for (int y = 0; y < ch; y++)
         memcpy(&out[((size_t)(y + oy) * s + ox) * 4], &bgra[((size_t)(y + y0) * w + x0) * 4], (size_t)cw * 4);
     bgra.swap(out);
     w = h = (UINT)s;
+    if (m) { Amplia(w, bgra, 4 * w); h = w; }  // o ícone pequeno de dentro da moldura (32/48 px): 4x
 }
 
 // Pasta azul (as mesmas cores medidas do Arquivos), com símbolo opcional.

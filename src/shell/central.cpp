@@ -16,12 +16,16 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Radios.h>
+#include <winrt/Windows.Devices.Bluetooth.h>
+#include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <atomic>
 #include <map>
 #include <cmath>
 #include <iphlpapi.h>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <algorithm>
@@ -36,13 +40,19 @@
 #include "../comum/idioma.h"
 #include "../comum/nomes.h"
 #include <array>
+#include <map>
 #include <intrin.h>
 #include "../comum/vidro.h"
 #include <bluetoothapis.h>
+#include <cfgmgr32.h>
+#include <cfg.h>
+#pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "bthprops.lib")
 
 #pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "dxva2.lib")
+#include <wbemidl.h>
+#pragma comment(lib, "wbemuuid.lib")
 
 namespace wdr = winrt::Windows::Devices::Radios;
 namespace wmc = winrt::Windows::Media::Control;
@@ -60,7 +70,7 @@ ui::GpuSurface g_s;
 bool g_open, g_glass, g_menu;
 double g_openAt;   // ms de anim::Now
 DWORD g_closedAt;
-IDWriteTextFormat *g_tfBold, *g_tfSmall, *g_tfTile, *g_tfGlyph;
+IDWriteTextFormat *g_tfBold, *g_tfSmall, *g_tfTile, *g_tfDet;  // g_tfDet: linhas do detalhe Wi-Fi/Bluetooth (à esquerda, no meio da altura)
 
 // ---- estado (lido em threads; a janela só desenha)
 std::mutex g_mx;
@@ -82,7 +92,7 @@ std::atomic<bool> g_mediaBusy{ false };
 
 // ---- interação
 enum HitId { H_WIFI_BTN, H_WIFI, H_BT_BTN, H_BT, H_AIRDROP, H_FOCUS, H_MISSION, H_STAGE, H_MIRROR, H_DISPLAY, H_BRIGHT, H_SOUND, H_VOLUME, H_OUTPUT,
-             H_PLAY, H_NEXT, H_EDIT, H_DARK, H_SHOT, H_REMOVE, H_EXTRA,
+             H_PLAY, H_NEXT, H_PREV, H_EDIT, H_DARK, H_SHOT, H_REMOVE, H_EXTRA,
              H_FOCUS_TEXT, H_DET_PANEL, H_DET_SWITCH, H_DET_ROW, H_DET_SET, H_NIGHT };  // Tahoe: módulos expandidos
 struct Hit { HitId id; D2D1_RECT_F r; int arg = -1; };  // arg: H_REMOVE/H_EXTRA = índice no layout
 std::vector<Hit> g_hits;
@@ -94,6 +104,10 @@ D2D1_RECT_F g_dragTrack{};
 // para 25 × 20 (raio 8 → 10) e vira vidro
 const float KN_W = 20, KN_H = 16, KN_LENS = 1.25f;
 float g_kPress[2], g_kStretch[2], g_kLastX[2] = { -1, -1 };
+// macOS 27: o botão de Tela e Som aparece com o ponteiro em cima (com um fade) e some ao sair (issue #20: aparecia e
+// sumia de repente, só ao clicar). 0 = escondido, 1 = à mostra
+float g_kHover[2];
+D2D1_POINT_2F g_ccHover{ -1, -1 };  // ponteiro na Central (-1: fora)
 double g_kFrame;
 bool StepKnobs() {  // true enquanto algum botão ainda mexe
     double now = anim::Now();
@@ -101,6 +115,13 @@ bool StepKnobs() {  // true enquanto algum botão ainda mexe
     g_kFrame = now;
     bool moving = false;
     for (int i = 0; i < 2; i++) {
+        bool em = false;  // ponteiro em cima da barra (a área de arrastar, um pouco mais alta)
+        for (auto& ht : g_hits)
+            if (ht.id == (i == 0 ? H_BRIGHT : H_VOLUME) && g_ccHover.x >= ht.r.left - 6 && g_ccHover.x <= ht.r.right + 6 && g_ccHover.y >= ht.r.top - 10 && g_ccHover.y <= ht.r.bottom + 10) em = true;
+        float hv = em || g_drag == (i == 0 ? H_BRIGHT : H_VOLUME) ? 1.f : 0.f;
+        g_kHover[i] += (hv - g_kHover[i]) * (1 - std::exp(-dt / (hv > 0 ? 70.f : 110.f)));
+        if (std::fabs(hv - g_kHover[i]) < 0.004f) g_kHover[i] = hv;
+        moving |= g_kHover[i] != hv;
         float target = g_drag == (i == 0 ? H_BRIGHT : H_VOLUME) ? 1.f : 0.f;
         g_kPress[i] += (target - g_kPress[i]) * (1 - std::exp(-dt / (target > 0 ? 55.f : 80.f)));
         if (std::fabs(target - g_kPress[i]) < 0.004f) g_kPress[i] = target;
@@ -153,6 +174,8 @@ const Ctl CTLS[] = {
     { L"cronometro", L"Cronômetro", L"Relógio", 1, 1, L"stopwatch", 0xE916 },
     { L"temporizador", L"Temporizador", L"Relógio", 1, 1, L"timer", 0xE823 },
     { L"luznoturna", L"Night Shift", L"Tela e Brilho", 1, 1, L"sun.max", 0xE706 },
+    { L"hdr", L"HDR", L"Tela e Brilho", 1, 1, L"sparkles", 0xE7F8 },
+    { L"ajustestela", L"Ajustes de Tela", L"Tela e Brilho", 1, 1, L"display", 0xE7F8 },
     { L"bateria", L"Modo de Baixo Consumo", L"Bateria", 1, 1, L"battery.25", 0xE850 },
 };
 const int NCTLS = (int)(sizeof(CTLS) / sizeof(CTLS[0]));
@@ -373,7 +396,7 @@ void Show(RECT cc, HWND below) {
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(MonitorFromPoint({ cc.right - 1, cc.top }, MONITOR_DEFAULTTOPRIMARY), &mi);
     int ww = cc.right - cc.left, hh = cc.bottom - cc.top;
-    int top = mi.rcMonitor.top + (int)std::lround(menubar::Height() * GetDpiForWindow(w) / 96.0);  // não cobre a barra de menus
+    int top = mi.rcMonitor.top + (int)std::lround(menubar::TopInset() * GetDpiForWindow(w) / 96.0);  // não cobre a barra de menus
     RECT r{ std::max(mi.rcMonitor.left, cc.left - ww * 3 / 2), top, mi.rcMonitor.right, std::min(mi.rcMonitor.bottom, cc.bottom + hh * 2 / 3) };
     SetWindowPos(w, below, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
@@ -423,10 +446,12 @@ std::wstring Ssid() {
     HANDLE h = nullptr; DWORD ver = 0;
     if (WlanOpenHandle(2, nullptr, &ver, &h) != ERROR_SUCCESS) return L"";
     std::wstring r;
+    bool conectado = false;  // sem a permissão de localização (Windows 11 24H2) o nome não sai, mas a placa diz que está conectada
     PWLAN_INTERFACE_INFO_LIST list = nullptr;
     if (WlanEnumInterfaces(h, nullptr, &list) == ERROR_SUCCESS && list) {
         for (DWORD i = 0; i < list->dwNumberOfItems && r.empty(); i++) {
             if (list->InterfaceInfo[i].isState != wlan_interface_state_connected) continue;
+            conectado = true;
             DWORD sz = 0; PWLAN_CONNECTION_ATTRIBUTES ca = nullptr; WLAN_OPCODE_VALUE_TYPE t;
             if (WlanQueryInterface(h, &list->InterfaceInfo[i].InterfaceGuid, wlan_intf_opcode_current_connection, nullptr, &sz, (PVOID*)&ca, &t) == ERROR_SUCCESS && ca) {
                 auto& s = ca->wlanAssociationAttributes.dot11Ssid;
@@ -440,6 +465,7 @@ std::wstring Ssid() {
         WlanFreeMemory(list);
     }
     WlanCloseHandle(h, nullptr);
+    if (r.empty() && conectado) r = Tr(L"Conectado");
     return r;
 }
 
@@ -512,20 +538,89 @@ template <class F> void WithMonitor(F f) {
     DestroyPhysicalMonitors(n, pm.data());
 }
 
+// Brilho da tela embutida de notebook (issue #25, 22/11/2026): ela não fala DDC/CI (só monitor externo fala), então o
+// controle ficava parado. O Windows expõe o brilho dela pelo WMI (root\WMI, WmiMonitorBrightness e o método
+// WmiSetBrightness), o mesmo que o controle de brilho do Windows usa; funciona sem administrador.
+static IWbemServices* WmiAbre() {
+    IWbemLocator* loc = nullptr; IWbemServices* sv = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&loc)))) return nullptr;
+    BSTR ns = SysAllocString(L"ROOT\\WMI");
+    HRESULT hr = loc->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &sv);
+    SysFreeString(ns); loc->Release();
+    if (FAILED(hr) || !sv) return nullptr;
+    CoSetProxyBlanket(sv, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+    return sv;
+}
+static IWbemClassObject* WmiPrimeiro(IWbemServices* sv, const wchar_t* consulta) {
+    IEnumWbemClassObject* en = nullptr; IWbemClassObject* o = nullptr; ULONG n = 0;
+    BSTR lang = SysAllocString(L"WQL"), q = SysAllocString(consulta);
+    if (SUCCEEDED(sv->ExecQuery(lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en)) && en) {
+        if (en->Next(3000, 1, &o, &n) != S_OK || !n) o = nullptr;
+        en->Release();
+    }
+    SysFreeString(lang); SysFreeString(q);
+    return o;
+}
+static float WmiBrilhoLe(IWbemServices* sv) {  // 0..1, ou -1 se não há tela embutida com brilho
+    float r = -1;
+    if (IWbemClassObject* o = WmiPrimeiro(sv, L"SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE")) {
+        VARIANT v; VariantInit(&v);
+        if (SUCCEEDED(o->Get(L"CurrentBrightness", 0, &v, nullptr, nullptr)) && SUCCEEDED(VariantChangeType(&v, &v, 0, VT_I4)))
+            r = std::clamp(v.lVal / 100.f, 0.f, 1.f);
+        VariantClear(&v); o->Release();
+    }
+    return r;
+}
+static bool WmiBrilhoGrava(IWbemServices* sv, float f) {
+    bool ok = false;
+    IWbemClassObject* o = WmiPrimeiro(sv, L"SELECT * FROM WmiMonitorBrightnessMethods WHERE Active=TRUE");
+    if (!o) return false;
+    VARIANT path; VariantInit(&path);
+    IWbemClassObject *cls = nullptr, *def = nullptr, *in = nullptr;
+    BSTR cn = SysAllocString(L"WmiMonitorBrightnessMethods"), mt = SysAllocString(L"WmiSetBrightness");
+    if (SUCCEEDED(o->Get(L"__PATH", 0, &path, nullptr, nullptr)) && path.vt == VT_BSTR &&
+        SUCCEEDED(sv->GetObject(cn, 0, nullptr, &cls, nullptr)) && cls &&
+        SUCCEEDED(cls->GetMethod(mt, 0, &def, nullptr)) && def && SUCCEEDED(def->SpawnInstance(0, &in)) && in) {
+        VARIANT t; VariantInit(&t); t.vt = VT_I4; t.lVal = 0;
+        VARIANT b; VariantInit(&b); b.vt = VT_UI1; b.bVal = (BYTE)std::lround(std::clamp(f, 0.f, 1.f) * 100);
+        in->Put(L"Timeout", 0, &t, 0);
+        in->Put(L"Brightness", 0, &b, 0);
+        ok = SUCCEEDED(sv->ExecMethod(path.bstrVal, mt, 0, nullptr, in, nullptr, nullptr));
+    }
+    if (in) in->Release();
+    if (def) def->Release();
+    if (cls) cls->Release();
+    SysFreeString(cn); SysFreeString(mt); VariantClear(&path); o->Release();
+    return ok;
+}
+
 // brilho (DDC/CI é lento): gravado numa thread que sempre usa o último valor pedido
 std::atomic<float> g_brightWant{ -1 };
 std::atomic<bool> g_brightBusy{ false };
+std::atomic<bool> g_brightWmi{ false };  // a tela é de notebook: o brilho vai pelo WMI
+std::atomic<int> g_brilhoTem{ -1 };      // -1 ainda não lido, 0 nenhuma tela aceita brilho, 1 aceita (BrilhoPasso, Toggle)
 void BrightWorker() {
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWbemServices* sv = nullptr;
     float v;
-    while ((v = g_brightWant.exchange(-1)) >= 0)
+    while ((v = g_brightWant.exchange(-1)) >= 0) {
+        if (g_brightWmi) {
+            if (!sv) sv = WmiAbre();
+            if (sv) WmiBrilhoGrava(sv, v);
+            continue;
+        }
         WithMonitor([&](HANDLE h) {
             DWORD mn = 0, cur = 0, mx = 100;
             if (GetMonitorBrightness(h, &mn, &cur, &mx)) SetMonitorBrightness(h, mn + (DWORD)std::lround(v * (mx - mn)));
         });
+    }
+    if (sv) sv->Release();
+    if (SUCCEEDED(ci)) CoUninitialize();
     g_brightBusy = false;
 }
 
-void ReadFast() {  // leituras rápidas: ao abrir e a cada atualização
+std::atomic<int> g_fastPedidos{ 0 };
+void ReadFastAgora() {  // só na thread do ReadFast: WLAN e áudio esperam serviços do Windows (já levou 3,6 s)
     std::wstring ssid = Ssid();
     float vol = 0; BOOL mute = FALSE;
     if (IAudioEndpointVolume* v = Endpoint()) { v->GetMasterVolumeLevelScalar(&vol); v->GetMute(&mute); v->Release(); }
@@ -533,6 +628,19 @@ void ReadFast() {  // leituras rápidas: ao abrir e a cada atualização
     int air = (int)RegDw(CDP, L"NearShareChannelUserAuthzPolicy", 0);
     std::lock_guard<std::mutex> l(g_mx);
     g_st.ssid = ssid; g_st.volume = vol; g_st.mute = mute != FALSE; g_st.focus = focus; g_st.airdrop = air;
+}
+void ReadFast() {  // leituras rápidas: ao abrir e a cada atualização; fora da interface, uma de cada vez
+    if (g_fastPedidos.fetch_add(1) > 0) return;  // já há uma lendo: ela lê de novo no fim
+    std::thread([] {
+        HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (;;) {
+            int n = g_fastPedidos.load();
+            ReadFastAgora();
+            if (g_wnd) PostMessageW(g_wnd, WM_CC_UPDATE, 0, 0);
+            if (g_fastPedidos.fetch_sub(n) == n) break;
+        }
+        if (SUCCEEDED(ci)) CoUninitialize();
+    }).detach();
 }
 
 // Wi-Fi/Bluetooth ligados ou não (Windows.Devices.Radios), numa thread própria
@@ -613,12 +721,20 @@ void ReadMedia() {
     }).detach();
 }
 
-void MediaCommand(bool next) {
-    std::thread([next] {
+void Key(WORD vk, bool up);
+// cmd: 0 tocar/pausar, 1 próxima, 2 anterior (issue #184). Se o app recusa o comando da sessão (navegadores: o
+// TrySkip volta false), manda a tecla de mídia do Windows, a mesma do teclado.
+void MediaCommand(int cmd) {
+    std::thread([cmd] {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         try {
             auto s = wmc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get().GetCurrentSession();
-            if (s) { if (next) s.TrySkipNextAsync().get(); else s.TryTogglePlayPauseAsync().get(); }
+            bool ok = false;
+            if (s) ok = cmd == 1 ? s.TrySkipNextAsync().get() : cmd == 2 ? s.TrySkipPreviousAsync().get() : s.TryTogglePlayPauseAsync().get();
+            if (!ok && cmd != 0) {
+                WORD vk = cmd == 1 ? VK_MEDIA_NEXT_TRACK : VK_MEDIA_PREV_TRACK;
+                Key(vk, false); Key(vk, true);
+            }
         } catch (...) {}
         Sleep(250);
         ReadMedia();
@@ -720,7 +836,7 @@ void Sym(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* name, 
     IDWriteTextFormat*& tf = fmts[key];
     if (!tf) { tf = ui::Format((float)key, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER); if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); } }
     wchar_t gl = fallback;
-    dc->DrawTextW(&gl, 1, tf ? tf : g_tfGlyph, D2D1::RectF(cx - s, cy - s, cx + s, cy + s), br);
+    if (tf) dc->DrawTextW(&gl, 1, tf, D2D1::RectF(cx - s, cy - s, cx + s, cy + s), br);
 }
 
 float PanelR() { return liquid::On() ? 26.f : liquid::Leopard() ? 6.f : RADIUS; }  // Tahoe: painel bem mais redondo; Leopard: o canto do menu
@@ -802,7 +918,7 @@ void Circle(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, D2D1
     else if (liquid::On()) {  // Tahoe ligado: círculo branco com o símbolo na cor do controle
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f));
         dc->FillEllipse(D2D1::Ellipse(c, r, r), br);
-        float s = r * 0.62f;
+        float s = r * 0.45f;  // o glifo ocupa ~45% do raio, como no Mac (era 0,62: grande demais, issue #99)
         Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), onColor);
         return;
     } else {
@@ -810,7 +926,7 @@ void Circle(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& p, D2D1
         dc->FillEllipse(D2D1::Ellipse(c, r, r), br);
         if (liquid::On()) liquid::Rim(dc, D2D1::RectF(c.x - r, c.y - r, c.x + r, c.y + r), r, ui::Dark(), 0.6f);
     }
-    float s = r * 0.62f;
+    float s = r * 0.45f;  // idem (Sequoia e os círculos apagados do Tahoe)
     Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), on ? D2D1::ColorF(1, 1, 1, 1) : p.offGlyph);
 }
 
@@ -952,7 +1068,7 @@ void Paint() {
     std::wstring airSub = st.airdrop == 2 ? Tr(L"Todos") : st.airdrop == 1 ? Tr(L"Só Meus Dispositivos") : Tr(L"Desativado");
     Row rows[3] = {
         { H_WIFI_BTN, H_WIFI, L"wifi", 0xE701, L"Wi‑Fi", wifiSub, st.radio[0] == 1 },
-        { H_BT_BTN, H_BT, L"proprio.bluetooth", 0xE702, L"Bluetooth", btSub, st.radio[1] == 1 },
+        { H_BT_BTN, H_BT, L"proprio.bluetooth", 0xE702, Tr(L"Bluetooth"), btSub, st.radio[1] == 1 },
         { H_AIRDROP, H_AIRDROP, L"dot.radiowaves.left.and.right", 0xE72D, L"AirDrop", airSub, st.airdrop > 0 },
     };
     for (int i = 0; i < 3; i++) {
@@ -1065,6 +1181,8 @@ void Place() {
     // Tahoe (guia, seção 40): os módulos começam 12 abaixo da barra e terminam a 14 da borda direita
     if (Tahoe()) { x = mi.rcMonitor.right - wpx - (int)std::lround((14 - T_M) * sc); y = mi.rcMonitor.top + menubar::Height() + (int)std::lround((12 - T_M) * sc); }
     if (liquid::Leopard()) y = mi.rcMonitor.top + menubar::Height();  // Leopard: o menu sai colado na barra
+    if (int baixo = menubar::ReservedBottom(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY)))  // barra embaixo: sobe dela
+        y = std::max<int>(mi.rcMonitor.top, mi.rcMonitor.bottom - baixo - hpx - (int)std::lround(6 * sc));
     SetWindowPos(g_wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
     SetWindowPos(g_back, g_wnd, x, y, wpx, hpx, SWP_NOACTIVATE | (liquid::Leopard() ? 0 : SWP_SHOWWINDOW));
     // o desfoque por baixo da Central (só o desfoque, embaixo da barra de menus). Desligado por padrão desde
@@ -1088,9 +1206,17 @@ int g_detail = D_NONE;
 double g_detailAt;
 D2D1_RECT_F g_detailFrom{};
 std::vector<std::wstring> g_nets;                 // Wi-Fi: outras redes, da mais forte para a mais fraca (g_mx)
-std::vector<std::pair<std::wstring, bool>> g_bts;  // Bluetooth: (nome, conectado) (g_mx)
+struct BtDevice {
+    ULONGLONG address;
+    std::wstring name;
+    bool connected;
+    int battery = -1;
+};
+std::vector<BtDevice> g_bts;  // g_mx
+std::atomic<bool> g_btLoading{ false };
+ULONGLONG g_btReadAt;  // thread da interface
 std::vector<Out> g_detOuts;                       // Som: as saídas
-bool g_detLoading;
+std::atomic<bool> g_detLoading{ false };
 const wchar_t* FOCO_MODOS[4] = { L"Não Perturbe", L"Trabalho", L"Sono", L"Reduzir Interrupções" };
 const float DET_TOP = 44, DET_ROW = 32, DET_SEP = 11, DET_LINK = 22, DET_HEAD = 16;
 
@@ -1108,8 +1234,126 @@ float DetailH() {
     return h + DET_SEP + DET_LINK + 10;
 }
 
+// O Windows publica o nível no nó do dispositivo BLE ou no perfil Hands-Free clássico.
+void ReadWindowsBluetoothBatteries(std::vector<BtDevice>& devices) {
+    constexpr DEVPROPKEY batteryKey{ { 0x104ea319, 0x6ee2, 0x4701, { 0xbd, 0x47, 0x8d, 0xdb, 0xf4, 0x25, 0xbb, 0xe5 } }, 2 };
+    constexpr DEVPROPKEY addressKey{ { 0x2bd67d8b, 0x8beb, 0x48d5, { 0x87, 0xe0, 0x6c, 0xda, 0x34, 0x28, 0x04, 0x0a } }, 1 };
+    constexpr DEVPROPKEY nameKey{ { 0xb725f130, 0x47ef, 0x101a, { 0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac } }, 10 };
+    constexpr ULONG flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    for (const wchar_t* enumerator : { L"BTHENUM", L"BTHLE" }) {
+        const bool le = wcscmp(enumerator, L"BTHLE") == 0;
+        ULONG count = 0;
+        if (CM_Get_Device_ID_List_SizeW(&count, enumerator, flags) != CR_SUCCESS || count <= 1) continue;
+        std::vector<wchar_t> ids(count);
+        if (CM_Get_Device_ID_ListW(enumerator, ids.data(), count, flags) != CR_SUCCESS) continue;
+        for (wchar_t* id = ids.data(); *id; id += wcslen(id) + 1) {
+            DEVINST node;
+            if (CM_Locate_DevNodeW(&node, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS) continue;
+            ULONG status, problem;
+            if (CM_Get_DevNode_Status(&status, &problem, node, 0) != CR_SUCCESS ||
+                !(status & DN_STARTED) || (status & DN_DEVICE_DISCONNECTED)) continue;
+
+            BYTE level;
+            DEVPROPTYPE type;
+            ULONG size = sizeof(level);
+            if (CM_Get_DevNode_PropertyW(node, &batteryKey, &type, &level, &size, 0) != CR_SUCCESS ||
+                type != DEVPROP_TYPE_BYTE || size != sizeof(level) || level > 100) continue;
+
+            wchar_t text[32]{};
+            size = sizeof(text);
+            if (CM_Get_DevNode_PropertyW(node, &addressKey, &type, reinterpret_cast<PBYTE>(text), &size, 0) != CR_SUCCESS ||
+                type != DEVPROP_TYPE_STRING || wcslen(text) != 12) continue;
+            wchar_t* end;
+            auto address = wcstoull(text, &end, 16);
+            if (*end || !address) continue;
+            auto found = std::find_if(devices.begin(), devices.end(), [address](auto const& device) { return device.address == address; });
+            if (found != devices.end()) {
+                if (le || found->connected) {
+                    found->connected = true;
+                    found->battery = level;
+                }
+            } else if (le) {
+                wchar_t name[256]{};
+                size = sizeof(name);
+                if (CM_Get_DevNode_PropertyW(node, &nameKey, &type, reinterpret_cast<PBYTE>(name), &size, 0) == CR_SUCCESS &&
+                    type == DEVPROP_TYPE_STRING && *name) devices.push_back({ address, name, true, level });
+            }
+        }
+    }
+}
+
+int ReadBtBattery(const winrt::Windows::Devices::Bluetooth::BluetoothLEDevice& device) {
+    using namespace winrt::Windows::Devices::Bluetooth;
+    using namespace GenericAttributeProfile;
+    using winrt::Windows::Storage::Streams::DataReader;
+
+    auto services = device.GetGattServicesForUuidAsync(GattServiceUuids::Battery(), BluetoothCacheMode::Cached).get();
+    if (services.Status() != GattCommunicationStatus::Success) return -1;
+    for (auto const& service : services.Services()) {
+        auto chars = service.GetCharacteristicsForUuidAsync(GattCharacteristicUuids::BatteryLevel(), BluetoothCacheMode::Cached).get();
+        if (chars.Status() != GattCommunicationStatus::Success) continue;
+        for (auto const& characteristic : chars.Characteristics()) {
+            auto read = characteristic.ReadValueAsync(BluetoothCacheMode::Uncached);
+            if (read.wait_for(std::chrono::seconds(2)) != winrt::Windows::Foundation::AsyncStatus::Completed) {
+                read.Cancel();
+                continue;
+            }
+            auto value = read.GetResults();
+            if (value.Status() != GattCommunicationStatus::Success || value.Value().Length() != 1) continue;
+            int level = DataReader::FromBuffer(value.Value()).ReadByte();
+            if (level <= 100) return level;
+        }
+    }
+    return -1;
+}
+
+void AddBluetoothDevices(std::vector<BtDevice>& devices) {
+    using namespace winrt::Windows::Devices::Bluetooth;
+    using namespace winrt::Windows::Devices::Enumeration;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (winrt::hresult_error const&) {
+        return;
+    }
+    constexpr wchar_t batteryKey[] = L"System.Devices.BatteryLife";
+    try {
+        auto selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus::Connected);
+        for (auto const& info : DeviceInformation::FindAllAsync(selector, { winrt::hstring(batteryKey) }, DeviceInformationKind::AssociationEndpoint).get()) {
+            try {
+                auto device = BluetoothLEDevice::FromIdAsync(info.Id()).get();
+                if (!device || device.ConnectionStatus() != BluetoothConnectionStatus::Connected) continue;
+                auto address = device.BluetoothAddress();
+                auto found = std::find_if(devices.begin(), devices.end(), [address](auto const& existing) {
+                    return existing.address == address;
+                });
+                if (found == devices.end()) {
+                    auto name = info.Name();
+                    if (name.empty()) continue;
+                    devices.push_back({ address, std::wstring(name.c_str()), true });
+                    found = devices.end() - 1;
+                }
+                found->connected = true;
+                if (found->battery < 0) {
+                    int level = winrt::unbox_value_or<uint8_t>(info.Properties().TryLookup(batteryKey), 255);
+                    found->battery = level <= 100 ? level : ReadBtBattery(device);
+                }
+            } catch (winrt::hresult_error const&) {
+                // O dispositivo pode desconectar enquanto a lista está sendo lida.
+            }
+        }
+    } catch (winrt::hresult_error const&) {
+        // Mantém a lista do Win32 quando a enumeração BLE não está disponível.
+    }
+    winrt::uninit_apartment();
+}
+
 void LoadDetail(int kind) {
-    g_detLoading = true;
+    if (kind == D_BT) {
+        if (g_btLoading.exchange(true)) return;
+        g_btReadAt = GetTickCount64();
+    } else {
+        g_detLoading = true;
+    }
     std::thread([kind] {
         if (kind == D_WIFI) {
             std::vector<std::pair<std::wstring, ULONG>> v;
@@ -1140,22 +1384,25 @@ void LoadDetail(int kind) {
             g_nets.clear();
             for (auto& e : v) if (e.first != g_st.ssid) g_nets.push_back(e.first);
         } else if (kind == D_BT) {
-            std::vector<std::pair<std::wstring, bool>> r;
+            std::vector<BtDevice> r;
             BLUETOOTH_DEVICE_SEARCH_PARAMS sp{ sizeof(sp) };
             sp.fReturnAuthenticated = TRUE; sp.fReturnRemembered = TRUE; sp.fReturnConnected = TRUE;
             BLUETOOTH_DEVICE_INFO di{ sizeof(di) };
             if (HBLUETOOTH_DEVICE_FIND f = BluetoothFindFirstDevice(&sp, &di)) {
                 do {
-                    if (di.fRemembered || di.fAuthenticated) r.push_back({ di.szName, di.fConnected != FALSE });
+                    if (di.fRemembered || di.fAuthenticated) r.push_back({ di.Address.ullLong, di.szName, di.fConnected != FALSE });
                     di.dwSize = sizeof(di);
                 } while (BluetoothFindNextDevice(f, &di));
                 BluetoothFindDeviceClose(f);
             }
-            std::stable_sort(r.begin(), r.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            ReadWindowsBluetoothBatteries(r);
+            AddBluetoothDevices(r);
+            std::stable_sort(r.begin(), r.end(), [](auto& a, auto& b) { return a.connected > b.connected; });
             std::lock_guard<std::mutex> l(g_mx);
-            g_bts = r;
+            g_bts = std::move(r);
         }
-        g_detLoading = false;
+        if (kind == D_BT) g_btLoading = false;
+        else g_detLoading = false;
         if (g_wnd) PostMessageW(g_wnd, WM_CC_UPDATE, 1, 0);
     }).detach();
 }
@@ -1178,7 +1425,7 @@ int FocoModo(bool focus) { return focus ? std::clamp(_wtoi(shell::Setting(L"foco
 
 // Tahoe: o brilho especular dos cantos fica apagado em repouso e acende no bloco sob o ponteiro, com a luz vindo do
 // lado do ponteiro (guia, seções 3.2 e 29.1); apertar faz o vidro crescer um pouco (escala ~1,06, mola ágil)
-D2D1_POINT_2F g_ccHover{ -1, -1 };
+// g_ccHover: declarado lá em cima (o botão de Tela e Som também usa)
 vidro::LuzSegue g_ccLuz;   // a luz do brilho, atrás do ponteiro com a mola de 0,3 s
 double g_ccLuzAt;
 D2D1_POINT_2F g_ccPress{ -1, -1 };
@@ -1346,6 +1593,7 @@ void PaintTahoe() {
         Sym(dc, br, L"forward.fill", 0xE893, D2D1::RectF(mcx + 26, my - 7, mcx + 46, my + 7), ctl);
         g_hits.push_back({ H_PLAY, D2D1::RectF(mcx - 18, my - 18, mcx + 18, my + 18) });
         g_hits.push_back({ H_NEXT, D2D1::RectF(mcx + 20, my - 18, mcx + 54, my + 18) });
+        g_hits.push_back({ H_PREV, D2D1::RectF(mcx - 54, my - 18, mcx - 20, my + 18) });  // issue #184: o botão era só desenho
     };
     // Tela e Som: blocos largos com trilho fino e ícone nas duas pontas
     auto bar = [&](D2D1_RECT_F r, const wchar_t* label, HitId head, HitId track, float v, const wchar_t* sl, wchar_t fl, const wchar_t* sr, wchar_t fr, bool output) {
@@ -1365,8 +1613,11 @@ void PaintTahoe() {
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, tr.top, std::max(kx, tr.left + 5), tr.bottom), 2.5f, 2.5f), br);
         };
         drawTrack();
-        // macOS 27 (captura Finder-Control-Center): Tela e Som sem o botão; ele só aparece arrastando (vira lente)
-        if (!liquid::Golden() || g_kPress[track == H_BRIGHT ? 0 : 1] > 0.001f) {   // o botão: pílula branca; arrastando vira lente (o mesmo do menu de som)
+        // macOS 27 (captura Finder-Control-Center): Tela e Som sem o botão em repouso; ele aparece com o ponteiro em cima
+        // (fade) e arrastando vira lente
+        const float kVis = liquid::Golden() ? std::max(g_kHover[track == H_BRIGHT ? 0 : 1], g_kPress[track == H_BRIGHT ? 0 : 1]) : 1.f;
+        if (kVis > 0.001f) {   // o botão: pílula branca; arrastando vira lente (o mesmo do menu de som)
+            if (kVis < 0.999f) dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), kVis), nullptr);
             int ki = track == H_BRIGHT ? 0 : 1;
             float pr = std::clamp(g_kPress[ki], 0.f, 1.f), grow = 1 + (KN_LENS - 1) * pr;
             float kw = KN_W * grow * (1 + g_kStretch[ki]), kh = KN_H * grow * (1 - g_kStretch[ki] * 0.35f), krad = kh / 2;
@@ -1398,6 +1649,7 @@ void PaintTahoe() {
                     geo->Release();
                 }
             }
+            if (kVis < 0.999f) dc->PopLayer();
         }
         // a área de arrastar (DragTo desconta meia pílula nas pontas)
         g_hits.push_back({ track, D2D1::RectF(tr.left - 2, cy - 14, tr.right + 2, cy + 14) });
@@ -1442,7 +1694,7 @@ void PaintTahoe() {
             br->SetColor(on ? onColor : D2D1::ColorF(1, 1, 1, 0.18f));
             dc->FillEllipse(D2D1::Ellipse(c, 13, 13), br);
             Sym(dc, br, sym, fb, D2D1::RectF(c.x - 7, cy - 7, c.x + 7, cy + 7), white);
-            Text(dc, br, name, D2D1::RectF(L + 34, y, R - (lock ? 22 : 0), y + DET_ROW), g_tfTile, white);
+            Text(dc, br, name, D2D1::RectF(L + 34, y, R - (lock ? 22 : 0), y + DET_ROW), g_tfDet, white);
             if (lock) Sym(dc, br, L"lock.fill", 0xE72E, D2D1::RectF(R - 14, cy - 6, R - 2, cy + 6), white2);
             g_hits.push_back({ H_DET_ROW, D2D1::RectF(full.left + 4, y, full.right - 4, y + DET_ROW), arg });
             y += DET_ROW;
@@ -1451,10 +1703,10 @@ void PaintTahoe() {
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.14f));
             dc->FillRectangle(D2D1::RectF(L, y + 5, R, y + 5 + 1 / sc), br);
             y += DET_SEP;
-            Text(dc, br, link, D2D1::RectF(L, y, R, y + DET_LINK), g_tfTile, white);
+            Text(dc, br, link, D2D1::RectF(L, y, R, y + DET_LINK), g_tfDet, white);
             g_hits.push_back({ H_DET_SET, D2D1::RectF(full.left + 4, y, full.right - 4, y + DET_LINK) });
         };
-        std::vector<std::wstring> nets; std::vector<std::pair<std::wstring, bool>> bts;
+        std::vector<std::wstring> nets; std::vector<BtDevice> bts;
         { std::lock_guard<std::mutex> l(g_mx); nets = g_nets; bts = g_bts; }
         // a faixa de volume / brilho (o mesmo trilho dos blocos: #E8E8E8 / #232323 e a parte cheia branca)
         auto slider = [&](HitId track, float v, const wchar_t* sl, wchar_t fl, const wchar_t* sr, wchar_t fr) {
@@ -1476,15 +1728,21 @@ void PaintTahoe() {
             sw(st.radio[0] == 1);
             if (!st.ssid.empty()) { head(Tr(L"Rede Conhecida")); row(st.ssid, L"wifi", 0xE701, true, blue, -1, true); }
             Text(dc, br, Tr(L"Outras Redes"), D2D1::RectF(L, y, R, y + 22), g_tfBold, white2); y += 22;
-            if (nets.empty()) { Text(dc, br, g_detLoading ? Tr(L"Procurando…") : Tr(L"Nenhuma rede encontrada"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfTile, white2); y += DET_ROW; }
+            if (nets.empty()) { Text(dc, br, g_detLoading ? Tr(L"Procurando…") : Tr(L"Nenhuma rede encontrada"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfDet, white2); y += DET_ROW; }
             for (size_t i = 0; i < nets.size() && i < 6; i++) row(nets[i], L"wifi", 0xE701, false, blue, (int)i, true);
             tail(Tr(L"Ajustes de Wi‑Fi…"));
             break;
         case D_BT:
             sw(st.radio[1] == 1);
             head(Tr(L"Dispositivos"));
-            if (bts.empty()) { Text(dc, br, g_detLoading ? Tr(L"Procurando…") : Tr(L"Nenhum dispositivo"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfTile, white2); y += DET_ROW; }
-            for (size_t i = 0; i < bts.size() && i < 6; i++) row(bts[i].first, L"headphones", 0xE702, bts[i].second, blue, (int)i);
+            if (bts.empty()) { Text(dc, br, g_btLoading ? Tr(L"Procurando…") : Tr(L"Nenhum dispositivo"), D2D1::RectF(L, y, R, y + DET_ROW), g_tfDet, white2); y += DET_ROW; }
+            for (size_t i = 0; i < bts.size() && i < 6; i++) {
+                const auto& device = bts[i];
+                std::wstring label = device.name;
+                if (st.radio[1] == 1 && device.connected && device.battery >= 0)
+                    label = std::to_wstring(device.battery) + L"%  " + label;
+                row(label, L"headphones", 0xE702, device.connected && st.radio[1] == 1, blue, (int)i);
+            }
             tail(Tr(L"Ajustes de Bluetooth…"));
             break;
         case D_FOCO: {
@@ -1508,7 +1766,7 @@ void PaintTahoe() {
                 g_hits.push_back({ id, c });
             };
             card(c1, L"circle.lefthalf.filled", 0xE793, Tr(L"Modo Escuro"), dark, H_DARK);
-            card(c2, L"sun.max", 0xE706, L"Night Shift", false, H_NIGHT);
+            card(c2, L"sun.max", 0xE706, Tr(L"Night Shift"), false, H_NIGHT);
             y += 69;
             tail(Tr(L"Ajustes de Tela…"));
             break;
@@ -1534,7 +1792,7 @@ void PaintTahoe() {
             r = D2D1::RectF(g_dragPt.x - hw, g_dragPt.y - hh, g_dragPt.x + hw, g_dragPt.y + hh);
         }
         if (id == L"wifi") capsule(r, H_WIFI_BTN, H_WIFI, sl.c->sym, sl.c->fb, L"Wi‑Fi", wifiSub, st.radio[0] == 1, blue);
-        else if (id == L"bluetooth") capsule(r, H_BT_BTN, H_BT, sl.c->sym, sl.c->fb, L"Bluetooth", btSub, st.radio[1] == 1, blue);
+        else if (id == L"bluetooth") capsule(r, H_BT_BTN, H_BT, sl.c->sym, sl.c->fb, Tr(L"Bluetooth"), btSub, st.radio[1] == 1, blue);
         else if (id == L"airdrop") capsule(r, H_AIRDROP, H_AIRDROP, sl.c->sym, sl.c->fb, L"AirDrop", airSub, st.airdrop > 0, blue);
         else if (id == L"foco") capsule(r, H_FOCUS, H_FOCUS_TEXT, sl.c->sym, sl.c->fb, Tr(L"Foco"), L"", st.focus, D2D1::ColorF(0.37f, 0.36f, 0.90f, 1));
         else if (id == L"tocando") nowPlaying(r);
@@ -1870,7 +2128,11 @@ void DragPreview(const std::wstring& id, D2D1_POINT_2F pt) {
     g_dragPt = pt;
     g_dragActive = true;
     if (std::fabs(PanelH() - hBefore) > 0.5f) Place();  // cresceu ou encolheu
-    Paint();
+    // Editar Controles (só no Tahoe): o desenho vai no próximo quadro da tela, não a cada movimento do mouse. Pintando aqui,
+    // cada WM_MOUSEMOVE redesenhava a Central inteira E o relógio de quadros (a luz que segue o ponteiro) pintava de novo:
+    // duas pinturas por movimento, o que travava a edição num PC com vídeo integrado (issue #10)
+    if (Tahoe()) ui::FrameClock(g_wnd, WM_CC_FRAME, true);
+    else Paint();
 }
 void DragCancel() {
     if (!g_dragActive && g_preview.empty()) return;
@@ -1926,9 +2188,44 @@ void ToggleCtl(const std::wstring& id) {
     Paint();
     gal::Paint();
 }
+// issue #154: liga ou desliga o HDR (cor avançada do Windows) nas telas que aceitam, como o atalho do Seelen e do
+// MyDockFinder. Se alguma está com HDR, desliga em todas; senão, liga. Sem tela HDR: false (abre os Ajustes de Tela).
+bool AlternaHdr() {
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) return false;
+    paths.resize(np);
+    std::vector<DISPLAYCONFIG_PATH_TARGET_INFO> aceitam;
+    bool algumLigado = false;
+    for (auto& p : paths) {
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO gi{};
+        gi.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        gi.header.size = sizeof(gi);
+        gi.header.adapterId = p.targetInfo.adapterId;
+        gi.header.id = p.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&gi.header) != ERROR_SUCCESS || !gi.advancedColorSupported) continue;
+        aceitam.push_back(p.targetInfo);
+        if (gi.advancedColorEnabled) algumLigado = true;
+    }
+    if (aceitam.empty()) return false;
+    for (auto& t : aceitam) {
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE ss{};
+        ss.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        ss.header.size = sizeof(ss);
+        ss.header.adapterId = t.adapterId;
+        ss.header.id = t.id;
+        ss.enableAdvancedColor = algumLigado ? 0 : 1;
+        LONG r = DisplayConfigSetDeviceInfo(&ss.header);
+        Log(L"central: HDR %ls na tela %u (%ld)", algumLigado ? L"desligado" : L"ligado", t.id, r);
+    }
+    return true;
+}
+
 void RunExtra(const std::wstring& id) {  // controle da galeria clicado (fora da edição)
     Close();
-    auto open = [](const std::wstring& t, const wchar_t* args = nullptr) { ShellExecuteW(nullptr, L"open", t.c_str(), args, nullptr, SW_SHOWNORMAL); };
+    auto open = [](const std::wstring& t, const wchar_t* args = nullptr) { shell::Abrir(L"open", t.c_str(), args, nullptr, SW_SHOWNORMAL); };
     if (id == L"calculadora") open(shell::dir + L"\\" EXE_CALCULATOR);
     else if (id == L"terminal") open(shell::dir + L"\\" EXE_TERMINAL);
     else if (id == L"monitor") shell::OpenMonitor();
@@ -1938,8 +2235,14 @@ void RunExtra(const std::wstring& id) {  // controle da galeria clicado (fora da
     else if (id == L"spotlight") spotlight::Toggle();
     else if (id == L"lupa") open(L"magnify.exe");
     else if (id == L"teclado") open(L"osk.exe");
-    else if (id == L"alarme" || id == L"cronometro" || id == L"temporizador") open(L"ms-clock:");
+    else if (id == L"alarme" || id == L"cronometro" || id == L"temporizador") {  // o Relógio do WacOS, na aba do controle (issue #99)
+        std::wstring exe = shell::dir + L"\\" EXE_CLOCK;
+        if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) open(exe, id.c_str());
+        else open(L"ms-clock:");  // instalação antiga, sem o Relógio
+    }
     else if (id == L"luznoturna") open(L"ms-settings:nightlight");
+    else if (id == L"hdr") { if (!AlternaHdr()) open(L"ms-settings:display"); }
+    else if (id == L"ajustestela") open(L"ms-settings:display");
     else if (id == L"bateria") open(L"ms-settings:batterysaver");
 }
 
@@ -1966,12 +2269,37 @@ void Close() {
     ui::FrameClock(g_wnd, WM_CC_FRAME, true);
 }
 
-void SetVolume(float v) {
-    if (IAudioEndpointVolume* e = Endpoint()) {
-        e->SetMasterVolumeLevelScalar(std::clamp(v, 0.f, 1.f), nullptr);
-        e->SetMute(v <= 0.001f, nullptr);
-        e->Release();
+// Issue #269: arrastar o volume travava e às vezes parava o WacOS por segundos. Cada movimento do mouse abria a saída
+// de som de novo na thread da interface (o serviço de áudio pode demorar) e, sem a marca do Shell, o aviso de "volume
+// mudado fora" (som.cpp) relia tudo de novo a cada passo. Agora vai numa thread, só o último valor, com a marca do Shell.
+const GUID CTX_SHELL_VOL = { 0x5f3c7a21, 0x9b4e, 0x4d6a, { 0x8e, 0x12, 0x6c, 0x0b, 0x77, 0x3a, 0x51, 0xd4 } };  // o mesmo de som.cpp
+std::atomic<float> g_volWant{ -1 };
+std::atomic<bool> g_volBusy{ false };
+void VolWorker() {
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IAudioEndpointVolume* e = Endpoint();
+    float v;
+    // issue #381: o mudo só vai quando muda de verdade, e o volume no máximo a cada 16 ms. Antes cada passo do arrasto
+    // mandava também SetMute(FALSE); com alguns drivers e processadores de som (APO) cada SetMute reinicia o som, o
+    // YouTube mostrava "Audio Renderer error" e era preciso reiniciar o serviço Áudio do Windows
+    BOOL mudo = FALSE;
+    if (e && FAILED(e->GetMute(&mudo))) mudo = -1;
+    while ((v = g_volWant.exchange(-1)) >= 0) {
+        if (!e) break;
+        e->SetMasterVolumeLevelScalar(v, &CTX_SHELL_VOL);
+        BOOL quer = v <= 0.001f;
+        if (quer != mudo) { e->SetMute(quer, &CTX_SHELL_VOL); mudo = quer; }
+        Sleep(16);
     }
+    if (e) e->Release();
+    if (SUCCEEDED(ci)) CoUninitialize();
+    g_volBusy = false;
+    if (g_volWant.load() >= 0 && !g_volBusy.exchange(true)) std::thread(VolWorker).detach();  // chegou um valor no fim
+}
+void SetVolume(float v) {
+    v = std::clamp(v, 0.f, 1.f);
+    g_volWant = v;
+    if (!g_volBusy.exchange(true)) std::thread(VolWorker).detach();
     std::lock_guard<std::mutex> l(g_mx);
     g_st.volume = v; g_st.mute = v <= 0.001f;
 }
@@ -1992,7 +2320,9 @@ void DragTo(float x) {
         g_brightWant = v;
         if (!g_brightBusy.exchange(true)) std::thread(BrightWorker).detach();
     }
-    Paint();
+    // issues #329/#269: um mouse de 1000 Hz mandava 1000 WM_MOUSEMOVE por segundo, e cada um redesenhava a Central
+    // inteira (vidro, blocos, ícones). Agora o desenho espera o próximo quadro da tela: um por quadro, o valor mais novo
+    ui::FrameClock(g_wnd, WM_CC_FRAME, true);
 }
 
 void OpenSettings(const wchar_t* page) { Close(); shell::OpenSettings(page); }
@@ -2013,7 +2343,7 @@ void Click(D2D1_POINT_2F p) {
             OpenSettings(pg[g_detail]); return;
         }
         case H_DET_ROW:
-            if (g_detail == D_WIFI) { if (hit->arg >= 0) { Close(); ShellExecuteW(nullptr, L"open", L"ms-availablenetworks:", nullptr, nullptr, SW_SHOWNORMAL); } else OpenSettings(L"wifi"); return; }
+            if (g_detail == D_WIFI) { if (hit->arg >= 0) { Close(); shell::Abrir(L"open", L"ms-availablenetworks:", nullptr, nullptr, SW_SHOWNORMAL); } else OpenSettings(L"wifi"); return; }
             if (g_detail == D_BT) { OpenSettings(L"bluetooth"); return; }
             if (g_detail == D_FOCO) {  // um modo: liga o Foco (notificações silenciadas) nele; o mesmo de novo desliga
                 int cur = FocoModo(st0.focus);
@@ -2035,7 +2365,7 @@ void Click(D2D1_POINT_2F p) {
                 Paint(); return;
             }
             return;
-        case H_NIGHT: Close(); ShellExecuteW(nullptr, L"open", L"ms-settings:nightlight", nullptr, nullptr, SW_SHOWNORMAL); return;
+        case H_NIGHT: Close(); shell::Abrir(L"open", L"ms-settings:nightlight", nullptr, nullptr, SW_SHOWNORMAL); return;
         case H_DET_PANEL: return;
         default: break;  // brilho, volume, Modo Escuro: o mesmo dos blocos
         }
@@ -2067,7 +2397,7 @@ void Click(D2D1_POINT_2F p) {
     case H_WIFI: if (Tahoe()) { OpenDetail(D_WIFI, hit->r); Paint(); return; } OpenSettings(L"wifi"); return;
     case H_BT: if (Tahoe()) { OpenDetail(D_BT, hit->r); Paint(); return; } OpenSettings(L"bluetooth"); return;
     case H_FOCUS_TEXT: OpenDetail(D_FOCO, hit->r); Paint(); return;
-    case H_AIRDROP: Close(); ShellExecuteW(nullptr, L"open", L"ms-settings:crossdevice", nullptr, nullptr, SW_SHOWNORMAL); return;
+    case H_AIRDROP: Close(); shell::Abrir(L"open", L"ms-settings:crossdevice", nullptr, nullptr, SW_SHOWNORMAL); return;
     case H_FOCUS: {  // Foco = notificações silenciadas
         DWORD v = st.focus ? 1 : 0;
         RegSetKeyValueW(HKEY_CURRENT_USER, PUSH, L"ToastEnabled", REG_DWORD, &v, sizeof(v));
@@ -2115,8 +2445,9 @@ void Click(D2D1_POINT_2F p) {
         SetForegroundWindow(g_wnd);
         break;
     }
-    case H_PLAY: MediaCommand(false); break;
-    case H_NEXT: MediaCommand(true); break;
+    case H_PLAY: MediaCommand(0); break;
+    case H_NEXT: MediaCommand(1); break;
+    case H_PREV: MediaCommand(2); break;
     case H_EDIT: OpenSettings(L"central"); return;
     case H_DARK: {  // Modo Escuro: o tema do Windows (como o botão de Aparência), e o Shell segue o Windows
         DWORD light = ui::Dark() ? 1 : 0;
@@ -2137,7 +2468,7 @@ void Click(D2D1_POINT_2F p) {
             DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
             AllowSetForegroundWindow(pid);
             PostMessageW(w, msg, 5, 0);
-        } else ShellExecuteW(nullptr, L"open", (shell::dir + L"\\" EXE_SCREENSHOT).c_str(), L"/5", nullptr, SW_SHOWNORMAL);
+        } else shell::Abrir(L"open", (shell::dir + L"\\" EXE_SCREENSHOT).c_str(), L"/5", nullptr, SW_SHOWNORMAL);
         return;
     }
     default: break;
@@ -2167,9 +2498,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CC_UPDATE: if (w == 1 && g_detail >= 0) Place(); Paint(); return 0;  // w 1: a lista do módulo expandido chegou
     case veil::WM_VEIL_CLICK: Close(); return 0;
     case WM_TIMER:
-        if (w == T_POLL && g_open && g_drag < 0) { ReadFast(); ReadMedia(); Paint(); }
+        if (w == T_POLL && g_open && g_drag < 0) {
+            if (g_detail == D_BT && GetTickCount64() - g_btReadAt >= 30000) LoadDetail(D_BT);
+            ReadFast(); ReadMedia(); Paint();
+        }
         return 0;
-    case WM_MOUSELEAVE: g_ccHover = { -1, -1 }; if (Tahoe()) Paint(); return 0;
+    case WM_MOUSELEAVE: g_ccHover = { -1, -1 }; if (Tahoe()) { Paint(); ui::FrameClock(h, WM_CC_FRAME, true); } return 0;  // o botão de Tela/Som some com fade
     case WM_LBUTTONDOWN:
         if (Tahoe() && !g_editing) { g_ccPress = Pt(l); g_ccPressAt = anim::Now(); ui::FrameClock(h, WM_CC_FRAME, true); }
         Click(Pt(l)); return 0;
@@ -2255,11 +2589,13 @@ bool central::Create(HINSTANCE hi) {
     g_tfBold = ui::Format(13, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_tfSmall = ui::Format(11, DWRITE_FONT_WEIGHT_NORMAL);
     g_tfTile = ui::Format(11, DWRITE_FONT_WEIGHT_MEDIUM, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-    g_tfGlyph = ui::Format(14, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-    for (auto* tf : { g_tfBold, g_tfSmall, g_tfGlyph }) if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
+    // linhas do detalhe Wi-Fi/Bluetooth: usavam o g_tfTile (centrado e no alto), o nome não ficava ao lado do ícone
+    // nem no meio da linha (achado no teste do Rust, 27/11/2026)
+    g_tfDet = ui::Format(11, DWRITE_FONT_WEIGHT_MEDIUM);
+    for (auto* tf : { g_tfBold, g_tfSmall, g_tfDet }) if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
     if (g_tfTile) g_tfTile->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-    for (auto* tf : { g_tfBold, g_tfSmall }) if (tf) {  // texto que não cabe termina em "…" (como no Mac), não cortado no meio
+    for (auto* tf : { g_tfBold, g_tfSmall, g_tfDet }) if (tf) {  // texto que não cabe termina em "…" (como no Mac), não cortado no meio
         IDWriteInlineObject* dots = nullptr;
         if (ui::dw) ui::dw->CreateEllipsisTrimmingSign(tf, &dots);
         tf->SetTrimming(&tr, dots);
@@ -2271,6 +2607,37 @@ bool central::Create(HINSTANCE hi) {
 }
 
 bool central::IsOpen() { return g_open; }
+bool central::SemBrilho() { return g_brilhoTem == 0; }
+
+// Brilho pelas teclas (F14/F15 do teclado do Mac; issue #38: "num PC de mesa o brilho só muda pela Central"): 16 passos,
+// pelo DDC/CI do monitor (ou pelo WMI na tela de notebook), e o aviso na Ilha. Ler o DDC/CI leva ~50-200 ms: em toques
+// seguidos (até 4 s) vale o último valor, sem ler de novo.
+void central::BrilhoPasso(int dir) {
+    std::thread([dir] {
+        static std::mutex mx;
+        static float ultimo = -1; static ULONGLONG quando = 0;
+        std::lock_guard<std::mutex> lk(mx);
+        float b = GetTickCount64() - quando < 4000 ? ultimo : -1;
+        if (b < 0) {
+            WithMonitor([&](HANDLE h) { DWORD mn = 0, cur = 0, mx2 = 100; if (GetMonitorBrightness(h, &mn, &cur, &mx2) && mx2 > mn) b = (float)(cur - mn) / (mx2 - mn); });
+            if (b < 0) {
+                HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                if (IWbemServices* sv = WmiAbre()) { b = WmiBrilhoLe(sv); sv->Release(); }
+                if (SUCCEEDED(ci)) CoUninitialize();
+                g_brightWmi = b >= 0;
+            } else g_brightWmi = false;
+        }
+        g_brilhoTem = b >= 0 ? 1 : 0;
+        if (b < 0) { Log(L"brilho: tecla, mas o monitor não aceita DDC/CI (ligue o DDC/CI no menu dele); F14/F15 voltam para os outros programas"); return; }
+        b = std::clamp(std::round(b * 16 + dir) / 16.f, 0.f, 1.f);
+        ultimo = b; quando = GetTickCount64();
+        { std::lock_guard<std::mutex> l(g_mx); g_st.bright = b; }
+        g_brightWant = b;
+        if (!g_brightBusy.exchange(true)) std::thread(BrightWorker).detach();
+        ilha::Brilho((int)std::lround(b * 100));
+        if (g_wnd) PostMessageW(g_wnd, WM_CC_UPDATE, 0, 0);
+    }).detach();
+}
 
 void central::Toggle() {
     if (g_open) { Close(); return; }
@@ -2281,6 +2648,13 @@ void central::Toggle() {
     std::thread([] {
         float b = -1;
         WithMonitor([&](HANDLE h) { DWORD mn = 0, cur = 0, mx = 100; if (GetMonitorBrightness(h, &mn, &cur, &mx) && mx > mn) b = (float)(cur - mn) / (mx - mn); });
+        if (b < 0) {  // sem DDC/CI: tela de notebook (WMI)
+            HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (IWbemServices* sv = WmiAbre()) { b = WmiBrilhoLe(sv); sv->Release(); }
+            if (SUCCEEDED(ci)) CoUninitialize();
+            g_brightWmi = b >= 0;
+        } else g_brightWmi = false;
+        g_brilhoTem = b >= 0 ? 1 : 0;  // monitor trocado ou DDC/CI ligado depois: a Central abrindo confere de novo
         { std::lock_guard<std::mutex> l(g_mx); g_st.bright = b; }
         if (g_wnd) PostMessageW(g_wnd, WM_CC_UPDATE, 0, 0);
     }).detach();
@@ -2295,4 +2669,16 @@ void central::Toggle() {
     SetFocus(g_wnd);
     SetTimer(g_wnd, T_POLL, 1000, nullptr);
     ui::FrameClock(g_wnd, WM_CC_FRAME, true);
+}
+
+void central::RefreshBluetoothBatteries() {
+    if (GetTickCount64() - g_btReadAt >= 10000 || !g_btReadAt) LoadDetail(D_BT);
+}
+
+std::vector<central::BluetoothBattery> central::BluetoothBatteries() {
+    std::vector<BluetoothBattery> result;
+    std::lock_guard<std::mutex> l(g_mx);
+    for (const auto& device : g_bts)
+        if (device.connected && device.battery >= 0) result.push_back({ device.address, device.name, device.battery });
+    return result;
 }

@@ -120,6 +120,8 @@ void PlaceCaretAtEnd();
 // tabela, anexos e Ferramentas de Escrita (botões da barra do macOS 26/27)
 void InsertTable(int rows, int cols);
 void InsertAttachment(const std::wstring& path);
+void ForgetImage(const std::wstring& path);   // o arquivo da imagem mudou: lê de novo
+extern bool (*OpenDrawing)(const std::wstring& path);  // clique duplo num anexo: true se a folha de desenho abriu
 enum Writing { W_PROOF, W_LIST, W_TABLE, W_UPPER, W_LOWER, W_TITLE };
 bool Transform(int kind);     // false: nada mudou
 bool InTable();
@@ -131,6 +133,11 @@ void CaretScreenRect(D2D1_RECT_F& r);   // em DIPs (para o IME)
 void Copy(bool cut);
 void Paste();
 bool HasSelection();
+// Ferramentas de Escrita com IA (main.cpp faz o pedido numa thread): o texto da seleção (parágrafos inteiros) ou da nota
+// toda, em Markdown simples (# títulos, - listas, - [ ] tarefas, | tabelas |); e a troca pelo texto que a IA devolveu.
+struct AiRange { Note* n = nullptr; int a = 0, b = -1; std::wstring antes; bool all = false; };
+AiRange AiTake();
+bool AiReplace(const AiRange& r, const std::wstring& markdown);  // false: a nota mudou enquanto a IA escrevia
 }
 
 // ---- main.cpp (para o editor avisar)

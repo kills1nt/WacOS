@@ -33,6 +33,7 @@
 namespace {
 
 const UINT WM_QL_READY = WM_APP + 91;
+const UINT WM_QL_FRAME = WM_APP + 141;  // quadro da animação de abrir e fechar (relógio da tela)
 const UINT WM_QL_MEDIA = WM_APP + 92;   // evento do MFPlay (vídeo/música pronto, terminou, erro)
 const float BAR = 38, R = 12, PAD = 0;
 HWND g_wnd;
@@ -57,6 +58,44 @@ float g_zoom = 1, g_panX, g_panY;
 bool g_panning; POINT g_panFrom; float g_panX0, g_panY0;
 D2D1_RECT_F g_bodyR;                 // onde a foto foi desenhada por último (DIP da janela)
 bool g_bodyFill;                     // a foto preenche a moldura (Golden Gate fora da tela cheia) ou cabe nela
+// Texto com rolagem (issue #8, carlosjrrr, 22/11/2026: antes só a primeira tela do arquivo aparecia e a roda não
+// fazia nada): a roda, as setas e Page Up/Down rolam, com a barrinha fina do Mac à direita enquanto há mais texto.
+float g_textY;                       // quanto o texto subiu (DIP)
+IDWriteTextLayout* g_textLay; float g_textLayW, g_textH;
+void TextoSolta() { if (g_textLay) { g_textLay->Release(); g_textLay = nullptr; } g_textY = 0; g_textH = 0; }
+void DrawTexto(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F body, float px, float py, bool dark) {
+    float w = std::max(10.f, body.right - body.left - 2 * px), vis = body.bottom - body.top;
+    if (!g_textLay || std::fabs(g_textLayW - w) > 0.5f) {
+        if (g_textLay) { g_textLay->Release(); g_textLay = nullptr; }
+        ui::dw->CreateTextLayout(g_text.c_str(), (UINT32)std::min<size_t>(g_text.size(), 300000), g_tfText, w, 1e7f, &g_textLay);
+        g_textLayW = w; g_textH = 0;
+        if (g_textLay) {  // o formato pode vir centrado: aqui é do topo, à esquerda, quebrando nas palavras
+            g_textLay->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            g_textLay->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            g_textLay->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        DWRITE_TEXT_METRICS tm{};
+        if (g_textLay && SUCCEEDED(g_textLay->GetMetrics(&tm))) g_textH = tm.height;
+    }
+    if (!g_textLay) return;
+    float maxY = std::max(0.f, g_textH + 2 * py - vis);
+    g_textY = std::clamp(g_textY, 0.f, maxY);
+    rt->DrawTextLayout({ body.left + px, body.top + py - g_textY }, g_textLay, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (maxY > 0) {  // a barrinha de rolagem
+        float tot = g_textH + 2 * py, th = std::max(28.f, vis * vis / tot), ty = body.top + 3 + (vis - 6 - th) * (g_textY / maxY);
+        D2D1_COLOR_F old = br->GetColor();
+        br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.35f) : D2D1::ColorF(0, 0, 0, 0.30f));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(body.right - 8, ty, body.right - 3.5f, ty + th), 2.25f, 2.25f), br);
+        br->SetColor(old);
+    }
+}
+bool TextoRola(float dy) {  // true se andou
+    if (g_text.empty()) return false;
+    float y0 = g_textY;
+    g_textY = std::max(0.f, g_textY + dy);  // o teto é preso no desenho (depende do tamanho do painel)
+    return g_textY != y0 || dy > 0;
+}
+
 // o retângulo da foto no corpo, com o zoom e o deslocamento (que fica preso: a foto não sai da moldura)
 D2D1_RECT_F PhotoRect(D2D1_RECT_F body, UINT iw, UINT ih, bool fill) {
     float bw = body.right - body.left, bh = body.bottom - body.top;
@@ -102,7 +141,13 @@ public:
     void STDMETHODCALLTYPE OnMediaPlayerEvent(MFP_EVENT_HEADER* e) override {
         if (!e) return;
         HWND w = FindWindowW(L"ShellQuickLook", nullptr);
-        if (e->eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET) PostMessageW(w, WM_QL_MEDIA, 1, FAILED(e->hrEvent));
+        if (e->eEventType == MFP_EVENT_TYPE_MEDIAITEM_CREATED) {
+            // o arquivo foi aberto fora da thread da interface (CreateMediaItemFromURL assíncrono): entra no player agora
+            auto* c = (MFP_MEDIAITEM_CREATED_EVENT*)e;
+            if (FAILED(e->hrEvent) || !c->pMediaItem || !e->pMediaPlayer || FAILED(e->pMediaPlayer->SetMediaItem(c->pMediaItem)))
+                PostMessageW(w, WM_QL_MEDIA, 3, FAILED(e->hrEvent) ? e->hrEvent : E_FAIL);
+        }
+        else if (e->eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET) PostMessageW(w, WM_QL_MEDIA, 1, FAILED(e->hrEvent));
         else if (e->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED) PostMessageW(w, WM_QL_MEDIA, 2, 0);
         else if (e->eEventType == MFP_EVENT_TYPE_ERROR) PostMessageW(w, WM_QL_MEDIA, 3, e->hrEvent);
     }
@@ -139,7 +184,6 @@ float Sc() { return ui::Scale(g_wnd); }
 float g_qlOp = 1, g_qlSc = 1;
 double g_qlAnimT0 = -1;
 bool g_qlAnimOut;
-const UINT_PTR T_QLANIM = 9;
 void CloseNow();
 void ApplyFade() {
     if (!g_back) return;
@@ -155,7 +199,7 @@ void AnimStep() {
     else { g_qlOp = e; g_qlSc = 0.94f + 0.06f * e; }
     ApplyFade();
     if (t >= 1) {
-        vsync::Kill(g_wnd, T_QLANIM);
+        ui::FrameClock(g_wnd, WM_QL_FRAME, false);
         g_qlAnimT0 = -1;
         if (g_qlAnimOut) { g_qlAnimOut = false; g_qlOp = g_qlSc = 1; CloseNow(); }
         else { g_qlOp = g_qlSc = 1; ApplyFade(); }
@@ -164,7 +208,7 @@ void AnimStep() {
 void AnimStart(bool out) {
     g_qlAnimOut = out;
     g_qlAnimT0 = anim::Now();
-    vsync::Set(g_wnd, T_QLANIM, 8);
+    ui::FrameClock(g_wnd, WM_QL_FRAME, true);
 }
 
 // Por cima do Finder (como o painel do Mac): fica "sempre visível" enquanto a janela da frente é do Finder ou do
@@ -202,9 +246,10 @@ bool IsTextFile(const std::wstring& p) {
 std::wstring ReadText(const std::wstring& p) {
     HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return L"";
-    std::vector<char> b(64 * 1024);
+    std::vector<char> b(1024 * 1024);  // com rolagem dá para ver o arquivo inteiro (até 1 MB)
     DWORD n = 0; ReadFile(f, b.data(), (DWORD)b.size(), &n, nullptr);
     CloseHandle(f);
+    if (n == b.size()) { int k = 0; while (n > 0 && k < 4 && ((BYTE)b[n - 1] & 0x80)) { n--; k++; } }  // cortado no meio de uma letra UTF-8
     b.resize(n);
     if (n >= 2 && (BYTE)b[0] == 0xFF && (BYTE)b[1] == 0xFE) return std::wstring((wchar_t*)(b.data() + 2), (n - 2) / 2);
     int off = n >= 3 && (BYTE)b[0] == 0xEF && (BYTE)b[1] == 0xBB && (BYTE)b[2] == 0xBF ? 3 : 0;
@@ -383,8 +428,8 @@ std::wstring OwnApp(const std::wstring& p, std::wstring& name) {
     return GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES ? full : L"";
 }
 void OpenPath(const std::wstring& p) {
-    if (!g_openExe.empty()) ShellExecuteW(nullptr, L"open", g_openExe.c_str(), (L"\"" + p + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
-    else if (!shell::OpenCalculator(p)) ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (!g_openExe.empty()) shell::Abrir(L"open", g_openExe.c_str(), (L"\"" + p + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    else if (!shell::OpenCalculator(p)) shell::Abrir(L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 std::wstring DefaultAppName(const std::wstring& p) {
@@ -641,7 +686,7 @@ void DrawGolden(ID2D1RenderTarget* rt, float W, float H, bool dark, bool glass) 
         br->SetColor(dark ? D2D1::ColorF(0.1f, 0.1f, 0.1f) : D2D1::ColorF(1, 1, 1));
         rt->FillRectangle(body, br);
         br->SetColor(text);
-        rt->DrawTextW(g_text.c_str(), (UINT32)std::min<size_t>(g_text.size(), 20000), g_tfText, D2D1::RectF(body.left + 18, body.top + 14, body.right - 18, body.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        DrawTexto(rt, br, body, 18, 14, dark);
     } else if (g_bmp) {  // a foto preenche a moldura
         // tela cheia: a foto inteira (o vidro aparece nas sobras); normal: o painel já tem a proporção da foto.
         // Com zoom, amplia em volta do ponteiro e o arrasto move (PhotoRect)
@@ -837,7 +882,7 @@ void Paint() {
             br->SetColor(D2D1::ColorF(1, 1, 1, 1));
             rt->FillRectangle(body, br);
             br->SetColor(D2D1::ColorF(0, 0, 0, 0.9f));
-            rt->DrawTextW(g_text.c_str(), (UINT32)std::min<size_t>(g_text.size(), 20000), g_tfText, D2D1::RectF(body.left + 14, body.top + 10, body.right - 14, body.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            DrawTexto(rt, br, body, 14, 10, false);
         } else {
             if (g_bmpRt != rt && g_bmp) { g_bmp->Release(); g_bmp = nullptr; }
             if (!g_bmp && !g_px.empty()) { g_bmp = ui::Bitmap(rt, g_iw, g_ih, g_px); g_bmpRt = rt; }
@@ -886,7 +931,7 @@ void Paint() {
     rt->PushAxisAlignedClip(body, D2D1_ANTIALIAS_MODE_ALIASED);
     if (!g_text.empty()) {
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.88f) : D2D1::ColorF(0, 0, 0, 0.88f));
-        rt->DrawTextW(g_text.c_str(), (UINT32)std::min<size_t>(g_text.size(), 20000), g_tfText, D2D1::RectF(body.left + 18, body.top + 14, body.right - 18, body.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        DrawTexto(rt, br, body, 18, 14, dark);
     } else {
         if (g_bmpRt != rt && g_bmp) { g_bmp->Release(); g_bmp = nullptr; }
         if (!g_bmp && !g_px.empty()) { g_bmp = ui::Bitmap(rt, g_iw, g_ih, g_px); g_bmpRt = rt; }
@@ -938,6 +983,7 @@ void Load(const std::wstring& path) {
     g_name = path.substr(path.find_last_of(L"\\/") + 1);
     g_app = DefaultAppName(path);
     g_text.clear(); g_px.clear(); g_iw = g_ih = 0;
+    TextoSolta();
     if (g_bmp) { g_bmp->Release(); g_bmp = nullptr; }
     int gen = ++g_gen;
     LoadInfo(path);
@@ -1109,7 +1155,11 @@ void MediaStart(const std::wstring& path) {
         for (HWND x : { g_vid, g_ctl, g_ctlBack }) if (x) apps::ours.push_back(x);
     }
     if (!g_mcb) g_mcb = new MediaCb;
-    if (FAILED(MFPCreateMediaPlayer(path.c_str(), FALSE, 0, g_mcb, g_vid, &g_mp))) { g_mp = nullptr; return; }
+    // O player nasce vazio e o arquivo abre em segundo plano (CreateMediaItemFromURL assíncrono). Com o caminho direto
+    // no MFPCreateMediaPlayer o Media Foundation abria o arquivo na thread da interface: o Dock e a barra de menus
+    // paravam ~1 s a cada vídeo aberto no Quick Look (sentinela: pilha no MFPlay.DLL, 30/11/2026)
+    if (FAILED(MFPCreateMediaPlayer(nullptr, FALSE, 0, g_mcb, g_vid, &g_mp))) { g_mp = nullptr; return; }
+    if (FAILED(g_mp->CreateMediaItemFromURL(path.c_str(), FALSE, 0, nullptr))) { MediaStop(); return; }
     g_mp->SetVolume(g_vol);
     g_mp->SetBorderColor(RGB(0, 0, 0));
     g_ctlMoveAt = GetTickCount();
@@ -1150,8 +1200,10 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == 8) { KeepTop(); return 0; }
-        if (w == T_QLANIM) { AnimStep(); return 0; }
         break;
+    case WM_QL_FRAME:
+        if (g_qlAnimT0 >= 0) AnimStep(); else ui::FrameClock(h, WM_QL_FRAME, false);
+        return 0;
     case WM_QL_READY: {
         auto* r = (std::tuple<int, UINT, UINT, std::vector<BYTE>>*)l;
         if (std::get<0>(*r) == g_gen && !g_hasVideo) {
@@ -1171,6 +1223,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return HTCLIENT;
     }
     case WM_MOUSEWHEEL: {  // zoom da foto em volta do ponteiro (issue #8)
+        if (!g_text.empty()) { TextoRola(-GET_WHEEL_DELTA_WPARAM(w) * 0.6f); dica::Esconde(); Paint(); return 0; }  // texto: rola
         if (!Zoomable()) return 0;
         POINT p{ (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &p);
         float sc = Sc(), x = p.x / sc, y = p.y / sc;
@@ -1272,6 +1325,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_ESCAPE && g_full) { g_full = false; ZoomReset(); Place(); Paint(); SyncBack(); return 0; }
         if (w == VK_ESCAPE || w == VK_SPACE) { quicklook::Close(); return 0; }
         if (w == VK_RETURN) { std::wstring p = g_path; quicklook::Close(); OpenPath(p); return 0; }
+        if (!g_text.empty()) {  // texto: setas, Page Up/Down, Home/End rolam
+            RECT cr; GetClientRect(h, &cr);
+            float pg = std::max(60.f, cr.bottom / Sc() - BAR - 40);
+            float dy = w == VK_DOWN ? 40.f : w == VK_UP ? -40.f : w == VK_NEXT ? pg : w == VK_PRIOR ? -pg : w == VK_END ? 1e7f : w == VK_HOME ? -1e7f : 0.f;
+            if (dy != 0) { TextoRola(dy); Paint(); }
+        }
         return 0;
     case WM_MOVE: Paint(); return 0;
     case WM_WINDOWPOSCHANGED: SyncBack(); break;
@@ -1322,7 +1381,7 @@ std::wstring quicklook::Path() { return IsOpen() ? g_path : L""; }
 namespace {
 void CloseNow() {
     if (!g_wnd) return;
-    vsync::Kill(g_wnd, T_QLANIM); g_qlAnimT0 = -1; g_qlAnimOut = false; g_qlOp = g_qlSc = 1;
+    ui::FrameClock(g_wnd, WM_QL_FRAME, false); g_qlAnimT0 = -1; g_qlAnimOut = false; g_qlOp = g_qlSc = 1;
     MediaStop();
     HandlerStop();
     ZoomReset();

@@ -17,6 +17,8 @@
 // da mesa ou para outra casa da grade), soltar arquivos de fora, F2 renomeia, Delete vai para a Lixeira,
 // Ctrl+C/X/V, menu de contexto (o nosso, com as extensões do Windows) e o menu do fundo do Mac.
 #include "shell.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
+#include "../comum/ajustes_arquivo.h"
 #include <dwmapi.h>
 #include "../menu/context_menu.h"
 #include <shlobj.h>
@@ -172,6 +174,30 @@ std::wstring Known(REFKNOWNFOLDERID id) {
 std::wstring Parent(const std::wstring& p) { size_t s = p.find_last_of(L'\\'); return s == std::wstring::npos ? p : p.substr(0, s); }
 
 Mon* Primary() { for (auto& m : g_mons) if (m.primary) return &m; return g_mons.empty() ? nullptr : &g_mons[0]; }
+
+// Dona das operações de arquivo da mesa (soltar, colar, apagar, renomear). Era a própria janela da mesa, que se
+// prende sempre no fundo (WM_WINDOWPOSCHANGING): a janela do Windows com a pergunta "substituir ou pular" e o
+// progresso nascem acima da dona e iam junto para o fundo, atrás de tudo — soltando arquivos do WinRAR na mesa a
+// pergunta "não aparecia" (Reddit) e a cópia ficava parada esperando a resposta. Esta é uma janela escondida do
+// tamanho do monitor principal (as do Windows se centralizam nela), livre na ordem das janelas.
+HWND DonoOperacoes() {
+    static HWND dono;
+    if (dono && IsWindow(dono)) {
+        if (Mon* p = Primary()) SetWindowPos(dono, nullptr, p->r.left, p->r.top, p->r.right - p->r.left, p->r.bottom - p->r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return dono;
+    }
+    static bool registrada;
+    if (!registrada) {
+        WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = shell::inst; wc.lpszClassName = L"ShellMesaDono";
+        RegisterClassW(&wc);
+        registrada = true;
+    }
+    Mon* p = Primary();
+    RECT r = p ? p->r : RECT{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    dono = CreateWindowExW(WS_EX_TOOLWINDOW, L"ShellMesaDono", L"", WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                           nullptr, nullptr, shell::inst, nullptr);
+    return dono ? dono : (p ? p->h : nullptr);
+}
 Mon* MonOf(HWND h) { for (auto& m : g_mons) if (m.h == h) return &m; return nullptr; }
 void Invalidate(Mon& m);
 float Sc() { Mon* p = Primary(); return p && p->h ? GetDpiForWindow(p->h) / 96.f : 1.f; }
@@ -247,8 +273,14 @@ void CloseGhostExplorers(double minAge, const wchar_t* why) {
     }
 }
 
-void StartExplorer(const wchar_t* why) {
+// fundo = chamado pelo Tick da thread da interface: a espera pela mesa do Explorador (até 16,5 s) vai para outra thread.
+// Antes ela ficava na thread da interface e, no login com o Shell registrado, o WacOS ficava parado 16 s inteiros quando
+// o Explorador demorava (issue #199: a sentinela pegou 16453 ms nesse Sleep). Ao sair (e no vigia) continua esperando:
+// o processo pode acabar antes de uma thread devolver o valor do Winlogon.
+std::atomic<bool> g_trocandoShell;
+void StartExplorer(const wchar_t* why, bool fundo = false) {
     if (ExplorerProgman()) return;
+    if (g_trocandoShell) return;  // outra abertura ainda está esperando a mesa dele
     CloseGhostExplorers(0, L"antes de abrir o Explorador");  // senão o Explorador novo trava
     // Com o WacOSShell como shell do Windows, o explorer.exe se abre só como janela de pasta. Por alguns
     // segundos o valor volta a ser explorer.exe (ele confere ao abrir) e depois é devolvido.
@@ -267,10 +299,16 @@ void StartExplorer(const wchar_t* why) {
         Log(L"mesa: Explorador aberto de novo (%ls)", why);
     } else Log(L"mesa: ERRO abrindo o Explorador (%lu)", GetLastError());
     if (swap) {
-        for (int i = 0; i < 60 && !ExplorerProgman(); i++) Sleep(250);  // até 15 s pela mesa dele
-        Sleep(1500);
-        RegSetKeyValueW(HKEY_CURRENT_USER, WINLOGON, L"Shell", REG_SZ, saved.c_str(), (DWORD)(saved.size() + 1) * 2);
-        Log(L"mesa: Winlogon Shell devolvido (%ls); Explorador %ls", saved.c_str(), ExplorerProgman() ? L"é a mesa" : L"NÃO virou a mesa");
+        auto espera = [saved] {
+            for (int i = 0; i < 60 && !ExplorerProgman(); i++) Sleep(250);  // até 15 s pela mesa dele
+            Sleep(1500);
+            RegSetKeyValueW(HKEY_CURRENT_USER, WINLOGON, L"Shell", REG_SZ, saved.c_str(), (DWORD)(saved.size() + 1) * 2);
+            Log(L"mesa: Winlogon Shell devolvido (%ls); Explorador %ls", saved.c_str(), ExplorerProgman() ? L"é a mesa" : L"NÃO virou a mesa");
+            g_trocandoShell = false;
+        };
+        g_trocandoShell = true;
+        if (fundo) std::thread(espera).detach();
+        else espera();
     }
 }
 
@@ -437,15 +475,17 @@ bool Blocked(int col, int row) {
 }
 
 void SavePositions() {
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, g_posFile.c_str(), L"w, ccs=UTF-8") || !fp) return;
+    // atômico (.tmp + troca): o Shell encerrado no meio da gravação deixava o mesa.txt vazio (ícones embaralhados)
+    std::wstring s;
+    wchar_t b[96];
     for (auto& [k, v] : g_pos) {
         auto o = g_off.find(k);
         if (o != g_off.end() && (o->second.first != 0 || o->second.second != 0))
-            fwprintf(fp, L"%d,%d,%.1f,%.1f|%ls\n", v.first, v.second, o->second.first, o->second.second, k.c_str());
-        else fwprintf(fp, L"%d,%d|%ls\n", v.first, v.second, k.c_str());
+            swprintf_s(b, L"%d,%d,%.1f,%.1f|", v.first, v.second, o->second.first, o->second.second);
+        else swprintf_s(b, L"%d,%d|", v.first, v.second);
+        s += b; s += k; s += L'\n';
     }
-    fclose(fp);
+    ajarq::GravarTexto(g_posFile, s);
 }
 void LoadPositions() {
     g_pos.clear(); g_off.clear();
@@ -629,7 +669,16 @@ void QueueIcons() {
     int gen = g_iconGen.load();
     int px = (int)std::lround(ICON * Sc());
     HWND ctl = g_ctl;
-    std::thread([todo, gen, px, ctl] {
+    // issue #48: a pasta do tema (a mesma do Finder): Tahoe e Golden Gate com a do MacTahoe, Leopard com a azul do 10.5.
+    // Antes a mesa usava sempre o ícone do sistema (a pasta do Sequoia do pacote de ícones).
+    std::wstring pastaTema;
+    if (liquid::Leopard() || liquid::On()) {
+        wchar_t e[MAX_PATH]; GetModuleFileNameW(nullptr, e, MAX_PATH);
+        std::wstring d = e; d = d.substr(0, d.find_last_of(L'\\')); d = d.substr(0, d.find_last_of(L'\\'));  // bin\ -> a pasta do WacOS
+        pastaTema = d + (liquid::Leopard() ? L"\\icones\\leopard\\folder default.png" : L"\\icones\\tahoe\\folder default.png");
+        if (GetFileAttributesW(pastaTema.c_str()) == INVALID_FILE_ATTRIBUTES) pastaTema.clear();
+    }
+    std::thread([todo, gen, px, ctl, pastaTema] {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         int n = 0;
         for (auto& p : todo) {
@@ -638,9 +687,19 @@ void QueueIcons() {
             // nativo: pasta comum com a pasta do Mac (do pacote de ícones). Sem isto vinha o ícone de pasta do Windows,
             // que na VM (sem a troca de ícones do sistema do PC) é uma folha branca. Pasta com ícone próprio (desktop.ini) fica.
             bool got = false;
-            DWORD at = shell::nativo ? GetFileAttributesW(p.c_str()) : INVALID_FILE_ATTRIBUTES;
-            if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY) && GetFileAttributesW((p + L"\\desktop.ini").c_str()) == INVALID_FILE_ATTRIBUTES) {
-                std::wstring png = ui::PackIcon(L"folder default");
+            // issue #306: no Sequoia também (antes só nos temas de vidro e no nativo vinha a pasta do Mac; no resto, a
+            // amarela do Windows). E o desktop.ini só conta quando ele troca o ícone (muitos só traduzem o nome).
+            DWORD at = GetFileAttributesW(p.c_str());
+            auto iconeProprio = [](const std::wstring& pasta) {
+                std::wstring ini = pasta + L"\\desktop.ini";
+                if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+                wchar_t v[MAX_PATH] = {};
+                if (GetPrivateProfileStringW(L".ShellClassInfo", L"IconResource", L"", v, MAX_PATH, ini.c_str()) && v[0]) return true;
+                if (GetPrivateProfileStringW(L".ShellClassInfo", L"IconFile", L"", v, MAX_PATH, ini.c_str()) && v[0]) return true;
+                return GetPrivateProfileStringW(L".ShellClassInfo", L"CLSID", L"", v, MAX_PATH, ini.c_str()) && v[0];  // pasta especial
+            };
+            if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY) && !iconeProprio(p)) {
+                std::wstring png = !pastaTema.empty() ? pastaTema : ui::PackIcon(L"folder default");
                 got = !png.empty() && ui::LoadPng(png, l.w, l.h, l.px);
             }
             if (!got && !ui::FileImage(p, px, l.w, l.h, l.px)) continue;
@@ -706,7 +765,7 @@ void EnsureFormat() {
     if (g_tf && g_tfScale == s && pt == g_textoPt) return;
     if (g_tf) g_tf->Release();
     g_tf = nullptr; g_tfScale = s; pt = g_textoPt;
-    ui::dw->CreateTextFormat(ui::family.c_str(), nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+    cjk::Format(ui::dw, ui::family.c_str(), nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                              g_textoPt * s, L"", &g_tf);
     if (!g_tf) return;
     g_tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -718,6 +777,7 @@ void EnsureFormat() {
     if (ell) ell->Release();
 }
 
+bool LabelOnLight(const D2D1_RECT_F& lb);  // abaixo (issue #161)
 void DrawIcons(ID2D1RenderTarget* rt) {
     EnsureFormat();
     if (!g_br) rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_br);
@@ -768,18 +828,20 @@ void DrawIcons(ID2D1RenderTarget* rt) {
         IDWriteTextLayout* lay = nullptr;
         ui::dw->CreateTextLayout(it.name.c_str(), (UINT32)it.name.size(), g_tf, lb.right - lb.left, lb.bottom - lb.top, &lay);
         if (!lay) continue;
+        const bool claro = !it.sel && LabelOnLight(lb);
         if (it.sel) {
             DWRITE_TEXT_METRICS tm{}; lay->GetMetrics(&tm);
             float h = std::min(tm.height, lb.bottom - lb.top);
             g_br->SetColor(D2D1::ColorF(0.04f, 0.38f, 0.88f, 1));
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(lb.left + tm.left - 4 * s, lb.top - 1 * s, lb.left + tm.left + tm.width + 4 * s, lb.top + h + 1 * s), 4 * s, 4 * s), g_br);
-        } else {  // sombra do nome, como no Mac
+        } else if (!claro) {  // sombra do nome, como no Mac
             g_br->SetColor(D2D1::ColorF(0, 0, 0, 0.30f));
             rt->DrawTextLayout(D2D1::Point2F(lb.left, lb.top + 1.5f * s), lay, g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             g_br->SetColor(D2D1::ColorF(0, 0, 0, 0.55f));
             rt->DrawTextLayout(D2D1::Point2F(lb.left, lb.top + 1 * s), lay, g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
-        g_br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+        if (claro) g_br->SetColor(D2D1::ColorF(0.08f, 0.08f, 0.09f, 1));  // papel de parede claro: nome escuro (issue #161)
+        else g_br->SetColor(D2D1::ColorF(1, 1, 1, 1));
         rt->DrawTextLayout(D2D1::Point2F(lb.left, lb.top), lay, g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         lay->Release();
     }
@@ -796,6 +858,93 @@ void DrawIcons(ID2D1RenderTarget* rt) {
 // de outro programa ali dentro, a mesa vira transparente (janela em camadas, alfa por pixel): só os ícones, sobre
 // um fundo de alfa 1/255 (invisível, mas ainda recebe os cliques da mesa: seleção, botão direito, arrastar).
 bool g_live;
+// Papel de parede animado: o papel de parede é uma janela de outro programa atrás da mesa transparente, então o
+// brilho é medido na tela de verdade, atrás do nome. BitBlt da tela sem CAPTUREBLT não inclui janelas em camadas, e a
+// mesa transparente é uma: sai o papel de parede sem os nossos ícones. A cópia da tela espera o DWM e a placa de
+// vídeo: medido com o Wallpaper Engine rodando, 13 ms por nome na mediana e até 1,5 s, e um pedaço de 1100×900 até
+// 1 s. Por isso nada disso roda na thread da interface (lá travava a mesa, a barra e o Dock a cada 2 s até o vigia
+// reiniciar o Shell): uma thread própria copia, a cada ~2 s, só o retângulo que junta os nomes, numa cópia só, e
+// guarda a mediana do brilho de cada nome (o que sobrar de texto por cima não decide). O Tick só lê o resultado e
+// decide a cor com folga (escurece acima de 0,72, volta abaixo de 0,62), para o nome não trocar de cor sem parar.
+std::map<std::pair<int, int>, bool> g_liveLight;  // só a thread da interface
+std::pair<int, int> LabelKey(const D2D1_RECT_F& lb) { return { (int)std::lround(lb.left), (int)std::lround(lb.top) }; }
+struct LiveLabel { std::pair<int, int> key; RECT r; };  // r: na tela
+std::mutex g_lsMx;
+std::vector<LiveLabel> g_lsPedido;                 // os nomes a medir (a interface atualiza)
+std::map<std::pair<int, int>, float> g_lsBrilho;   // o último brilho medido de cada nome (a thread atualiza)
+std::atomic<bool> g_lsRodando{ false }, g_lsThread{ false };
+void LiveSampler() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = nullptr; BYTE* bits = nullptr; int bw = 0, bh = 0;
+    while (g_lsRodando) {
+        std::vector<LiveLabel> pedido;
+        { std::lock_guard<std::mutex> l(g_lsMx); pedido = g_lsPedido; }
+        RECT u{ LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN };
+        for (auto& p : pedido) { u.left = std::min(u.left, p.r.left); u.top = std::min(u.top, p.r.top); u.right = std::max(u.right, p.r.right); u.bottom = std::max(u.bottom, p.r.bottom); }
+        int w = (int)(u.right - u.left), h = (int)(u.bottom - u.top);
+        if (dc && !pedido.empty() && w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+            if (w != bw || h != bh) {
+                if (bmp) { DeleteObject(bmp); bmp = nullptr; bits = nullptr; }
+                BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB };
+                bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+                if (bmp) SelectObject(dc, bmp);
+                bw = bmp ? w : 0; bh = bmp ? h : 0;
+            }
+            HDC scr = bmp ? GetDC(nullptr) : nullptr;
+            bool ok = scr && BitBlt(dc, 0, 0, w, h, scr, u.left, u.top, SRCCOPY);  // sem CAPTUREBLT: janelas em camadas fora
+            if (scr) ReleaseDC(nullptr, scr);
+            if (ok) {
+                GdiFlush();
+                std::map<std::pair<int, int>, float> res;
+                for (auto& p : pedido) {
+                    UINT32 hist[256] = {}, n = 0;
+                    for (LONG y = std::max(p.r.top, u.top); y < std::min(p.r.bottom, u.bottom); y++)
+                        for (LONG x = std::max(p.r.left, u.left); x < std::min(p.r.right, u.right); x++) {
+                            const BYTE* px = bits + ((size_t)(y - u.top) * w + (x - u.left)) * 4;  // BGRA
+                            hist[std::min(255, (int)std::lround(0.2126f * px[2] + 0.7152f * px[1] + 0.0722f * px[0]))]++; n++;
+                        }
+                    if (!n) continue;
+                    UINT32 acc = 0; int med = 0;
+                    for (; med < 255 && (acc += hist[med]) <= n / 2; med++) {}
+                    res[p.key] = med / 255.f;
+                }
+                std::lock_guard<std::mutex> l(g_lsMx); g_lsBrilho.swap(res);
+            }
+        }
+        for (int i = 0; i < 20 && g_lsRodando; i++) Sleep(100);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+    { std::lock_guard<std::mutex> l(g_lsMx); g_lsBrilho.clear(); }
+    g_lsThread = false;
+}
+void RefreshLiveLabels();  // abaixo, depois do LabelBox
+
+// Papel de parede claro (branco, por exemplo): o nome branco do ícone sumia (issue #161). Mede o brilho médio do papel
+// de parede atrás do nome: se for claro, o nome sai escuro. No papel de parede animado o papel de parede não está na
+// mesa: vale a medida da tela (acima).
+bool LabelOnLight(const D2D1_RECT_F& lb) {
+    if (g_live) { auto it = g_liveLight.find(LabelKey(lb)); return it != g_liveLight.end() && it->second; }
+    Mon* p = Primary();
+    if (!p || !p->wallDC || !p->wall) return false;
+    static HDC dc = nullptr; static HBITMAP bmp = nullptr; static BYTE* bits = nullptr;
+    if (!dc) {
+        BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), 1, -1, 1, 32, BI_RGB };
+        dc = CreateCompatibleDC(nullptr);
+        bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0) : nullptr;
+        if (!dc || !bmp || !bits) return false;
+        SelectObject(dc, bmp);
+        SetStretchBltMode(dc, HALFTONE);
+    }
+    BITMAP bm{};
+    if (!GetObjectW(p->wall, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
+    int x = std::clamp((int)lb.left, 0, (int)bm.bmWidth - 1), y = std::clamp((int)lb.top, 0, (int)bm.bmHeight - 1);
+    int w = std::clamp((int)(lb.right - lb.left), 1, (int)bm.bmWidth - x), h = std::clamp((int)(lb.bottom - lb.top), 1, (int)bm.bmHeight - y);
+    if (!StretchBlt(dc, 0, 0, 1, 1, p->wallDC, x, y, w, h, SRCCOPY)) return false;
+    GdiFlush();
+    float lum = (0.2126f * bits[2] + 0.7152f * bits[1] + 0.0722f * bits[0]) / 255.f;  // BGRA
+    return lum > 0.72f;
+}
 bool LiveWallpaperNow() {
     HWND pm = FindWindowW(L"Progman", nullptr);
     DWORD exPid = 0; if (pm) GetWindowThreadProcessId(pm, &exPid);
@@ -848,9 +997,60 @@ void Invalidate(Mon& m) {
     last = now;
     PaintLayered(m);
 }
+// Com o papel de parede animado a mesa fica transparente, e por baixo dela apareciam também os ícones da mesa do
+// Explorador (SHELLDLL_DefView, filha da Progman ou da WorkerW), ao lado dos nossos. Enquanto a mesa está
+// transparente a lista de ícones do Explorador fica escondida. A janela escondida leva a propriedade abaixo: só as
+// marcadas voltam (ao sair do modo animado, ao fechar a mesa e no vigia, se o Shell cair), e uma mesa sem ícones
+// escolhida pelo usuário no Explorador não é mexida.
+const wchar_t* const PROP_ICONES = L"WacOSEscondeuIcones";
+template <class F> void ForEachExplorerIconView(F f) {
+    DWORD me = GetCurrentProcessId();
+    auto in = [&](HWND parent) {
+        for (HWND dv = nullptr; parent && (dv = FindWindowExW(parent, dv, L"SHELLDLL_DefView", nullptr));) {
+            DWORD pid = 0; GetWindowThreadProcessId(dv, &pid);
+            if (pid && pid != me) f(dv);
+        }
+    };
+    in(FindWindowW(L"Progman", nullptr));
+    for (HWND w = nullptr; (w = FindWindowExW(nullptr, w, L"WorkerW", nullptr));) in(w);
+}
+// Issue #352: escondendo a SHELLDLL_DefView inteira, o Lively Wallpaper achava que a mesa do Windows tinha sido
+// refeita (ele procura a WorkerW pela DefView) e reiniciava o papel de parede sem parar, abrindo e fechando. Agora só a
+// lista de ícones dentro dela (SysListView32 "FolderView") some; a DefView continua como o Windows deixou.
+HWND IconList(HWND dv) { HWND l = FindWindowExW(dv, nullptr, L"SysListView32", nullptr); return l ? l : nullptr; }
+int HideExplorerIcons() {
+    int n = 0;
+    ForEachExplorerIconView([&](HWND dv) {
+        HWND l = IconList(dv);
+        if (!l || !IsWindowVisible(l)) return;
+        SetPropW(l, PROP_ICONES, (HANDLE)1);
+        ShowWindow(l, SW_HIDE);
+        n++;
+    });
+    return n;
+}
+int RestoreExplorerIcons() {  // também roda no vigia (outro processo): sem Log
+    int n = 0;
+    ForEachExplorerIconView([&](HWND dv) {
+        for (HWND w : { dv, IconList(dv) }) {  // dv: escondida pela build-60 (a DefView inteira)
+            if (!w || !GetPropW(w, PROP_ICONES)) continue;
+            RemovePropW(w, PROP_ICONES);
+            ShowWindow(w, SW_SHOWNA);
+            n++;
+        }
+    });
+    return n;
+}
+
 void SetLive(bool on) {
-    if (on == g_live) return;
+    if (on == g_live) {
+        // o Explorador pode recriar a mesa com o modo animado ligado: a lista nova nasce visível
+        if (on && HideExplorerIcons()) Log(L"mesa: ícones da mesa do Explorador escondidos de novo (mesa recriada)");
+        return;
+    }
     g_live = on;
+    if (on) { if (HideExplorerIcons()) Log(L"mesa: ícones da mesa do Explorador escondidos (papel de parede animado)"); }
+    else if (RestoreExplorerIcons()) Log(L"mesa: ícones da mesa do Explorador de volta");
     for (auto& m : g_mons) {
         LONG ex = GetWindowLongW(m.h, GWL_EXSTYLE);
         SetWindowLongW(m.h, GWL_EXSTYLE, on ? (ex | WS_EX_LAYERED) : (ex & ~WS_EX_LAYERED));
@@ -862,6 +1062,7 @@ void SetLive(bool on) {
             RedrawWindow(m.h, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
         }
     }
+    RefreshLiveLabels();  // já em camadas: a medida da tela não pega a própria mesa (desligado: só limpa)
     Log(L"mesa: papel de parede animado %ls", on ? L"detectado: a mesa fica transparente (só os ícones)" : L"saiu: a mesa volta a desenhar o papel de parede");
 }
 
@@ -873,12 +1074,15 @@ void Paint(Mon& m) {
         RECT u = ps.rcPaint;
         BitBlt(m.bufDC, u.left, u.top, u.right - u.left, u.bottom - u.top, m.wallDC, u.left, u.top, SRCCOPY);
         if (m.primary && m.rt) {
-            RECT full{ 0, 0, W, H };
-            if (SUCCEEDED(m.rt->BindDC(m.bufDC, &full))) {
+            // o desenho só no pedaço que mudou: ligado à tela inteira, o EndDraw copiava a tela toda a cada movimento
+            // do mouse (o retângulo de seleção travava em telas grandes; Reddit, 21/11/2026)
+            if (SUCCEEDED(m.rt->BindDC(m.bufDC, &u))) {
                 m.rt->BeginDraw();
+                m.rt->SetTransform(D2D1::Matrix3x2F::Translation(-(float)u.left, -(float)u.top));
                 m.rt->PushAxisAlignedClip(D2D1::RectF((float)u.left, (float)u.top, (float)u.right, (float)u.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
                 DrawIcons(m.rt);
                 m.rt->PopAxisAlignedClip();
+                m.rt->SetTransform(D2D1::Matrix3x2F::Identity());
                 if (m.rt->EndDraw() == D2DERR_RECREATE_TARGET) {
                     for (auto& it : g_items) { if (it.bmp) it.bmp->Release(); it.bmp = nullptr; }
                     if (g_br) { g_br->Release(); g_br = nullptr; }
@@ -956,11 +1160,13 @@ void DeleteSelection(bool permanent) {
     if (sel.empty()) return;
     IFileOperation* op = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) return;
-    Mon* p = Primary();
-    op->SetOwnerWindow(p ? p->h : nullptr);
+    op->SetOwnerWindow(DonoOperacoes());
     op->SetOperationFlags(permanent ? FOF_WANTNUKEWARNING : (FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_NOCONFIRMATION));
     int n = 0;
     for (int i : sel) {
+        // issue #100: pasta especial ou raiz de disco (atalhos na mesa apontam para o próprio atalho, que pode ir) não vai
+        if (shell::PastaProtegida(g_items[i].path)) { Log(L"mesa: '%ls' é uma pasta do sistema: não vai para a Lixeira", g_items[i].path.c_str()); continue; }
+        Log(L"mesa: para a Lixeira: %ls", g_items[i].path.c_str());
         IShellItem* si = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(g_items[i].path.c_str(), nullptr, IID_PPV_ARGS(&si)))) { if (SUCCEEDED(op->DeleteItem(si, nullptr))) n++; si->Release(); }
     }
@@ -1006,8 +1212,7 @@ void EndEdit(bool commit) {
         IFileOperation* op = nullptr; IShellItem* si = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op))) &&
             SUCCEEDED(SHCreateItemFromParsingName(g_items[idx].path.c_str(), nullptr, IID_PPV_ARGS(&si)))) {
-            Mon* p = Primary();
-            op->SetOwnerWindow(p ? p->h : nullptr);
+            op->SetOwnerWindow(DonoOperacoes());
             op->SetOperationFlags(FOF_ALLOWUNDO);
             op->RenameItem(si, text.c_str(), nullptr);
             HRESULT hr = op->PerformOperations();
@@ -1141,7 +1346,7 @@ struct DeskDrop : IDropTarget {
         Redraw();
         if (want == -3) return false;
         std::wstring path = want >= 0 ? g_items[want].path : g_userDesk;
-        ctxmenu::GetUIObject(hwnd, { path }, IID_IDropTarget, (void**)&fwd);
+        ctxmenu::GetUIObject(DonoOperacoes(), { path }, IID_IDropTarget, (void**)&fwd);  // dona livre: a pergunta de substituir não vai para o fundo
         if (fwd) { fwd->DragEnter(obj, keys, pt, eff); return true; }
         *eff = DROPEFFECT_NONE;
         return true;
@@ -1275,7 +1480,7 @@ void BackgroundMenu(HWND h, POINT screen) {
     case ID_INFO: ctxmenu::InvokeVerb(h, Parent(g_userDesk), { g_userDesk }, "properties"); break;
     case ID_PASTE: {
         int c, r; CellAt(client, c, r); g_dropHint = { c, r }; g_dropHintAt = GetTickCount();
-        ctxmenu::InvokeVerb(h, g_userDesk, {}, "paste");
+        ctxmenu::InvokeVerb(DonoOperacoes(), g_userDesk, {}, "paste");
         break;
     }
     case ID_WALL: shell::OpenSettings(L"fundo"); break;
@@ -1373,8 +1578,10 @@ LRESULT CALLBACK DeskProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!g_items[i].sel) g_items[i].sel = true;
             StartDrag(i);
         } else if (g_band) {
+            RECT antes{ std::min(g_bandA.x, g_bandB.x), std::min(g_bandA.y, g_bandB.y), std::max(g_bandA.x, g_bandB.x), std::max(g_bandA.y, g_bandB.y) };
             g_bandB = p;
             RECT b{ std::min(g_bandA.x, p.x), std::min(g_bandA.y, p.y), std::max(g_bandA.x, p.x), std::max(g_bandA.y, p.y) };
+            RECT sujo; UnionRect(&sujo, &antes, &b);  // o que redesenhar: o retângulo de antes e o de agora
             for (int i = 0; i < (int)g_items.size(); i++) {
                 auto& it = g_items[i];
                 if (it.col < 0) continue;
@@ -1382,9 +1589,21 @@ LRESULT CALLBACK DeskProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 RECT r{ (LONG)a.left, (LONG)a.top, (LONG)a.right, (LONG)lb.bottom }, x;
                 bool in = IntersectRect(&x, &r, &b) != FALSE;
                 bool orig = i < (int)g_bandOrig.size() && g_bandOrig[i];
-                it.sel = orig != in;
+                bool sel = orig != in;
+                if (sel != it.sel) {  // mudou: o ícone e o nome (no tamanho de antes e no de depois) entram no pedaço a redesenhar
+                    RECT ir{ (LONG)std::floor(std::min(a.left, lb.left)), (LONG)std::floor(a.top), (LONG)std::ceil(std::max(a.right, lb.right)), (LONG)std::ceil(lb.bottom) };
+                    UnionRect(&sujo, &sujo, &ir);
+                    it.sel = sel;
+                    D2D1_RECT_F lb2 = LabelBox(it);  // o nome selecionado pode aparecer inteiro (mais linhas)
+                    RECT ir2{ (LONG)std::floor(lb2.left), (LONG)std::floor(lb2.top), (LONG)std::ceil(lb2.right), (LONG)std::ceil(lb2.bottom) };
+                    UnionRect(&sujo, &sujo, &ir2);
+                }
+                it.sel = sel;
             }
-            Redraw();
+            // só o pedaço que mudou (antes: a tela inteira a cada movimento do mouse); no papel de parede animado a mesa
+            // é uma janela em camadas e o desenho é sempre inteiro (Invalidate já limita a ~60 por segundo)
+            if (g_live) Redraw();
+            else if (Mon* pm = Primary()) { InflateRect(&sujo, 10, 10); InvalidateRect(pm->h, &sujo, FALSE); }
         }
         return 0;
     }
@@ -1447,7 +1666,7 @@ LRESULT CALLBACK DeskProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case VK_ESCAPE: for (auto& it : g_items) it.sel = false; Redraw(); return 0;
         case 'A': if (ctrl) { for (auto& it : g_items) it.sel = true; Redraw(); } return 0;
         case 'C': case 'X': if (ctrl && !sel.empty()) { std::wstring f; auto ps = SelPaths(-1, &f); ctxmenu::InvokeVerb(h, f, ps, w == 'C' ? "copy" : "cut"); } return 0;
-        case 'V': if (ctrl) ctxmenu::InvokeVerb(h, g_userDesk, {}, "paste"); return 0;
+        case 'V': if (ctrl) ctxmenu::InvokeVerb(DonoOperacoes(), g_userDesk, {}, "paste"); return 0;
         case 'N': if (ctrl && shift) { POINT cl{ 0, 0 }; GetCursorPos(&cl); cl.x -= mon->r.left; cl.y -= mon->r.top; NewFolder(cl); } return 0;
         case 'I': if (ctrl && !sel.empty()) { std::wstring f; auto ps = SelPaths(-1, &f); ctxmenu::InvokeVerb(h, f, ps, "properties"); } return 0;
         }
@@ -1517,6 +1736,7 @@ void DestroyDesk() {
     g_mons.clear();
     if (g_drop) { g_drop->Release(); g_drop = nullptr; }
     Log(L"mesa: janelas da mesa fechadas");
+    if (g_live && RestoreExplorerIcons()) Log(L"mesa: ícones da mesa do Explorador de volta");
     g_live = false;  // as janelas novas nascem opacas; o Tick confere de novo
 }
 
@@ -1695,11 +1915,80 @@ static void WallpaperEngineWatch() {
     }).detach();
 }
 
+// a cor de cada nome sobre o papel de parede animado (LabelOnLight): passa os nomes para a thread que mede (LiveSampler,
+// acima), lê o que ela já mediu e redesenha se alguma cor mudou. Nada de cópia da tela aqui (thread da interface).
+void RefreshLiveLabels() {
+    Mon* p = Primary();
+    if (!g_live || !p) {
+        g_lsRodando = false;
+        g_liveLight.clear();
+        std::lock_guard<std::mutex> l(g_lsMx); g_lsPedido.clear();
+        return;
+    }
+    std::vector<LiveLabel> pedido;
+    for (auto& it : g_items) {
+        if (it.col < 0 && it.row < 0) continue;  // ainda sem lugar na mesa
+        D2D1_RECT_F lb = LabelBox(it);
+        RECT r{ p->r.left + (LONG)lb.left, p->r.top + (LONG)lb.top, p->r.left + (LONG)lb.right, p->r.top + (LONG)lb.bottom };
+        if (r.right > r.left && r.bottom > r.top) pedido.push_back({ LabelKey(lb), r });
+    }
+    std::map<std::pair<int, int>, float> brilho;
+    { std::lock_guard<std::mutex> l(g_lsMx); g_lsPedido = pedido; brilho = g_lsBrilho; }
+    g_lsRodando = true;
+    if (!g_lsThread.exchange(true)) std::thread(LiveSampler).detach();
+    std::map<std::pair<int, int>, bool> novo;
+    bool mudou = false;
+    for (auto& q : pedido) {
+        auto a = g_liveLight.find(q.key);
+        bool antes = a != g_liveLight.end() && a->second;
+        auto b = brilho.find(q.key);
+        bool claro = b == brilho.end() ? antes : (antes ? b->second > 0.62f : b->second > 0.72f);
+        novo[q.key] = claro;
+        if (claro != antes) mudou = true;
+    }
+    if (novo.size() != g_liveLight.size()) mudou = true;
+    g_liveLight.swap(novo);
+    if (mudou) Redraw();
+}
+
+bool PecoFenceCoberto(DWORD pid) {
+    for (const auto& m : g_mons) {
+        if (!IsWindowVisible(m.h)) continue;
+        for (HWND h = GetWindow(m.h, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(h, &owner);
+            if (owner != pid || !IsWindowVisible(h) || IsIconic(h)) continue;
+            wchar_t cls[32]{};
+            if (!GetClassNameW(h, cls, ARRAYSIZE(cls)) || wcscmp(cls, L"PecoFence.Fence")) continue;
+            RECT fence{}, overlap{};
+            if (!GetWindowRect(h, &fence) || !IntersectRect(&overlap, &fence, &m.r)) continue;
+            DWORD cloaked = 0;
+            if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || !cloaked)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool PecoFencePrecisaExplorer(bool fundo, HWND explorer) {
+    static HWND active = nullptr;
+    HWND control = fundo && explorer && !shell::nativo ? FindWindowW(L"PecoFence.Control", nullptr) : nullptr;
+    if (active == control) return active != nullptr;
+    DWORD pid = 0;
+    if (control) GetWindowThreadProcessId(control, &pid);
+    // A cerca pode estar atrás da nossa mesa sem piscar. Mantém a compatibilidade enquanto
+    // a mesma instância estiver aberta, mesmo se o usuário esconder as cercas temporariamente.
+    HWND next = pid && PecoFenceCoberto(pid) ? control : nullptr;
+    if (next != active) Log(L"mesa: compatibilidade PecoFence %ls", next ? L"ligada (cerca coberta)" : L"desligada");
+    active = next;
+    return active != nullptr;
+}
+
 // máquina de estados, a cada 500 ms
 void Tick() {
-    {   // papel de parede animado entrou ou saiu (a cada ~2 s)
+    {   // papel de parede animado entrou ou saiu (a cada ~2 s); com ele, a cor dos nomes acompanha o papel de parede
         static int n;
-        if (++n % 4 == 0 && !g_mons.empty()) { SetLive(LiveWallpaperNow()); WallpaperEngineWatch(); }
+        if (++n % 4 == 0 && !g_mons.empty()) { SetLive(LiveWallpaperNow()); RefreshLiveLabels(); WallpaperEngineWatch(); }
     }
     // explorer=0 / explorer=1 / explorer=fundo mandam. Sem o ajuste e com o Shell como shell do Windows: fundo.
     // Sem nenhum Explorador na sessão o Windows não liga o desfoque (transparência): o vidro do Dock, da barra e
@@ -1708,12 +1997,17 @@ void Tick() {
     if (shell::SoDock()) opt = L"1";  // só Dock e barra de menus: a área de trabalho e os ícones são os do Windows
     bool registered = WinlogonIsOurs();
     bool want0 = opt == L"0";
-    g_fundo = opt == L"fundo" || (opt.empty() && registered);
+    // sem o ajuste: fundo (o padrão do instalador). Antes, vazio e sem o registro do Winlogon = a mesa do Explorador, e quem
+    // perdeu a linha do ajustes.txt ficava com os ícones e o menu de clique direito do Windows (23/11/2026)
     // nativo: o Shell roda dentro do explorer.exe; a mesa do projeto fica por cima da dele (os ícones e o papel
     // de parede do Windows ficam atrás, sem uso) e nunca se pede para o Explorador sair
-    if (shell::nativo) { g_fundo = true; g_uwpWant = false; }
-    if (g_fundo) want0 = false;
+    bool fundo = shell::nativo || opt == L"fundo" || opt.empty();
+    if (shell::nativo) g_uwpWant = false;
+    if (fundo) want0 = false;
     HWND ex = ExplorerProgman();
+    const bool pecoCompat = fundo && shell::Setting(L"pecofence_compat", L"0") == L"1";
+    const bool peco = PecoFencePrecisaExplorer(pecoCompat, ex);
+    g_fundo = fundo && !peco;
     DWORD now = GetTickCount();
     {   // Papel de parede trocado sem aviso: com o Explorador aberto, o Ajustes troca por ele (IDesktopWallpaper) e
         // ninguém manda o WM_SETTINGCHANGE para a nossa mesa (ela continuava com o antigo). Confere o registro.
@@ -1789,7 +2083,14 @@ void Tick() {
             if (!DeskExists()) { CreateDesk(); Log(L"mesa: Explorador no fundo; a mesa do Shell fica por cima da dele"); }
             HWND ed = TopExplorerDesk();
             Mon* p = Primary();
-            if (ed && p && GetWindow(ed, GW_HWNDPREV) != p->h)  // a dele passou para cima (Win+D...): a nossa volta
+            // a dele passou para cima (Win+D...): a nossa volta. Só quando a nossa ficou ABAIXO da dele: antes bastava
+            // outra janela entre as duas (as cercas do PecoFence/Fences, que ficam logo acima da mesa) para a nossa subir
+            // a cada 500 ms, e o PecoFence subia de volta, sem fim (as duas piscando, Discord 27/11/2026)
+            auto acima = [](HWND ed, HWND nossa) {
+                for (HWND h = GetWindow(ed, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV)) if (h == nossa) return true;
+                return false;
+            };
+            if (ed && p && !acima(ed, p->h))
                 for (auto& m : g_mons) SetWindowPos(m.h, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         } else if (DeskExists()) DestroyDesk();
         g_explorerGoneAt = 0;
@@ -1798,7 +2099,7 @@ void Tick() {
     if (g_standalone) {  // estava sem o Explorador e o ajuste voltou para 1: devolve a mesa a ele
         LeaveShell();
         DestroyDesk();
-        StartExplorer(L"ajuste explorer=1");
+        StartExplorer(L"ajuste explorer=1", true);
         g_weClosed = false;
         return;
     }
@@ -1809,7 +2110,7 @@ void Tick() {
     if ((registered || g_fundo || shell::SoDock()) && now - g_explorerGoneAt > 2000 && (!lastStart || now - lastStart > 30000)) {  // só Dock: a área de trabalho é a dele
         lastStart = now;
         if (DeskExists()) DestroyDesk();
-        StartExplorer(L"explorer=1 com o Shell registrado");
+        StartExplorer(L"explorer=1 com o Shell registrado", true);
         return;
     }
     if (!DeskExists() && now - g_explorerGoneAt > 3000) { Log(L"mesa: Explorador ausente; mostrando a mesa do Shell"); CreateDesk(); }
@@ -1864,6 +2165,7 @@ LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // Win+D sem o Explorador: minimiza as janelas dos apps; de novo, devolve
 std::vector<HWND> g_shown;
+HWND g_frenteAntes = nullptr;  // a janela que estava na frente quando a mesa apareceu (issue #297)
 void ShowDesktopToggle() {
     // já voltaram por outro caminho (Dock, Alt+Tab)? Então este Win+D esconde de novo, em vez de "devolver" nada
     bool anyHidden = false;
@@ -1874,7 +2176,24 @@ void ShowDesktopToggle() {
         // (SW_RESTORE: a maximizada volta maximizada; a de cima é a última, e fica com o foco)
         for (auto it = g_shown.rbegin(); it != g_shown.rend(); ++it) if (IsWindow(*it) && IsIconic(*it)) ShowWindowAsync(*it, SW_RESTORE);
         g_shown.clear();
+        // issue #297: cada ShowWindowAsync roda na thread do próprio app, então a ordem de chegada não é garantida e uma
+        // maximizada de outro app podia terminar na frente da janela pequena que estava ativa. Depois que todas
+        // voltaram, a que estava na frente volta para a frente.
+        if (HWND f = g_frenteAntes; f && IsWindow(f)) std::thread([f] {
+            for (int i = 0; i < 10 && IsIconic(f); i++) Sleep(50);
+            Sleep(150);
+            if (IsWindow(f) && !IsIconic(f) && GetForegroundWindow() != f) {
+                SetWindowPos(f, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                shell::TrazPraFrente(f);
+            }
+        }).detach();
+        g_frenteAntes = nullptr;
         return;
+    }
+    {   // a janela da frente (a dona, se for um diálogo): é ela que volta para a frente
+        HWND f = GetForegroundWindow();
+        f = f ? GetAncestor(f, GA_ROOTOWNER) : nullptr;
+        g_frenteAntes = f && !apps::IsShellWindow(f) ? f : nullptr;
     }
     EnumWindows([](HWND h, LPARAM) -> BOOL {
         if (!IsWindowVisible(h) || IsIconic(h) || apps::IsShellWindow(h)) return TRUE;
@@ -1903,30 +2222,105 @@ bool mesa::IsDeskWindow(HWND h) {
     return IsDeskClass(c);
 }
 bool mesa::Standalone() { return g_standalone.load(); }
+bool mesa::PapelAnimado() { return g_live; }
 
 // a faixa do papel de parede atrás da barra de menus, como a mesa a desenhou (o mesmo corte e estilo da tela):
 // a barra do Tahoe é transparente e a cor do texto segue o que está atrás dela
-bool mesa::TopColor(int barPx, float& r, float& g, float& b) {
+// Sem a nossa mesa (Explorador de fundo, o padrão): a imagem sai do papel de parede do Windows, montada numa thread
+// (decodificar o JPG grande levava ~0,1 s) e refeita quando o arquivo, o estilo ou a tela mudam (conferido a cada 3 s).
+namespace {
+std::mutex g_papelMx;
+std::vector<BYTE> g_papelPx;
+int g_papelW, g_papelH, g_papelVer;
+std::wstring g_papelSinal;
+bool g_papelMontando;
+}
+static bool PapelDoWindows(void*& key, int& w, int& h, RECT& tela, std::vector<BYTE>& px) {
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
+    tela = mi.rcMonitor;
+    const int W = tela.right - tela.left, H = tela.bottom - tela.top;
+    static DWORD conferido;
+    if (!conferido || GetTickCount() - conferido > 3000) {
+        conferido = GetTickCount() | 1;
+        std::lock_guard<std::mutex> l(g_papelMx);
+        if (!g_papelMontando) {
+            g_papelMontando = true;
+            std::thread([W, H] {
+                HRESULT ci = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                Wall wl = ReadWall();  // Registro e disco: fora da interface
+                WIN32_FILE_ATTRIBUTE_DATA fa{};
+                GetFileAttributesExW(wl.path.c_str(), GetFileExInfoStandard, &fa);
+                wchar_t s[64]; swprintf_s(s, L"|%d|%d|%lu|%lu|%dx%d", wl.style, (int)wl.tile, fa.ftLastWriteTime.dwLowDateTime, wl.bg, W, H);
+                std::wstring sinal = wl.path + s;
+                bool igual;
+                { std::lock_guard<std::mutex> l(g_papelMx); igual = sinal == g_papelSinal; }
+                std::vector<BYTE> v;
+                if (!igual) {
+                    if (HBITMAP hb = BuildWall(W, H, wl, nullptr)) {
+                        DIBSECTION ds{};
+                        if (GetObjectW(hb, sizeof(ds), &ds) && ds.dsBm.bmBits) {
+                            const BYTE* b = (const BYTE*)ds.dsBm.bmBits;
+                            v.assign(b, b + (size_t)W * H * 4);
+                            for (size_t i = 3; i < v.size(); i += 4) v[i] = 255;
+                        }
+                        DeleteObject(hb);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> l(g_papelMx);
+                    if (!v.empty()) { g_papelPx = std::move(v); g_papelW = W; g_papelH = H; g_papelVer++; g_papelSinal = sinal; }
+                    g_papelMontando = false;
+                }
+                if (SUCCEEDED(ci)) CoUninitialize();
+            }).detach();
+        }
+    }
+    std::lock_guard<std::mutex> l(g_papelMx);
+    if (g_papelPx.empty()) return false;
+    void* k = (void*)(INT_PTR)(0x1000000 + g_papelVer);  // não colide com um HBITMAP da mesa
+    if (key == k) return true;
+    px = g_papelPx; w = g_papelW; h = g_papelH; key = k;
+    return true;
+}
+
+bool mesa::Papel(void*& key, int& w, int& h, RECT& tela, std::vector<BYTE>& px) {
+    Mon* p = Primary();
+    if (!p || !p->wall || !p->wallDC) return PapelDoWindows(key, w, h, tela, px);
+    tela = p->r;
+    if (key == (void*)p->wall) return true;
+    BITMAP bm{};
+    if (!GetObjectW(p->wall, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
+    BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), bm.bmWidth, -bm.bmHeight, 1, 32, BI_RGB };
+    px.resize((size_t)bm.bmWidth * bm.bmHeight * 4);
+    if (GetDIBits(p->wallDC, p->wall, 0, bm.bmHeight, px.data(), &bi, DIB_RGB_COLORS) <= 0) return false;
+    for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;  // o papel de parede é sempre opaco
+    w = bm.bmWidth; h = bm.bmHeight; key = (void*)p->wall;
+    return true;
+}
+
+bool mesa::TopColor(int barPx, float& r, float& g, float& b, bool baixo) {
     Mon* p = Primary();
     if (!p || !p->wall || !p->wallDC) return false;
-    static HBITMAP lastBmp; static int lastPx; static float cr, cg, cb;  // só relê quando o papel de parede muda
-    if (p->wall == lastBmp && barPx == lastPx) { r = cr; g = cg; b = cb; return true; }
+    static HBITMAP lastBmp; static int lastPx; static bool lastBaixo; static float cr, cg, cb;  // só relê quando o papel de parede muda
+    if (p->wall == lastBmp && barPx == lastPx && baixo == lastBaixo) { r = cr; g = cg; b = cb; return true; }
     BITMAP bm{};
     if (!GetObjectW(p->wall, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return false;
     int rows = std::clamp(barPx, 1, (int)bm.bmHeight);
-    BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), bm.bmWidth, -rows, 1, 32, BI_RGB };
-    std::vector<BYTE> px((size_t)bm.bmWidth * rows * 4);
+    const int lidas = baixo ? (int)bm.bmHeight : rows, ini = lidas - rows;  // embaixo: lê inteiro e usa as últimas linhas
+    BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), bm.bmWidth, -lidas, 1, 32, BI_RGB };
+    std::vector<BYTE> px((size_t)bm.bmWidth * lidas * 4);
     // o bitmap está selecionado no wallDC: GetDIBits lê o topo (de cima para baixo com a altura negativa)
-    if (GetDIBits(p->wallDC, p->wall, 0, rows, px.data(), &bi, DIB_RGB_COLORS) <= 0) return false;
+    if (GetDIBits(p->wallDC, p->wall, 0, lidas, px.data(), &bi, DIB_RGB_COLORS) <= 0) return false;
     double sr = 0, sg = 0, sb = 0; size_t n = 0;
-    for (int y = 0; y < rows; y += 2)
+    for (int y = ini; y < lidas; y += 2)
         for (int x = 0; x < bm.bmWidth; x += 6) {
             const BYTE* q = &px[((size_t)y * bm.bmWidth + x) * 4];
             sb += q[0]; sg += q[1]; sr += q[2]; n++;
         }
     if (!n) return false;
     r = (float)(sr / n / 255); g = (float)(sg / n / 255); b = (float)(sb / n / 255);
-    lastBmp = p->wall; lastPx = barPx; cr = r; cg = g; cb = b;
+    lastBmp = p->wall; lastPx = barPx; lastBaixo = baixo; cr = r; cg = g; cb = b;
     return true;
 }
 
@@ -1981,6 +2375,11 @@ void mesa::SettingsChanged() {
     if (g_ctl) { g_closeTries = 0; Tick(); }
     { static int lastIcons = -1; int on = IconesOn() ? 1 : 0; if (lastIcons >= 0 && on != lastIcons && Primary()) Redraw(); lastIcons = on; }  // ícones ligados/desligados nos Ajustes
     if (LerMedidas() && Primary()) { ForgetIcons(); QueueIcons(); Redraw(); }  // tamanho do ícone, grade ou texto mudou
+    {   // issue #48: trocou o tema: as pastas da mesa trocam junto
+        static int temaAntes = -1; int tema = liquid::Leopard() ? 2 : liquid::On() ? 1 : 0;
+        if (temaAntes >= 0 && tema != temaAntes && Primary()) { ForgetIcons(); QueueIcons(); Redraw(); }
+        temaAntes = tema;
+    }
     if ((shell::Setting(L"mesa_pilhas", L"0") == L"1") != g_stacks && Primary()) {  // Pilhas ligadas/desligadas fora do menu da mesa
         g_openStacks.clear();
         for (auto& it : g_items) it.col = it.row = -1;
@@ -1996,6 +2395,7 @@ void mesa::Stop(bool restartExplorer) {
     if (g_ctl) KillTimer(g_ctl, 1);
     if (!restartExplorer) {  // caiu / fim da sessão: só o que é seguro aqui; o vigia abre o Explorador
         if (g_minChanged) { SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(g_origMin), &g_origMin, 0); g_minChanged = false; }
+        if (g_live) RestoreExplorerIcons();
         return;
     }
     if (g_endEvent) SetEvent(g_endEvent);  // saída normal: o vigia não faz nada
@@ -2028,6 +2428,11 @@ bool mesa::IsWindowsShell() { return WinlogonIsOurs(); }
 void mesa::RunStartupApps() {
     if (!WinlogonIsOurs()) return;
     if (shell::Setting(L"explorer", L"") == L"1") { Log(L"inicialização: explorer=1 (o Explorador abre os apps)"); return; }
+    // Explorador no fundo (o padrão, ajuste vazio ou "fundo"; e o nativo): o Shell abre o explorer.exe como shell do
+    // Windows logo depois (StartExplorer troca o Winlogon por uns segundos), e ele mesmo roda Run e Inicializar. Rodar
+    // aqui também abria cada app duas vezes (issue #207: SuperCopier, LocalSend, AMD Software, OneDrive)
+    { std::wstring ex = shell::Setting(L"explorer", L"");
+      if (ex.empty() || ex == L"fundo" || shell::nativo) { Log(L"inicialização: Explorador no fundo (ele abre os apps)"); return; } }
     if (GlobalFindAtomW(L"SequoiaShellInicializacao")) { Log(L"inicialização: já rodou nesta sessão"); return; }
     GlobalAddAtomW(L"SequoiaShellInicializacao");
     if (g_explorerAtStart) { Log(L"inicialização: o Explorador já estava aberto (ele abriu os apps)"); return; }
@@ -2163,7 +2568,7 @@ bool mesa::Watchdog(const wchar_t* cmdLine) {
             DWORD now = GetTickCount();
             if (now - lastLoop > 5000) { pulseSince = now; hungSince = 0; }  // o PC dormiu: não conta como travado
             lastLoop = now;
-            // pulso parado há 10 s: a interface está presa, mesmo respondendo a mensagens
+            // pulso parado há 20 s: a interface está presa, mesmo respondendo a mensagens
             if (!pulse) {
                 if (!pulseMap) pulseMap = OpenFileMappingW(FILE_MAP_READ, FALSE, pn);
                 if (pulseMap) pulse = (const volatile LONG*)MapViewOfFile(pulseMap, FILE_MAP_READ, 0, 0, sizeof(LONG));
@@ -2171,16 +2576,17 @@ bool mesa::Watchdog(const wchar_t* cmdLine) {
             if (pulse) {
                 LONG v = *pulse;
                 if (v != lastPulse) { lastPulse = v; pulseSince = now; }
-                else if (now - pulseSince > 10000) restart(L"o Shell parou (sem pulso há 10 s); reiniciando");
+                else if (now - pulseSince > 20000) restart(L"o Shell parou (sem pulso há 20 s); reiniciando");
                 if (done) break;
             }
-            // a janela do Shell não responde há 5 s: reinicia
+            // a janela do Shell não responde há 15 s: reinicia (eram 5 s: com o disco cheio de serviço a espera de um arquivo
+            // virava reinício, e reiniciar leva 10-20 s, sem Dock e sem vidro: pior que a espera, 22/11/2026)
             HWND sw = shellWindow();
             DWORD_PTR res = 0;
             bool hung = sw && !SendMessageTimeoutW(sw, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1000, &res);
             if (!hung) { hungSince = 0; continue; }
             if (!hungSince) hungSince = GetTickCount();
-            if (GetTickCount() - hungSince > 5000) restart(L"o Shell não responde há 5 s; reiniciando");
+            if (GetTickCount() - hungSince > 15000) restart(L"o Shell não responde há 15 s; reiniciando");
             if (done) break;
         }
         UnregisterHotKey(nullptr, 1);
@@ -2188,7 +2594,21 @@ bool mesa::Watchdog(const wchar_t* cmdLine) {
         // de cursores é relido do registro
         if (WaitForSingleObject(ev, 0) != WAIT_OBJECT_0) SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
         if (!done && r == WAIT_OBJECT_0 + 1 && WaitForSingleObject(ev, 0) != WAIT_OBJECT_0) {
-            vlog(L"o Shell sumiu sem sair direito");
+            // o código de saída diz o porquê (issue #233, nada no log nem no Visualizador de Eventos): 0xC0000409 = falha
+            // rápida (estouro de buffer, std::terminate), 0xC0000374 = heap corrompida, 0xC00000FD = pilha cheia, 3 = abort,
+            // 1 ou outro número pequeno = encerrado por outro programa (TerminateProcess)
+            DWORD codigo = 0;
+            if (GetExitCodeProcess(proc, &codigo)) { wchar_t m[96]; swprintf_s(m, L"o Shell sumiu sem sair direito (código de saída 0x%08lX)", codigo); vlog(m); }
+            else vlog(L"o Shell sumiu sem sair direito");
+            // fechado à força (Gerenciador de Tarefas) com o Explorador no fundo: a barra dele ficava escondida e o
+            // usuário ficava sem barra de tarefas nenhuma (issue #37)
+            EnumWindows([](HWND h, LPARAM) -> BOOL {
+                wchar_t c[64] = {}; GetClassNameW(h, c, 64);
+                if ((!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd")) && !IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
+                return TRUE;
+            }, 0);
+            // os ícones da mesa do Explorador que o Shell escondeu (papel de parede animado) voltam
+            if (RestoreExplorerIcons()) vlog(L"ícones da mesa do Explorador devolvidos");
             FILETIME c{}, e{}, k{}, u{};
             double lived = GetProcessTimes(proc, &c, &e, &k, &u)
                 ? ((((ULONGLONG)e.dwHighDateTime << 32) | e.dwLowDateTime) - (((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime)) / 1e7 : 0;

@@ -5,7 +5,9 @@
 // (vai para os Ajustes, o mesmo do widget) ou apagar (o "Meu Local" também, se houver outra para ficar no lugar).
 // Cidades em %APPDATA%\Shell\clima.txt.
 #include "../comum/app2d.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include "../comum/cidade_padrao.h"
+#include "../comum/temperatura.h"  // temperatura=auto|c|f (issues #247 e #264)
 #include <winhttp.h>
 #include <map>
 #include <mutex>
@@ -141,6 +143,8 @@ std::wstring Setting(const wchar_t* key, const wchar_t* def) {
     for (auto& l : ReadLines(DataPath(L"ajustes.txt"))) { size_t e = l.find(L'='); if (e != std::wstring::npos && l.substr(0, e) == key) return l.substr(e + 1); }
     return def;
 }
+// a temperatura na unidade escolhida (lida uma vez: trocar nos Ajustes vale ao abrir o Tempo de novo)
+float TF(float c) { static bool f = temperatura::Fahrenheit(Setting(L"temperatura", L"auto")); return temperatura::Mostra(c, f); }
 // "Meu Local" vai para os Ajustes (tempoCidade/Lat/Lon), o mesmo do widget da mesa
 void SetMyPlace(const Place& p) {
     SetAppSetting(L"tempoCidade", p.name);
@@ -293,11 +297,11 @@ void PaintGoldenWx() {
         } else Fill(r, dark ? Rgb(255, 255, 255, 0.08f) : Rgb(0, 0, 0, 0.05f), 14);
         if (i == g_sel) { br->SetColor(semaforo::Aqua() ? Rgb(0, 136, 255) : Rgb(10, 132, 255)); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), 13, 13), br, 2); }
         D2D1_COLOR_F tc = p.wx.ok ? white : text, tdim = p.wx.ok ? dim : gray;
-        Text(i == 0 ? std::wstring(Tr(L"Meu Local")) : p.name, g_tfSide, D2D1::RectF(r.left + 12, r.top + 8, r.right - 60, r.top + 30), tc);
-        if (i == 0) Text(p.name, g_tfSmall, D2D1::RectF(r.left + 12, r.top + 28, r.right - 60, r.top + 46), tdim);
+        Text(i == 0 ? std::wstring(Tr(L"Meu Local")) : Tr(p.name), g_tfSide, D2D1::RectF(r.left + 12, r.top + 8, r.right - 60, r.top + 30), tc);
+        if (i == 0) Text(Tr(p.name), g_tfSmall, D2D1::RectF(r.left + 12, r.top + 28, r.right - 60, r.top + 46), tdim);
         if (p.wx.ok) {
             Text(CondText(p.wx.code), g_tfSmall, D2D1::RectF(r.left + 12, r.bottom - 24, r.right - 60, r.bottom - 6), dim);
-            wchar_t t[16]; swprintf_s(t, L"%d°", (int)std::lround(p.wx.temp));
+            wchar_t t[16]; swprintf_s(t, L"%d°", (int)std::lround(TF(p.wx.temp)));
             Text(t, g_tfSideTemp, D2D1::RectF(r.right - 80, r.top + 4, r.right - 12, r.top + 44), white);
         }
         g_hits.push_back({ 1, i, r });
@@ -318,11 +322,11 @@ void PaintGoldenWx() {
     rt->PushAxisAlignedClip(D2D1::RectF(X0, 52, sz.width, sz.height), D2D1_ANTIALIAS_MODE_ALIASED);
     float oy = -g_gScroll;
     wchar_t t[64];
-    Text(g_sel == 0 ? std::wstring(Tr(L"Meu Local")) : pl.name, g_tfCityG, D2D1::RectF(X0, oy + 94, sz.width, oy + 120), white);
-    swprintf_s(t, L" %d°", (int)std::lround(w.temp));
+    Text(g_sel == 0 ? std::wstring(Tr(L"Meu Local")) : Tr(pl.name), g_tfCityG, D2D1::RectF(X0, oy + 94, sz.width, oy + 120), white);
+    swprintf_s(t, L" %d°", (int)std::lround(TF(w.temp)));
     Text(t, g_tfTempG, D2D1::RectF(X0, oy + 118, sz.width, oy + 182), white);
     Text(CondText(w.code), g_tfCondG, D2D1::RectF(X0, oy + 177, sz.width, oy + 195), white);
-    if (!w.days.empty()) { swprintf_s(t, Tr(L"Máx.: %d°  Mín.: %d°"), (int)std::lround(w.days[0].hi), (int)std::lround(w.days[0].lo)); Text(t, g_tfCondG, D2D1::RectF(X0, oy + 194, sz.width, oy + 212), white); }
+    if (!w.days.empty()) { swprintf_s(t, Tr(L"Máx.: %d°  Mín.: %d°"), (int)std::lround(TF(w.days[0].hi)), (int)std::lround(TF(w.days[0].lo))); Text(t, g_tfCondG, D2D1::RectF(X0, oy + 194, sz.width, oy + 212), white); }
     float GW = 622, x0 = cx - GW / 2, y0 = oy + 266;
     if (x0 < X0 + 12) { x0 = X0 + 12; GW = sz.width - X0 - 24; }
     float sm = (GW - 32 - 304) / 2 > 100 ? 143.f : (GW - 16) / 2, wideX = x0 + 2 * sm + 32, wideW = x0 + GW - wideX;
@@ -330,7 +334,7 @@ void PaintGoldenWx() {
     D2D1_RECT_F c1 = D2D1::RectF(x0, y0, x0 + sm, y0 + 141), c2 = D2D1::RectF(x0 + sm + 16, y0, x0 + 2 * sm + 16, y0 + 141);
     D2D1_RECT_F c3 = D2D1::RectF(wideX, y0, wideX + wideW, y0 + 141);
     GlassCard(c1); CardHead(c1, Tr(L"SENSAÇÃO"));
-    swprintf_s(t, L"%d°", (int)std::lround(w.feels));
+    swprintf_s(t, L"%d°", (int)std::lround(TF(w.feels)));
     Text(t, g_tfBigG, D2D1::RectF(c1.left + 14, c1.top + 28, c1.right, c1.top + 62), white);
     {
         IDWriteTextFormat* f = g_tfSmallW;
@@ -364,7 +368,7 @@ void PaintGoldenWx() {
             float x = c3.left + 8 + k * cw;
             Text(k == 0 ? std::wstring(Tr(L"Agora")) : HourOf(hh.t, w.off), g_tfHdrC, D2D1::RectF(x, c3.top + 50, x + cw, c3.top + 66), white);
             Text(CondEmoji(hh.code, hh.day), g_tfEmojiSmall, D2D1::RectF(x, c3.top + 70, x + cw, c3.top + 100), white);
-            swprintf_s(t, L"%d°", (int)std::lround(hh.temp));
+            swprintf_s(t, L"%d°", (int)std::lround(TF(hh.temp)));
             Text(t, g_tfCardG, D2D1::RectF(x, c3.top + 104, x + cw, c3.top + 126), white);
         }
     }
@@ -398,7 +402,7 @@ void PaintGoldenWx() {
             if (k) Fill(D2D1::RectF(c5.left + 14, yy, c5.right - 14, yy + 0.5f), Rgb(255, 255, 255, 0.22f));
             Text(k == 0 ? std::wstring(Tr(L"Hoje")) : std::wstring(WeekdayShort(WdayOf(d.t + 12 * 3600, w.off))), g_tfCondTitle, D2D1::RectF(c5.left + 14, yy, c5.left + 64, yy + 42), white);
             Text(CondEmoji(d.code, true), g_tfEmojiSmall, D2D1::RectF(c5.left + 64, yy, c5.left + 100, yy + 42), white);
-            swprintf_s(t, L"%d°", (int)std::lround(d.lo)); Text(t, g_tfRowR, D2D1::RectF(c5.left + 100, yy, c5.left + 138, yy + 42), dim);
+            swprintf_s(t, L"%d°", (int)std::lround(TF(d.lo))); Text(t, g_tfRowR, D2D1::RectF(c5.left + 100, yy, c5.left + 138, yy + 42), dim);
             float bx0 = c5.left + 146, bx1 = c5.right - 52, by = yy + 21;
             Fill(D2D1::RectF(bx0, by - 2.5f, bx1, by + 2.5f), Rgb(0, 0, 0, 0.16f), 2.5f);
             float span = std::max(1.f, hi - lo), a = bx0 + (d.lo - lo) / span * (bx1 - bx0), b = bx0 + (d.hi - lo) / span * (bx1 - bx0);
@@ -408,7 +412,7 @@ void PaintGoldenWx() {
             if (st) rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ a, 0 }, { std::max(a + 6, b), 0 }), st, &lg);
             if (lg) { rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(a, by - 2.5f, std::max(a + 6, b), by + 2.5f), 2.5f, 2.5f), lg); lg->Release(); }
             if (st) st->Release();
-            swprintf_s(t, L"%d°", (int)std::lround(d.hi)); Text(t, g_tfRowR, D2D1::RectF(c5.right - 50, yy, c5.right - 14, yy + 42), white);
+            swprintf_s(t, L"%d°", (int)std::lround(TF(d.hi))); Text(t, g_tfRowR, D2D1::RectF(c5.right - 50, yy, c5.right - 14, yy + 42), white);
         }
     }
     // linha 3: nascer e pôr do sol
@@ -471,11 +475,11 @@ void Paint() {
         } else Fill(r, dark ? Rgb(58, 58, 60) : Rgb(255, 255, 255), 12);
         D2D1_COLOR_F tc = pl.wx.ok ? white : text;
         if (i == g_sel) { br->SetColor(Rgb(10, 132, 255)); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 12, 12), br, 2.5f); }
-        Text(i == 0 ? std::wstring(Tr(L"Meu Local")) : pl.name, g_tfSide, D2D1::RectF(r.left + 12, r.top + 8, r.right - 60, r.top + 30), tc);
-        if (i == 0) Text(pl.name, g_tfSmall, D2D1::RectF(r.left + 12, r.top + 28, r.right - 60, r.top + 46), pl.wx.ok ? dim : gray);
+        Text(i == 0 ? std::wstring(Tr(L"Meu Local")) : Tr(pl.name), g_tfSide, D2D1::RectF(r.left + 12, r.top + 8, r.right - 60, r.top + 30), tc);
+        if (i == 0) Text(Tr(pl.name), g_tfSmall, D2D1::RectF(r.left + 12, r.top + 28, r.right - 60, r.top + 46), pl.wx.ok ? dim : gray);
         if (pl.wx.ok) {
             Text(CondText(pl.wx.code), g_tfSmall, D2D1::RectF(r.left + 12, r.bottom - 24, r.right - 60, r.bottom - 6), dim);
-            wchar_t t[16]; swprintf_s(t, L"%d°", (int)std::lround(pl.wx.temp));
+            wchar_t t[16]; swprintf_s(t, L"%d°", (int)std::lround(TF(pl.wx.temp)));
             Text(t, g_tfSideTemp, D2D1::RectF(r.right - 70, r.top + 4, r.right - 10, r.top + 44), white);
         }
         g_hits.push_back({ 1, i, r });
@@ -500,12 +504,12 @@ void Paint() {
     }
     if (!g_side) toggle(white);
     float cx = (SB + sz.width) / 2, W = sz.width - SB;
-    Text(g_sel == 0 ? std::wstring(Tr(L"Meu Local")) : pl.name, g_tfCity, D2D1::RectF(SB, 24, sz.width, 62), white);
-    if (g_sel == 0) Text(pl.name, g_tfSmallC, D2D1::RectF(SB, 58, sz.width, 76), dim);
-    wchar_t t[32]; swprintf_s(t, L" %d°", (int)std::lround(w.temp));
+    Text(g_sel == 0 ? std::wstring(Tr(L"Meu Local")) : Tr(pl.name), g_tfCity, D2D1::RectF(SB, 24, sz.width, 62), white);
+    if (g_sel == 0) Text(Tr(pl.name), g_tfSmallC, D2D1::RectF(SB, 58, sz.width, 76), dim);
+    wchar_t t[32]; swprintf_s(t, L" %d°", (int)std::lround(TF(w.temp)));
     Text(t, g_tfTemp, D2D1::RectF(SB, 70, sz.width, 170), white);
     Text(CondText(w.code), g_tfCond, D2D1::RectF(SB, 168, sz.width, 194), white);
-    if (!w.days.empty()) { swprintf_s(t, Tr(L"Máx.: %d°  Mín.: %d°"), (int)std::lround(w.days[0].hi), (int)std::lround(w.days[0].lo)); Text(t, g_tfCond, D2D1::RectF(SB, 192, sz.width, 218), white); }
+    if (!w.days.empty()) { swprintf_s(t, Tr(L"Máx.: %d°  Mín.: %d°"), (int)std::lround(TF(w.days[0].hi)), (int)std::lround(TF(w.days[0].lo))); Text(t, g_tfCond, D2D1::RectF(SB, 192, sz.width, 218), white); }
     float pad = 20, y0 = 236;
     // por hora
     D2D1_RECT_F hr = D2D1::RectF(SB + pad, y0, sz.width - pad, y0 + 124);
@@ -521,7 +525,7 @@ void Paint() {
         float x = hr.left + 10 + k * cw;
         Text(k == 0 ? std::wstring(Tr(L"Agora")) : HourOf(h.t, w.off), g_tfCard, D2D1::RectF(x, hr.top + 30, x + cw, hr.top + 50), white);
         Text(CondEmoji(h.code, h.day), g_tfEmojiSmall, D2D1::RectF(x, hr.top + 52, x + cw, hr.top + 84), white);
-        swprintf_s(t, L"%d°", (int)std::lround(h.temp));
+        swprintf_s(t, L"%d°", (int)std::lround(TF(h.temp)));
         Text(t, g_tfCardBig, D2D1::RectF(x, hr.top + 88, x + cw, hr.top + 114), white);
     }
     // 10 dias
@@ -537,12 +541,12 @@ void Paint() {
         if (yy + rowH > dr.bottom) break;
         Text(k == 0 ? std::wstring(Tr(L"Hoje")) : std::wstring(WeekdayShort(WdayOf(d.t + 12 * 3600, w.off))), g_tfCard, D2D1::RectF(dr.left + 14, yy, dr.left + 70, yy + rowH), white);
         Text(CondEmoji(d.code, true), g_tfEmojiSmall, D2D1::RectF(dr.left + 64, yy, dr.left + 100, yy + rowH), white);
-        swprintf_s(t, L"%d°", (int)std::lround(d.lo)); Text(t, g_tfRowR, D2D1::RectF(dr.left + 96, yy, dr.left + 136, yy + rowH), dim);
+        swprintf_s(t, L"%d°", (int)std::lround(TF(d.lo))); Text(t, g_tfRowR, D2D1::RectF(dr.left + 96, yy, dr.left + 136, yy + rowH), dim);
         float bx0 = dr.left + 146, bx1 = dr.right - 56, by = yy + rowH / 2;
         Fill(D2D1::RectF(bx0, by - 2.5f, bx1, by + 2.5f), Rgb(0, 0, 0, 0.18f), 2.5f);
         float span = std::max(1.f, hi - lo), a = bx0 + (d.lo - lo) / span * (bx1 - bx0), b = bx0 + (d.hi - lo) / span * (bx1 - bx0);
         Fill(D2D1::RectF(a, by - 2.5f, std::max(a + 6, b), by + 2.5f), Rgb(255, 196, 64), 2.5f);
-        swprintf_s(t, L"%d°", (int)std::lround(d.hi)); Text(t, g_tfRowR, D2D1::RectF(dr.right - 52, yy, dr.right - 12, yy + rowH), white);
+        swprintf_s(t, L"%d°", (int)std::lround(TF(d.hi))); Text(t, g_tfRowR, D2D1::RectF(dr.right - 52, yy, dr.right - 12, yy + rowH), white);
     }
     // quadros
     float qx = dr.right + pad, qw = (sz.width - pad - qx - pad) / 2, qh = std::min(150.f, (dr.bottom - dr.top - pad) / 2);
@@ -557,7 +561,7 @@ void Paint() {
         if (f) f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     };
     if (g_tfCity) g_tfCity->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    swprintf_s(t, L"%d°", (int)std::lround(w.feels));
+    swprintf_s(t, L"%d°", (int)std::lround(TF(w.feels)));
     quad(0, Tr(L"SENSAÇÃO"), t, w.feels < w.temp - 1 ? Tr(L"O vento deixa mais frio do que a temperatura real.") : w.feels > w.temp + 1 ? Tr(L"A umidade deixa mais quente do que a temperatura real.") : Tr(L"Parecida com a temperatura real."));
     swprintf_s(t, L"%d%%", (int)std::lround(w.hum));
     quad(1, Tr(L"UMIDADE"), t, L"");
@@ -669,7 +673,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     g_tfCard = Fmt(14, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     g_tfCardBig = Fmt(18, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     g_tfRowR = Fmt(16, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    g_tfEmojiSmall = nullptr; dw->CreateTextFormat(L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"", &g_tfEmojiSmall);
+    g_tfEmojiSmall = nullptr; cjk::Format(dw, L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"", &g_tfEmojiSmall);
     if (g_tfEmojiSmall) { g_tfEmojiSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); g_tfEmojiSmall->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     g_tfSide = Fmt(15, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_tfSideTemp = Fmt(30, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_TEXT_ALIGNMENT_TRAILING, false, disp.c_str());

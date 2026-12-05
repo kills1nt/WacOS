@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <atomic>
 #include "../comum/idioma.h"
 #include "../comum/vsync.h"  // animation timers in step with the display (144/165 Hz)
 #include "../comum/arke.h"   // the Arke look (theme, accent, palette) the shell follows
@@ -92,10 +93,13 @@ ID2D1DeviceContext* Gpu();                 // contexto compartilhado (criado na 
 ID2D1DeviceContext* GpuBegin(GpuSurface& s, int w, int h, float scale);  // já limpo e com BeginDraw
 void GpuEnd(GpuSurface& s);                       // EndDraw + Present (sem esperar a tela)
 void GpuFree(GpuSurface& s);
+void GpuSoltarEscondida(GpuSurface& s);  // painel de tela cheia: solta os buffers depois de 2 min escondido (pinte antes de mostrar)
 // Desloca o conteúdo dentro da janela (px): a janela pode encolher/crescer sem recriar a imagem.
 void GpuOffset(GpuSurface& s, float x, float y);
 void GpuScale(GpuSurface& s, float scale, float cx, float cy);  // escala o desenho em volta de (cx, cy) px (animação dos painéis)
 void GpuMotion(GpuSurface& s, float scale, float cx, float cy, float opacity);  // escala e opacidade (a mola dos painéis)
+// a mesma coisa animada pelo compositor: a curva amostrada a cada passoMs (escala e opacidade), tocada pelo DWM no vsync
+void GpuMotionAnim(GpuSurface& s, float cx, float cy, const std::vector<float>& escala, const std::vector<float>& opac, float passoMs);
 // Desliza o conteúdo (px) de (fromX, fromY) até (toX, toY) em `ms`, com ease-out, pelo próprio compositor.
 void GpuSlide(GpuSurface& s, float fromX, float fromY, float toX, float toY, float ms);
 // Quadros no ritmo do monitor: enquanto `on`, manda `msg` para `hwnd` a cada atualização da tela.
@@ -124,6 +128,8 @@ void StyleIcon(UINT w, UINT h, std::vector<BYTE>& bgra, const std::wstring& styl
 
 // Pixels BGRA pré-multiplicados de um item do shell (exe, atalho, pasta, shell:AppsFolder\...).
 bool ShellImage(const std::wstring& parsingName, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra, bool iconOnly);
+// o mesmo pelos bytes do PIDL: itens cujo nome não volta a virar item (tarefas do Painel de Controle)
+bool ShellImageId(const std::vector<BYTE>& idList, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra);
 // arquivo como no Finder do Mac: miniatura de verdade (foto, vídeo, PDF); sem ela, a folha do Mac com o tipo
 // (comum\docicone.h). Pastas e programas: o ícone do Windows (o ícone do próprio app)
 bool FileImage(const std::wstring& path, int px, UINT& w, UINT& h, std::vector<BYTE>& bgra);
@@ -146,6 +152,7 @@ struct App {
     std::wstring launch;    // .lnk, .exe ou shell:AppsFolder\AUMID
     std::wstring name;
     std::wstring exe;       // .exe de destino em minúsculas (casa janelas sem AUMID com o atalho fixo)
+    std::wstring chromeIcon;  // ícone composto que o Chrome fornece para o perfil
     bool pinned = false;
     bool finder = false;    // o Arquivos (sempre o primeiro)
     bool recent = false;    // fechado há pouco (seção de recentes)
@@ -154,6 +161,7 @@ struct App {
     std::vector<BYTE> icon; // BGRA pré-multiplicado
     bool mac = false;       // ícone do pacote do Sequoia (já tem a margem do Mac: desenha no tamanho cheio)
     DWORD launchedAt = 0;   // pulando enquanto abre
+    DWORD abertoEm = 0;     // quando foi aberto pelo Shell (não zera ao aparecer a janela; Dock, issue #64)
     DWORD attentionAt = 0;  // pediu atenção (janela piscando)
     DWORD lastActive = 0;
 };
@@ -163,12 +171,19 @@ extern std::vector<std::wstring> recent;  // ids dos últimos apps fechados (at�
 void Load(const std::wstring& finderExe);
 void Save();
 void Relabel();  // nomes dos nossos apps no idioma escolhido (Ajustes > Geral > Idioma)
+std::wstring OurName(const std::wstring& exe);  // nome de um dos nossos apps no idioma escolhido (caminho ou nome do .exe); vazio: não é nosso
 bool Refresh();                 // relê as janelas; true se algo mudou
 std::wstring IdOfWindow(HWND h);
+std::wstring ExposeId(const std::wstring& id, const std::wstring& exe);
+std::wstring ExposeId(HWND h);
 App* FindById(const std::wstring& id);
 App* OfWindow(HWND h);
 void EnsureIcon(App& a, int px);
 void Launch(App& a, const std::wstring& args = L"");
+// Issues #268 e #254: o app aberto pelo Spotlight/atalho aparecia na frente por um instante e voltava para trás (o Windows
+// devolvia a frente ao app de antes quando o Spotlight sumia, ou o app nem ganhava a frente quando abria por outro
+// processo). Chamado ao abrir: a primeira janela de app que aparecer nos próximos 8 s fica na frente por 1,5 s.
+void EsperaAbrir();
 // Apps Chromium/Electron: abre com a opção que mantém a miniatura viva no Mission Control.
 // false se o alvo não for um deles (quem chamou abre do jeito normal).
 bool LaunchNoOcclusion(const std::wstring& target, const std::wstring& args = L"", const std::wstring& exeHint = L"");
@@ -178,7 +193,8 @@ bool LaunchNoOcclusion(const std::wstring& target, const std::wstring& args = L"
 bool ActivatePackaged(const std::wstring& target, const std::wstring& args = L"");
 void Activate(App& a);          // traz todas as janelas para frente
 void Hide(App& a);            // Ocultar do Mac: as janelas somem (sem gênio, sem ir para o Dock); clicar no ícone traz de volta
-bool IsHidden(HWND h);        // janela oculta pelo Ocultar (minimizada por baixo, mas não aparece no Dock)
+bool IsHidden(HWND h);
+bool OcultaComGenio(HWND h);  // a janela da frente que o clique no ícone do Dock está ocultando (vai pelo gênio)        // janela oculta pelo Ocultar (minimizada por baixo, mas não aparece no Dock)
 void Quit(App& a);
 void SetPinned(App& a, bool pin);
 // programa ou atalho (.lnk, .exe, .url, .appref-ms) solto no Dock: fica fixo antes do app de índice `at` (-1 = no fim
@@ -198,6 +214,11 @@ std::wstring PackIconByName(const std::wstring& name, const std::wstring& exe = 
 std::wstring CustomIconDir();                                              // com a barra no fim
 std::wstring CustomIcon(const std::wstring& name, const std::wstring& exe);  // o PNG escolhido, ou ""
 bool HasCustomIcon(const std::wstring& name, const std::wstring& exe);
+// Nome próprio do app (pedido no Discord, 24/11/2026: "renomear apps"): %APPDATA%\Shell\nomes-apps.txt, uma linha
+// "chave<TAB>nome" por chave (as mesmas do ícone próprio: o .exe e o nome original). Vale no Dock, no Launchpad e na
+// barra de menus. Renomear abre os Ajustes com o campo de texto (o Shell não tem campo de digitar nos alertas).
+std::wstring NomeVisivel(const std::wstring& name, const std::wstring& exe);
+void Renomear(const std::wstring& name, const std::wstring& exe);
 void ChooseIcon(const std::wstring& name, const std::wstring& exe);   // janela de Abrir (outra thread); avisa "ShellIconeMudou"
 void RestoreIcon(const std::wstring& name, const std::wstring& exe);  // apaga o ícone próprio; avisa "ShellIconeMudou"
 void ReloadIcons();  // Dock, Alt+Tab e Launchpad relêem os ícones (thread da interface)
@@ -228,6 +249,10 @@ void Keepalive();                                    // mantém o nosso Shell_Tr
 // O ícone "<app> está usando o microfone/a câmera" do próprio Windows (guid 7820AE82-...): não vai para a barra de
 // menus (lá fica a bolinha laranja/verde, como no Mac) e é o sinal de uso; 1 microfone, 2 câmera (pelo texto)
 bool IsPrivacy(const TrayIcon& t);
+// issue #384: barras de outros programas que reservam uma borda da tela (AppBar: SideDesk, docks laterais). O pedido
+// passa pela nossa Shell_TrayWnd (SHAppBarMessage); WorkAreaFor desconta a janela delas da borda pedida
+struct AppBar { HWND hwnd; UINT edge; };  // edge: ABE_LEFT 0, ABE_TOP 1, ABE_RIGHT 2, ABE_BOTTOM 3
+std::vector<AppBar> AppBars();
 int PrivacyBits();
 }
 
@@ -237,11 +262,15 @@ bool Create(HINSTANCE hi);
 void Update();          // app ativo mudou, relógio, ícones
 HWND Hwnd();
 int Height();           // px
-void SetFullscreen(bool on, HMONITOR mon = nullptr);  // app em tela cheia na frente: some (só no monitor dele; nullptr = todos)
+void SetFullscreen(bool on, HMONITOR mon = nullptr, HWND janela = nullptr);  // app em tela cheia na frente: some (só no monitor dele; nullptr = todos). janela: the fullscreen window (nullptr = the foreground one)
 int HeightOn(HMONITOR mon);  // px da barra naquele monitor (cada monitor tem a sua barra)
-int ReservedOn(HMONITOR mon);  // px que a barra ocupa no topo daquele monitor (0: secundário sem barra, barra_todos_monitores=0)
+int ReservedOn(HMONITOR mon);  // px que a barra ocupa no topo daquele monitor (0: secundário sem barra, barra_todos_monitores=0, ou barra embaixo)
+bool Embaixo();         // barra_embaixo: a barra está na linha do Dock (Dock embaixo no monitor principal, fora do Leopard)
+int ReservedBottom(HMONITOR mon);  // px que a linha do Dock ocupa embaixo com a barra nela (0 = barra em cima)
+int TopInset();         // px da barra no topo do monitor principal (0 com ela embaixo): de onde descem os painéis
 void Displays();        // monitores mudaram: uma barra em cada
 void ApplyTheme();      // claro/escuro mudou
+void IconsChanged();    // ícones da bandeja / estilo mudaram
 void SoundChanged(bool device);  // volume/mudo (ou, com device, a saída padrão) mudou, ou o menu Som abriu/fechou: redesenha
 bool SoundIcon(RECT* screen);    // onde está o ícone de som (tela); false se não está na barra
 }
@@ -255,6 +284,8 @@ void Key(UINT vk, bool fine);   // VK_VOLUME_UP/DOWN/MUTE (fine: Shift+Alt, quar
 namespace menus {  // menus do Windows (#32768) de todos os programas no visual do Mac (menus.cpp)
 void Start();
 void Stop();
+// "WacOSMenuVidro": um menu de contexto nosso pede o Liquid Glass atrás dele (true = a mensagem era essa; *res = resposta)
+bool VidroMsg(UINT m, WPARAM w, LPARAM l, LRESULT* res);
 }
 namespace dialogs {  // janela de Abrir/Salvar trocada pelo Finder por fora (dialogs.cpp)
 void Start();
@@ -275,8 +306,17 @@ namespace sombras {  // sombra do Mac nas janelas que a MacJanela.dll não trata
 void Start();
 void Stop();
 }
-namespace central {  // Central de Controle: painel embaixo do ícone da barra de menus (central.cpp)
+namespace central {
+struct BluetoothBattery {
+    ULONGLONG address;
+    std::wstring name;
+    int percent;
+};
+void RefreshBluetoothBatteries();
+std::vector<BluetoothBattery> BluetoothBatteries();  // Central de Controle: painel embaixo do ícone da barra de menus (central.cpp)
 bool Create(HINSTANCE hi);
+void BrilhoPasso(int dir);  // teclas de brilho (F14/F15): -1/+1 de 16 passos, DDC/CI ou WMI, aviso na Ilha
+bool SemBrilho();           // já se sabe que nenhuma tela aceita brilho (sem DDC/CI nem WMI): F14/F15 ficam para os outros programas
 void Toggle();
 bool IsOpen();
 }
@@ -293,6 +333,7 @@ namespace encaixe {  // encaixe.cpp: arrastar a janela até a borda = metade/qua
 void Start();
 void Stop();         // o encaixe do Windows volta como estava
 void Half(HWND h, bool right);  // Win+← / Win+→
+void Tile(HWND h, RECT target);
 }
 namespace memoria {  // memoria.cpp: pressão de memória, soneca de apps (App Nap) e memória descartável, como no Mac
 void Start();
@@ -303,6 +344,7 @@ bool Napping(DWORD pid);
 namespace limites {  // limites.cpp: janelas voltam para dentro da área (não cruzam a barra de menus nem o Dock)
 void Start();
 void Stop();
+void Maximizada(HWND h);  // a janela da frente mudou de lugar: maximizada por cima da barra/do Dock volta para a área
 }
 namespace pastas {  // pastas.cpp: janela de pasta do Explorador (Chrome "Mostrar na pasta", explorer /select) vira o Finder
 void Start();
@@ -330,7 +372,10 @@ bool Create(HINSTANCE hi);
 void Stop();
 // alerta do Mac para uma pergunta do próprio Shell; onYes roda se a resposta for o botão azul
 // icon: "" = Lixeira, "pack:<nome>" = icones\sequoia\<nome>.png, senão o caminho de um programa
-void Confirm(const std::wstring& title, const std::wstring& info, const std::wstring& yes, std::function<void()> onYes, const std::wstring& icon = L"");
+// no: o texto do outro botão ("" = Cancelar). Devolve false se já havia um alerta aberto (este não aparece)
+bool Confirm(const std::wstring& title, const std::wstring& info, const std::wstring& yes, std::function<void()> onYes, const std::wstring& icon = L"", const std::wstring& no = L"");
+bool Prompt(HWND owner, const std::wstring& title, const std::wstring& info, const std::wstring& yes,
+            std::function<void()> onYes, const std::wstring& icon, const std::wstring& cancel);
 }
 namespace progresso {  // janela de progresso do Windows (copiar, mover, apagar...) trocada pela do Finder (progresso.cpp)
 bool Create(HINSTANCE hi);
@@ -343,6 +388,10 @@ void Toggle();
 bool IsOpen();
 void OpenMode(int mode);  // Tahoe: abre direto num modo (1 Aplicativos = o "Apps" do Dock, 2 Arquivos, 3 Ações); de novo fecha
 void Rescan();            // relê a lista de apps (um programa foi instalado ou removido)
+void IconsChanged();      // ícone próprio mudou: os ícones dos apps são lidos de novo (#397)
+void ClickedDesktop();    // clique na mesa (gancho do revelar.cpp, outra thread): aberto, fecha
+RECT Lugar();             // onde o painel abre agora (px): a Siri abre alinhada a ele
+float LarguraCampo();     // a largura do campo de busca (DIP) no tema atual
 }
 namespace dashboard {  // Dashboard do Leopard (dashboard.cpp): Win+F12 / ShellAbrirPainel 16
 bool Create(HINSTANCE hi);
@@ -387,13 +436,16 @@ void Pausar(bool p);  // modo jogo: sem o gancho global do mouse
 void Foreground(HWND h);
 bool Owns(HWND h);  // janela minimizada por "mostrar a mesa" (não vai para o Dock)
 }
-namespace mesas {  // áreas de trabalho virtuais pela interface interna do Explorer (mesas.cpp); false = use os atalhos
+namespace mesas {  // áreas de trabalho virtuais pela interface interna do Explorer (mesas.cpp)
+bool SwitchToWindow(HWND h);
 bool Switch(int index);
 bool Create();
 bool Remove(int index);
 bool MoveWindow(HWND h, int index);  // leva a janela (de qualquer programa) para outra mesa
 }
 namespace widgets {  // widgets da mesa: Relógio Mundial, Tempo, Relógio, Calendário, Nascer do Sol (widgets.cpp)
+// o tempo de agora em uma frase (inglês, para a Siri: issue #38), ou "" se ainda não chegou
+std::wstring ResumoTempo();
 void Create(HINSTANCE hi);
 std::vector<RECT> Areas();  // onde estão (tela): os ícones da mesa não ficam embaixo deles
 void EditMenu(POINT pt);    // "Editar Widgets…": ligar/desligar cada widget (também sem nenhum na tela)
@@ -406,8 +458,12 @@ void Pulse();                           // laço principal: a interface andou (o
 void NoExplorerOnExit();                // reiniciando o Shell: ao sair, o Explorador não é aberto (o Shell novo vem já)
 void SettingsChanged();                 // ajustes.txt mudou (explorer=0/1)
 // cor média do papel de parede que a mesa está mostrando, na faixa atrás da barra de menus (0..1); false sem mesa
-bool TopColor(int barPx, float& r, float& g, float& b);
+bool TopColor(int barPx, float& r, float& g, float& b, bool baixo = false);
+// a imagem do papel de parede do monitor principal como a mesa desenhou (BGRA, opaca) e onde fica na tela. key muda
+// quando o papel de parede é refeito: com key igual ao que se passou, não copia nada e devolve true
+bool Papel(void*& key, int& w, int& h, RECT& tela, std::vector<BYTE>& px);
 bool Standalone();                      // sem Explorador agora (qualquer thread)
+bool PapelAnimado();                    // papel de parede animado atrás da mesa transparente (qualquer thread)
 void WallpaperNow(const std::wstring& path);  // o Ajustes escolheu este papel de parede: mostra já
 void DepoisDoJogo();                    // modo jogo acabou: refaz a mesa se a tela mudou durante o jogo
 // App antigo da Loja (UWP: Segurança do Windows...) não abre sem o Explorador (a janela dele vem de uma peça
@@ -464,18 +520,48 @@ bool Notificacao(const std::wstring& app, const std::wstring& title, const std::
                  std::function<void(ID2D1DeviceContext*, ID2D1SolidColorBrush*, D2D1_RECT_F)> icon, std::function<void()> click);
 bool Volume(float level, bool mute);  // teclas de volume: true = a ilha mostrou (sem o aviso de volume)
 void Idioma(const std::wstring& name, const std::wstring& badge);  // keyboard language switched: a short HUD
+void BotaoMouse(bool down, POINT pt);  // gancho do mouse: botão esquerdo apertado/solto (arrastar arquivo até a Ilha desligada)
+void Brilho(int pct);           // o brilho da tela mudou (qualquer thread): aviso de brilho, como o de volume
 void CapsLock();                // a tecla Caps Lock foi apertada (gancho de teclado do main.cpp)
 void PrivacidadeMudou();        // a bandeja mudou: relê o ícone de privacidade do Windows (tray::PrivacyBits)
 void Captura(bool copiada);     // a Captura de Tela terminou: aviso rápido "Captura feita" / "Captura copiada"
 int Privacidade();              // 1 microfone, 2 câmera em uso (bits); a 1ª chamada liga a vigia; mudou = menubar::Update()
 void Refresh();                 // repaint now (the menu bar blur over a maximised app changed)
 std::wstring ClockText();       // "Nov 22  14:30": the island's clock (ilha_relogio=1), also used centred on the other monitors' bars
+// a letra da música (issue #342): o botão no lugar do "aleatório" e o item da barra de menus
+bool LetraOn();                 // o usuário quer a letra aparecendo (ajuste ilha_letra)
+void LetraToggle();             // liga/desliga e grava o ajuste
+std::wstring LetraTexto();      // a linha da letra agora (vazio: sem faixa, sem letra ou desligada)
+}
+namespace letra {  // letra.cpp: .lrc nosso, senão o NetEase, guardado em %APPDATA%\\Shell\\letras (issue #342)
+bool Tem();                     // a faixa de agora tem letra carregada
+double Duracao();               // a duração que a letra conhece (0 = nada). É o que salva a barra de progresso dos apps que não informam o tempo
+std::wstring Texto(double pos); // a linha da letra na posição pos (na introdução, a primeira frase)
+void Pedir(const std::wstring& titulo, const std::wstring& artista, double duracao = 0);  // faixa nova (qualquer thread); duracao = o que a Ilha sabe (0 = nada)
+void Parar();
+}
+namespace voz {  // voz.cpp: ditado pelo reconhecimento de fala do Windows (o microfone da Siri e do Spotlight)
+enum Tipo { V_PARCIAL, V_FINAL, V_ERRO, V_PRIVACIDADE };
+void Ouvir(HWND to, UINT msg);  // uma frase: msg com wParam = Tipo e lParam = new std::wstring (quem recebe apaga)
+void Parar();
+bool Ouvindo();
+}
+namespace siri {  // siri.cpp: a Siri com a chave do usuário (issue #39); provedores e chave em src/comum/siri.h
+bool Pronta();                          // um serviço escolhido nos Ajustes (e a chave, se ele pede)
+void Perguntar(const std::wstring& q, bool teste = false);
+void Abrir(bool teste = false);   // o ícone da barra de menus: o painel com o campo para digitar (de novo: fecha)
+bool Aberta();  // abre o painel da Siri e faz a pergunta (numa thread)
+}
+namespace brilho {  // brilho.cpp: vigia o brilho da tela do notebook (WMI) e mostra na Ilha
+void Start();
 }
 namespace palco {  // Organizador Visual / Stage Manager (palco.cpp): ajuste organizador=1
 bool On();
 void Sync();    // liga/desliga conforme o ajuste
 void Toggle();  // Central de Controle
 void Stop();    // Shell saindo: devolve as janelas
+bool Estacionada(HWND h);  // a janela está fora da tela esperando na faixa (não mexer nela)
+void Recupera();  // Shell abrindo: as que uma execução anterior deixou estacionadas voltam (pelo diário)
 }
 namespace quicklook {  // Quick Look (quicklook.cpp): painel só com a prévia de um arquivo (espaço abre e fecha)
 void Toggle(const std::wstring& path, bool activate = true);
@@ -502,7 +588,7 @@ void Run(const Item& it);
 // o que o app está tocando (controles de mídia do Windows), como no menu do Spotify no Dock do Mac
 struct Media { bool has = false, playing = false, canNext = false, canPrev = false; std::wstring title, artist; };
 Media MediaOf(const std::wstring& exePath, const std::wstring& aumid);
-void MediaCommand(const std::wstring& exePath, const std::wstring& aumid, int cmd);  // 0 tocar/pausar, 1 próxima, 2 anterior
+void MediaCommand(const std::wstring& exePath, const std::wstring& aumid, int cmd);  // 0 tocar/pausar, 1 próxima, 2 anterior, 3 parar; sem app: a sessão atual
 }
 namespace cantos {  // Cantos Ativos (cantos.cpp): canto_se/sd/ie/id = nada|mission|mesa|launchpad|notificacoes|central|spotlight|bloquear|tela|nota
 void Start();
@@ -551,6 +637,9 @@ void Start();
 }
 namespace dock {
 bool Create(HINSTANCE hi);
+// issue #45: no Tahoe e no Golden Gate, o ícone fora do formato do Mac vai para dentro do quadrado arredondado cinza
+// (dock_icones_cinza, como o macOS 26). O Dock, o Launchpad e o Spotlight usam a mesma.
+void Cela(UINT w, UINT h, std::vector<BYTE>& px);
 void Update();          // apps mudaram
 HWND Hwnd();
 HWND Fundo();  // o vidro, a janela mais de baixo do Dock
@@ -563,9 +652,13 @@ void OpenAppsStack();  // Leopard: a pasta Aplicativos como Pilha em Grade
 void OpenDownloadsStack();  // a pilha Downloads (testes: ShellAbrirPainel 15)
 void ReloadSettings();  // o Ajustes do Sistema mudou tamanho, ampliação...
 void ApplyTheme();      // claro/escuro mudou
-void IconsChanged();    // o pacote de ícones mudou (tema Sequoia/Tahoe): solta os ícones guardados
-void SetFullscreen(bool on);  // app em tela cheia na frente: some
-RECT MinimizeTarget(HWND h = nullptr);  // tela: onde a janela minimizada vai parar (h: no ícone do app com dock_minimizar_no_icone)
+void IconsChanged(bool repaint = true);    // o pacote de ícones mudou (tema Sequoia/Tahoe): solta os ícones guardados
+void SetFullscreen(bool on, HMONITOR monitor = nullptr);
+bool OnMonitor(HMONITOR monitor);
+int ReservedOn(HMONITOR monitor);
+void StopSecondary();
+RECT MinimizeTarget(HWND h = nullptr);
+RECT AppIconTarget(HWND h);  // tela: o ícone do app dono da janela (vazio se não está no Dock)  // tela: onde a janela minimizada vai parar (h: no ícone do app com dock_minimizar_no_icone)
 void BadgesChanged();   // chegou ou saiu notificação: redesenha os badges vermelhos
 }
 
@@ -576,6 +669,8 @@ void Restart();       // refaz o vidro real do zero (Ajustes: "Reiniciar o Liqui
 void Set(HWND h, float w, float hgt, float radius, D2D1_COLOR_F tint);  // px
 void SetPlain(HWND h, bool plain);  // plain frosted glass for this window (no Liquid Glass lens, rim or refraction)
 void Fade(HWND h, float opacity, float scale, float cx, float cy);     // animação: opacidade e escala em volta de (cx, cy) px
+void FadeAnim(HWND h, float cx, float cy, const std::vector<float>& escala, const std::vector<float>& opac, float passoMs);  // pela Composição
+void FadeOutAnim(HWND h, int ms);    // some em ms pela Composição (não depende desta thread)
 // Conteúdo desenhado DENTRO do vidro (mesma árvore da Composição): vidro e desenho chegam à tela no mesmo
 // quadro. Numa janela à parte (swap chain), a borda do vidro ficava um quadro atrás do desenho quando o
 // painel mudava de tamanho. Coordenadas em DIP (scale = DPI/96); o contexto é do dispositivo de ui::Gpu()
@@ -600,6 +695,8 @@ struct Piece {  // px, nas coordenadas da janela
     D2D1_RECT_F r; float radius;
     // gosma (comum/vidro.h): a peça é a cápsula `cap` unida aos círculos `circ` (o Spotlight soltando os círculos)
     bool goo = false; D2D1_RECT_F cap{}; float capR = 0; std::vector<D2D1_ELLIPSE> circ; unsigned broken = 0;
+    // entalhe (Ilha Dinâmica em estilo Notch): orelhas côncavas em cima (notchRt) e cantos redondos embaixo (notchRb), px
+    bool notch = false; float notchRt = 0; float notchRb = 0;
 };
 // várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a lente dela e a tinta;
 // o contorno fica por conta de quem desenha por cima
@@ -609,6 +706,7 @@ void CaptureVisible(bool show);        // Captura de Tela do projeto: mostrar as
 const Style& Current();
 bool Liquid();                         // Liquid Glass ligado (e transparência não reduzida)
 void Reload();                         // lê os ajustes e reaplica em todos os vidros
+bool SemTransparencia();               // "Efeitos de transparência" desligado ou Economia de energia ligada (issue #335)
 float AdjustAlpha(float a);            // opacidade da tinta conforme os ajustes
 D2D1_COLOR_F AdjustTint(D2D1_COLOR_F c);
 }
@@ -637,6 +735,28 @@ bool SoDock();
 // Tira a janela de minimizada. Numa janela de administrador o ShowWindow de fora e recusado pelo Windows (o explorer
 // nao e administrador); o pedido pelo menu de sistema dela (WM_SYSCOMMAND) passa.
 inline void Restaurar(HWND h) { ShowWindow(h, SW_RESTORE); if (IsIconic(h)) PostMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0); }
+// Libera o SetForegroundWindow: o processo que mandou a última entrada pode trocar a janela da frente. Era só Alt
+// apertado e solto, mas Alt sozinho, ao soltar, liga a barra de menus do app da frente (o Firefox abria com a barra
+// Arquivo/Editar/Exibir à mostra, igual ao F10; issue #8). Uma tecla sem função (vkE8) no meio desfaz isso. Marcadas
+// como nossas: o gancho do teclado do Shell deixa passar.
+// Janelas "sempre por cima" de outros programas que estão acima de todas as nossas visíveis (uma ilha dinâmica de outro
+// app, um widget flutuante). Ao subir o Dock, a barra de menus ou a camada do revelar, elas iam para baixo da barra e
+// sumiam (issue #33: a ilha do Vibrance sumia ao clicar na mesa). Pega antes de subir as nossas; DevolveAlheias as põe
+// de volta por cima, na mesma ordem.
+std::vector<HWND> AlheiasNoTopo();
+void DevolveAlheias(const std::vector<HWND>& v);
+inline void LiberaFrente() {
+    const ULONG_PTR M = 0x53484C4C;
+    keybd_event(VK_MENU, 0, 0, M); keybd_event(0xE8, 0, 0, M); keybd_event(0xE8, 0, KEYEVENTF_KEYUP, M); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, M);
+}
+// Traz h para a frente; o truque do Alt só se o Windows recusar. Issue #250: as teclas falsas chegavam ao app que
+// acabava de ganhar o foco (o Noctty escrevia um "@" a cada vez que voltava pelo Dock). O clique foi no nosso processo,
+// então quase sempre o SetForegroundWindow já basta.
+inline void TrazPraFrente(HWND h) {
+    if (SetForegroundWindow(h) && GetForegroundWindow() == h) return;
+    LiberaFrente();
+    SetForegroundWindow(h);
+}
 int RodarNativo(HINSTANCE dll, const std::wstring& dirBin, const std::wstring& logPath);
 // Arke (github.com/Koimsurai/Arke) is the file manager: opens a folder, a shell: page or a file (shown selected
 // in its folder) there; empty = a new Arke window. Without Arke installed, the Windows Explorer.
@@ -644,13 +764,24 @@ void AbrirFinder(const std::wstring& args);
 std::wstring ArkeExe();         // arke.exe of this machine ("" = not installed)
 std::wstring FileManagerExe();  // arke.exe, or explorer.exe without Arke
 DWORD SemProprio();             // WINEVENT_SKIPOWNPROCESS fora do modo nativo (no nativo, o processo é o explorer)
+void ThreadDeGancho();          // a thread atual segura um gancho global de mouse/teclado: prioridade alta e fora do EcoQoS
 bool Nossa(HWND h);             // janela do próprio Shell (no nativo: só as criadas pelo Shell, não as do explorer)
+// issue #100 (pastas "Downloads" foram parar na Lixeira): pasta que o Shell nunca manda para a Lixeira: raiz de disco, a
+// pasta do usuário e as pastas especiais (Mesa, Documentos, Downloads, Imagens, Músicas, Vídeos, OneDrive, Público...)
+bool PastaProtegida(const std::wstring& path);
 extern HINSTANCE inst;
 extern std::wstring dir;        // pasta do Shell.exe
 void Quit(const wchar_t* why);  // sai do shell e devolve a barra do Windows
 void ApplyWorkArea();
 std::wstring Setting(const wchar_t* key, const wchar_t* def);
 void SetSetting(const wchar_t* key, const std::wstring& value);
+// A hora no formato escolhido (relogio_formato: auto = o do Windows, 24 ou 12; issue #43): "14:05" ou "2:05 PM".
+// segundos: com os segundos; ampm: false tira o AM/PM (o relógio grande da tela de bloqueio, como no Mac)
+std::wstring Hora(const SYSTEMTIME& st, bool segundos = false, bool ampm = true);
+bool Hora12();
+// A pasta do programa por trás de um item da pasta Aplicativos ("shell:AppsFolder\..."), de um atalho ou de um .exe:
+// jogos e apps que leem os arquivos "ao lado" só abrem a partir da pasta deles (issue #38: DELTARUNE). Vazio se não é exe.
+std::wstring PastaDoApp(const std::wstring& alvo);
 RECT WorkAreaFor(HMONITOR mon);  // a área de trabalho que o Shell reserva (barra de menus em cima, Dock embaixo), px
 bool NaoIncomodar(HMONITOR mon);  // app em tela cheia nesse monitor (nullptr = qualquer um) ou Windows em "não incomodar"
 void Sound(const wchar_t* name);
@@ -658,6 +789,16 @@ bool OpenCalculator(const std::wstring& target);  // alvo é a Calculadora do Wi
 void OpenForceQuit(bool memory);  // Forçar Encerrar (Ctrl+Alt+Esc, menu da Apple); memory = "ficou sem memória"
 void OpenMonitor();  // Monitor de Atividade (Ctrl+Shift+Esc, menu da Apple)  // toca sons\mac\<name>.wav (sons do Mac), sem esperar
 void OpenSettings(const std::wstring& page);  // abre o Ajustes do Sistema (Ajustes.exe) na página  // grava em %APPDATA%\Shell\ajustes.txt
+// ShellExecute numa thread (com o disco ocupado ele segurou a interface 3,2 s; issue #32). Os textos são copiados na hora.
+void Abrir(const wchar_t* verb, const wchar_t* file, const wchar_t* args = nullptr, const wchar_t* dir = nullptr, int show = SW_SHOWNORMAL);
+// roda `f` na thread da interface (pela janela de mensagens): o resultado de um trabalho feito numa thread
+void NaInterface(std::function<void()> f);
+}
+
+namespace sentinela {  // sentinela.cpp: registra no shell.log onde a thread da interface ficou parada (1 s ou mais)
+void Start(HWND alvo);
+extern std::atomic<UINT> ultimaMsg;     // o laço principal anota a mensagem que vai tratar
+extern std::atomic<HWND> ultimaJanela;
 }
 
 namespace ampliar {  // animação do "ampliar" do Mac nas janelas de outros apps (ampliar.cpp; pedida pela MacJanela.dll)
@@ -697,7 +838,15 @@ void Start();
 void Reload();            // ajustes mudaram
 void Foreground(HWND h);  // a janela da frente mudou
 bool Ativo();
+bool VidroPausado();      // jogo aberto E na frente: só então o vidro real sai (issue #160)
+bool NaFrente();          // a janela da frente agora é do jogo detectado (issue #360: o Alt+Tab vai ao Windows)
 // gancho de EVENT_OBJECT_LOCATIONCHANGE que sai durante o modo jogo (cada movimento do cursor chegava ao Shell)
 void GanchoPosicao(WINEVENTPROC fn, DWORD flags);
 void SoltarPosicao(WINEVENTPROC fn);
+}
+
+namespace leve {  // Modo leve (leve.cpp): PC fraco ou na bateria → sem vidro real, fosco mais barato, animações a ~60 quadros/s
+void Start();             // vigia tomada/bateria
+bool Atualizar();         // relê modo_leve, a bateria e o PC; true = mudou (quem chama recarrega o vidro)
+bool Ativo();             // pode ser lido de qualquer thread
 }

@@ -57,7 +57,9 @@ IVDMI* Open(std::vector<IVD*>& desks) {
     auto reg = RegistryIds();
     UINT n = 0;
     IObjectArray* arr = nullptr;
-    bool ok = SUCCEEDED(m->GetCount(&n)) && n == reg.size() && n > 0 && SUCCEEDED(m->GetDesktops(&arr)) && arr;
+    bool firstDesktop = reg.empty();
+    bool ok = SUCCEEDED(m->GetCount(&n)) && n > 0 && n == (firstDesktop ? 1 : reg.size()) &&
+              SUCCEEDED(m->GetDesktops(&arr)) && arr;
     if (ok) {
         UINT c = 0; arr->GetCount(&c);
         ok = c == n;
@@ -65,7 +67,7 @@ IVDMI* Open(std::vector<IVD*>& desks) {
             IVD* d = nullptr;
             if (FAILED(arr->GetAt(i, IID_IVD, (void**)&d)) || !d) { ok = false; break; }
             GUID g{};
-            if (FAILED(d->GetID(&g)) || memcmp(&g, &reg[i], sizeof(GUID))) ok = false;
+            if (FAILED(d->GetID(&g)) || g == GUID_NULL || (!firstDesktop && g != reg[i])) ok = false;
             desks.push_back(d);
         }
     }
@@ -89,6 +91,40 @@ struct IAVC : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetViewForHwnd(HWND h, IUnknown** view) = 0;
 };
 
+IUnknown* ViewOf(IServiceProvider* sp, HWND h) {
+    IAVC* collection = nullptr;
+    IUnknown* view = nullptr;
+    if (SUCCEEDED(sp->QueryService(IID_IAVC, IID_IAVC, (void**)&collection)) && collection) {
+        collection->GetViewForHwnd(h, &view);
+        collection->Release();
+    }
+    return view;
+}
+
+IUnknown* ViewOf(HWND h) {
+    IServiceProvider* sp = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ImmersiveShell, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sp)))) return nullptr;
+    IUnknown* view = ViewOf(sp, h);
+    sp->Release();
+    return view;
+}
+
+bool WindowDesktop(HWND h, GUID& id) {
+    IVirtualDesktopManager* vdm = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&vdm)))) return false;
+    HRESULT hr = vdm->GetWindowDesktopId(h, &id);
+    vdm->Release();
+    return SUCCEEDED(hr);
+}
+
+IVD* FindDesktop(const std::vector<IVD*>& desks, const GUID& id) {
+    for (IVD* d : desks) {
+        GUID key{};
+        if (SUCCEEDED(d->GetID(&key)) && key == id) return d;
+    }
+    return nullptr;
+}
+
 void Free(IVDMI* m, std::vector<IVD*>& desks) {
     for (auto* d : desks) d->Release();
     desks.clear();
@@ -96,6 +132,17 @@ void Free(IVDMI* m, std::vector<IVD*>& desks) {
 }
 
 }  // namespace
+
+bool mesas::SwitchToWindow(HWND h) {
+    GUID id{};
+    if (!WindowDesktop(h, id) || id == GUID_NULL) return false;
+    std::vector<IVD*> desks;
+    IVDMI* m = Open(desks);
+    IVD* d = FindDesktop(desks, id);
+    bool ok = d && SUCCEEDED(m->SwitchDesktop(d));
+    Free(m, desks);
+    return ok;
+}
 
 bool mesas::Switch(int index) {
     std::vector<IVD*> d;
@@ -122,21 +169,11 @@ bool mesas::MoveWindow(HWND h, int index) {
     IVDMI* m = Open(d);
     bool ok = false;
     if (m && index >= 0 && index < (int)d.size()) {
-        IServiceProvider* sp = nullptr;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ImmersiveShell, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&sp))) && sp) {
-            IAVC* c = nullptr;
-            if (SUCCEEDED(sp->QueryService(IID_IAVC, IID_IAVC, (void**)&c)) && c) {
-                IUnknown* view = nullptr;
-                HRESULT hr = c->GetViewForHwnd(h, &view);
-                if (SUCCEEDED(hr) && view) {
-                    hr = m->MoveViewToDesktop(view, d[index]);
-                    ok = SUCCEEDED(hr);
-                    view->Release();
-                }
-                if (!ok) Log(L"mesas: mover janela falhou (0x%08X)", (unsigned)hr);
-                c->Release();
-            }
-            sp->Release();
+        if (IUnknown* view = ViewOf(h)) {
+            HRESULT hr = m->MoveViewToDesktop(view, d[index]);
+            view->Release();
+            ok = SUCCEEDED(hr);
+            if (!ok) Log(L"mesas: mover janela falhou (0x%08X)", (unsigned)hr);
         }
     }
     Free(m, d);

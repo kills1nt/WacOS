@@ -7,6 +7,7 @@
 // %APPDATA%\Shell\calculadora-historico.txt.
 #define NOMINMAX
 #include <windows.h>
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <windowsx.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -131,7 +132,7 @@ const std::vector<Cat> CATS = {
                  { Tr(L"Pés Quadrados"), L"ft²", 0.09290304 }, { Tr(L"Centímetros Quadrados"), L"cm²", 1e-4 } } },
     { Tr(L"Velocidade"), { { Tr(L"Quilômetros por Hora"), L"km/h", 1 / 3.6 }, { Tr(L"Metros por Segundo"), L"m/s", 1 }, { Tr(L"Milhas por Hora"), L"mph", 0.44704 },
                        { Tr(L"Nós"), L"kn", 1852.0 / 3600 } } },
-    { Tr(L"Tempo"), { { Tr(L"Segundos"), L"s", 1 }, { Tr(L"Minutos"), L"min", 60 }, { Tr(L"Horas"), L"h", 3600 }, { Tr(L"Dias"), L"d", 86400 }, { Tr(L"Semanas"), Tr(L"sem"), 604800 },
+    { TrPick(L"Tempo", L"Time"), { { Tr(L"Segundos"), L"s", 1 }, { Tr(L"Minutos"), L"min", 60 }, { Tr(L"Horas"), L"h", 3600 }, { Tr(L"Dias"), L"d", 86400 }, { Tr(L"Semanas"), Tr(L"sem"), 604800 },
                   { Tr(L"Anos"), Tr(L"anos"), 31557600 } } },
     { Tr(L"Dados"), { { Tr(L"Bytes"), L"B", 1 }, { Tr(L"Bits"), L"bit", 0.125 }, { Tr(L"Kilobytes"), L"KB", 1e3 }, { Tr(L"Megabytes"), L"MB", 1e6 }, { Tr(L"Gigabytes"), L"GB", 1e9 },
                   { Tr(L"Terabytes"), L"TB", 1e12 }, { Tr(L"Kibibytes"), L"KiB", 1024 }, { Tr(L"Mebibytes"), L"MiB", 1048576 }, { Tr(L"Gibibytes"), L"GiB", 1073741824 } } },
@@ -455,7 +456,7 @@ IDWriteTextFormat* Font(float size, DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NO
     if (it != g_fonts.end()) return it->second;
     IDWriteTextFormat* tf = nullptr;
     const wchar_t* family = serif ? L"Times New Roman" : fam ? g_textFamily.c_str() : g_family.c_str();
-    g_dw->CreateTextFormat(family, nullptr, w, serif ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
+    cjk::Format(g_dw, family, nullptr, w, serif ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
     if (tf) {
         tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -1592,7 +1593,7 @@ void Render() {
         static IDWriteTextFormat* tt = [] {
             IDWriteTextFormat* f = nullptr; IDWriteFactory* dw = nullptr;
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw);
-            if (dw) { dw->CreateTextFormat(L"Lucida Sans Unicode", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &f); dw->Release(); }
+            if (dw) { cjk::Format(dw, L"Lucida Sans Unicode", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &f); dw->Release(); }
             if (f) { f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
             return f;
         }();

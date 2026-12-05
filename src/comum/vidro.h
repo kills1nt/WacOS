@@ -34,13 +34,24 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
     // reflexo dos cantos bem mais fraco e o fio em volta mais por igual: no macOS 26 a borda é um fio fino quase
     // uniforme (prints do usuário, 16/11/2026); antes o canto de cima à esquerda acendia forte
     // dois degradês: do canto de cima à esquerda (luz) e do de baixo à direita (reflexo), sumindo para o meio
-    auto corner = [&](float x0, float y0, float x1, float y1, float a) -> ID2D1LinearGradientBrush* {
-        D2D1_GRADIENT_STOP st[3] = { { 0, D2D1::ColorF(1, 1, 1, a) }, { 0.45f, D2D1::ColorF(1, 1, 1, a * 0.28f) }, { 1, D2D1::ColorF(1, 1, 1, 0) } };
-        ID2D1GradientStopCollection* sc = nullptr;
-        if (FAILED(rt->CreateGradientStopCollection(st, 3, &sc))) return nullptr;
+    // Issue #304: a coleção de paradas do degradê (uma textura na placa de vídeo) era criada de novo a cada borda, duas
+    // por peça e por quadro: com os ícones de vidro dos Ajustes (Transparente/Tingido) a rolagem engasgava. Agora é uma
+    // só por alvo de desenho (por thread), com alfa 1; a força de cada canto vai na opacidade do pincel.
+    thread_local ID2D1RenderTarget* cacheRt = nullptr;
+    thread_local ID2D1GradientStopCollection* cacheSc = nullptr;
+    if (rt != cacheRt) {
+        if (cacheSc) { cacheSc->Release(); cacheSc = nullptr; }
+        if (cacheRt) cacheRt->Release();
+        cacheRt = rt; rt->AddRef();
+        D2D1_GRADIENT_STOP st[3] = { { 0, D2D1::ColorF(1, 1, 1, 1) }, { 0.45f, D2D1::ColorF(1, 1, 1, 0.28f) }, { 1, D2D1::ColorF(1, 1, 1, 0) } };
+        if (FAILED(rt->CreateGradientStopCollection(st, 3, &cacheSc))) cacheSc = nullptr;
+    }
+    float litA = 0, backA = 0;
+    auto corner = [&](float x0, float y0, float x1, float y1, float a, float& alpha) -> ID2D1LinearGradientBrush* {
+        if (!cacheSc) return nullptr;
         ID2D1LinearGradientBrush* b = nullptr;
-        rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ x0, y0 }, { x1, y1 }), sc, &b);
-        sc->Release();
+        rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ x0, y0 }, { x1, y1 }), cacheSc, &b);
+        alpha = a;
         return b;
     };
     float d = span / 1.41421f;
@@ -52,9 +63,9 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
         if (len > 0.5f) { ux = -vx / len; uy = -vy / len; } else { ux = uy = 0.70711f; }
         kx = cx - ux * (w / 2); ky = cy - uy * (h / 2);
     } else { ux = uy = 0.70711f; }
-    ID2D1LinearGradientBrush* lit = spec > 0.001f ? corner(kx, ky, kx + ux * d, ky + uy * d, 0.42f * gain * spec) : nullptr;
+    ID2D1LinearGradientBrush* lit = spec > 0.001f ? corner(kx, ky, kx + ux * d, ky + uy * d, 0.42f * gain * spec, litA) : nullptr;
     float bx = 2 * ((r.left + r.right) / 2) - kx, by = 2 * ((r.top + r.bottom) / 2) - ky;
-    ID2D1LinearGradientBrush* back = spec > 0.001f ? corner(bx, by, bx - ux * d, by - uy * d, 0.20f * gain * spec) : nullptr;
+    ID2D1LinearGradientBrush* back = spec > 0.001f ? corner(bx, by, bx - ux * d, by - uy * d, 0.20f * gain * spec, backA) : nullptr;
     // aros de 1 px de fora para dentro: o primeiro é o fio nítido, o segundo um resto bem fraco do brilho.
     // Eram 5 aros (a borda parecia uma linha grossa); o macOS 26 tem só um fio fino (print do usuário, 16/11/2026)
     const int N = 2;
@@ -62,8 +73,8 @@ inline void Borda(ID2D1RenderTarget* rt, D2D1_RECT_F r, float rad, float px, boo
         float in = (1.0f + i) * px;
         float a = i == 0 ? 0.85f : 0.10f;
         D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), std::max(0.f, rad - in), std::max(0.f, rad - in));
-        if (lit) { lit->SetOpacity(a); rt->DrawRoundedRectangle(rr, lit, px); }
-        if (back) { back->SetOpacity(a); rt->DrawRoundedRectangle(rr, back, px); }
+        if (lit) { lit->SetOpacity(std::min(1.f, a * litA)); rt->DrawRoundedRectangle(rr, lit, px); }
+        if (back) { back->SetOpacity(std::min(1.f, a * backA)); rt->DrawRoundedRectangle(rr, back, px); }
     }
     {   // fio bem fraco em volta toda (o vidro nunca fica sem borda nos lados)
         ID2D1SolidColorBrush* amb = nullptr;

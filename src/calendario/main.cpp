@@ -629,7 +629,7 @@ void EvMenu(int id, POINT scr) {
     for (int h = 7; h <= 21; h++) { wchar_t b[16]; swprintf_s(b, L"%d:00", h); AppendMenuW(tm, MF_STRING, 100 + h, b); }
     int mins[] = { 15, 30, 60, 90, 120, 180 };
     const wchar_t* dn[] = { L"15 min", L"30 min", L"1 h", L"1 h 30", L"2 h", L"3 h" };
-    for (int i = 0; i < 6; i++) AppendMenuW(dur, MF_STRING | (e->allDay ? MF_GRAYED : 0), 200 + i, dn[i]);
+    for (int i = 0; i < 6; i++) AppendMenuW(dur, MF_STRING | (e->allDay ? MF_GRAYED : 0), 200 + i, Tr(dn[i]));
     for (int i = 0; i < 7; i++) AppendMenuW(col, MF_STRING | (e->color == i ? MF_CHECKED : 0), 300 + i, Tr(COLOR_NAMES[i]));
     HMENU cal = CreatePopupMenu();
     for (int i = 0; i < (int)g_cals.size(); i++) AppendMenuW(cal, MF_STRING | (e->cal == g_cals[i].id ? MF_CHECKED : 0), 500 + i, g_cals[i].name.c_str());

@@ -103,9 +103,33 @@ static LRESULT Forward(UINT m, WPARAM w, LPARAM l) {
     return SendMessageTimeoutW(ex, m, w, l, SMTO_ABORTIFHUNG | SMTO_NORMAL, 300, &r) ? (LRESULT)r : 0;
 }
 
+// issue #384: SHAppBarMessage chega como WM_COPYDATA com dwData 0 (APPBARMSGDATA3264: hWnd em 32 bits no byte 4,
+// uEdge no byte 12, a mensagem ABM_* no byte 40). O Explorador (escondido) continua tratando; o Shell só anota quem
+// reserva qual borda, porque a área de trabalho é refeita por ele (shell::WorkAreaFor) e apagava a reserva
+static std::vector<tray::AppBar> g_appbars;
+static void AnotaAppBar(const COPYDATASTRUCT* cd) {
+    if (!cd->lpData || cd->cbData < 44) return;
+    const BYTE* b = (const BYTE*)cd->lpData;
+    HWND hw = (HWND)(ULONG_PTR)*(const DWORD*)(b + 4);
+    UINT edge = *(const UINT*)(b + 12), msg = *(const DWORD*)(b + 40);
+    if (!IsWindow(hw) || apps::IsShellWindow(hw)) return;
+    auto it = std::find_if(g_appbars.begin(), g_appbars.end(), [&](const tray::AppBar& a) { return a.hwnd == hw; });
+    if (msg == ABM_REMOVE) { if (it != g_appbars.end()) { g_appbars.erase(it); Log(L"appbar: saiu %p", hw); } }
+    else if (msg == ABM_SETPOS && edge <= ABE_BOTTOM) {
+        if (it == g_appbars.end()) { g_appbars.push_back({ hw, edge }); Log(L"appbar: %p reserva a borda %u", hw, edge); }
+        else it->edge = edge;
+    } else return;
+    SetTimer(g_tray, 384, 400, [](HWND h, UINT, UINT_PTR id, DWORD) { KillTimer(h, id); shell::ApplyWorkArea(); });  // depois de o app se pôr no lugar
+}
+std::vector<tray::AppBar> tray::AppBars() {
+    g_appbars.erase(std::remove_if(g_appbars.begin(), g_appbars.end(), [](const tray::AppBar& a) { return !IsWindow(a.hwnd); }), g_appbars.end());
+    return g_appbars;
+}
+
 static LRESULT CALLBACK TrayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COPYDATA && l) {
         auto* cd = (COPYDATASTRUCT*)l;
+        if (cd->dwData == 0) AnotaAppBar(cd);
         if (cd->dwData == 1 && cd->cbData >= 8 + offsetof(NotifyIconData32, szTip)) {
             auto* td = (ShellTrayData*)cd->lpData;
             NotifyIconData32 n{};

@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
+#include <thread>
 
 namespace {
 
@@ -54,7 +56,13 @@ void RealBack() {
     if (g_a.realBack || !IsWindow(g_a.target)) return;
     g_a.realBack = true;
     shell::Restaurar(g_a.target);
-    keybd_event(VK_MENU, 0, 0, 0); SetForegroundWindow(g_a.target); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+    shell::TrazPraFrente(g_a.target);
+    // Issues #142 e #143: o app só refazia o quadro (cantos arredondados, botões do semáforo, barra de rolagem do Chromium) depois
+    // que a camada saía, e isso aparecia como um estalo. Força o quadro e o conteúdo a se refazerem já, ainda escondidos.
+    // (de outro processo: sem esperar a resposta, senão um app travado travava o Shell junto; ele refaz no tempo dele,
+    // ainda dentro dos 320 ms em que a camada fica por cima)
+    SetWindowPos(g_a.target, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    RedrawWindow(g_a.target, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     SetWindowPos(g_ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // a camada continua por cima
     dock::Raise();
 }
@@ -132,6 +140,15 @@ bool g_ok, g_tried, g_active;
 struct Strip { IDCompositionVisual2* v = nullptr; IDCompositionVisual2* v2 = nullptr; IDCompositionMatrixTransform3D* m3 = nullptr; IDCompositionEffectGroup* fx = nullptr; IDCompositionEffectGroup* fx2 = nullptr; int level = 0; };
 std::vector<Strip> g_strips;
 const UINT_PTR T_BACK = 1, T_END = 2, T_SETTLE = 3;
+// As cópias em média (g_avg) só aparecem quando as faixas já estão baixas, lá pela metade do caminho: são calculadas
+// numa thread à parte e entram quando ficam prontas. Antes o cálculo vinha antes de a janela se mexer (~20 ms de uma
+// janela grande, metade do preparo): o "engasgo" no começo de minimizar (issue #29, 22/11/2026).
+const UINT WM_GN_MEDIA = WM_APP + 91;
+struct Medias { unsigned gen = 0; int n = 0; std::vector<uint32_t> px[MAX_LEVELS]; int w[MAX_LEVELS]{}, h[MAX_LEVELS]{}, strips[MAX_LEVELS]{}; };
+unsigned g_gen;  // muda a cada começo e limpeza: resultado de uma animação antiga é descartado
+bool Upload(const std::vector<uint32_t>& px, int w, int hh, IDCompositionSurface** out);
+void RowAvg(const std::vector<uint32_t>& in, int w, int h, int n, std::vector<uint32_t>& out);
+void Half(const std::vector<uint32_t>& in, int w, int h, std::vector<uint32_t>& out, int& ow, int& oh);
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l);
 
@@ -203,6 +220,7 @@ void Clear() {
         if (s.fx2) s.fx2->Release();
     }
     g_strips.clear();
+    g_gen++;
     for (int k = 0; k < MAX_LEVELS; k++) {
         if (g_level[k]) { g_root->RemoveVisual(g_level[k]); g_level[k]->Release(); g_level[k] = nullptr; }
         if (g_surf[k]) { g_surf[k]->Release(); g_surf[k] = nullptr; }
@@ -231,8 +249,26 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (m == WM_TIMER && h == g_wnd) {
         if (w == T_BACK) { KillTimer(h, T_BACK); RealBack(); SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); dock::Raise(); }
-        else if (w == T_END) { KillTimer(h, T_END); if (g_a.restore) { RealBack(); SetTimer(h, T_SETTLE, 140, nullptr); } else FinishComp(); }
+        else if (w == T_END) { KillTimer(h, T_END); if (g_a.restore) { RealBack(); SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); SetTimer(h, T_SETTLE, 320, nullptr); } else FinishComp(); }  // o último quadro fica enquanto a janela redesenha
         else if (w == T_SETTLE) FinishComp();
+        return 0;
+    }
+    if (m == WM_GN_MEDIA && h == g_wnd) {  // as cópias em média chegaram da thread: sobem para a placa e entram por baixo
+        std::unique_ptr<Medias> md((Medias*)l);
+        if (!md || md->gen != g_gen || !g_active) return 0;
+        if (w == 1) {  // os níveis menores
+            for (int k = 1; k < md->n && k < g_levels; k++)
+                if (!g_surf[k] && !Upload(md->px[k], md->w[k], md->h[k], &g_surf[k]) && g_surf[k]) { g_surf[k]->Release(); g_surf[k] = nullptr; }
+            for (auto& s : g_strips) if (s.level > 0 && g_surf[s.level]) s.v->SetContent(g_surf[s.level]);
+            g_dev->Commit();
+            Log(L"gênio (compositor): níveis menores na tela %.0f ms depois do começo", anim::Now() - g_a.t0);
+            return 0;
+        }
+        for (int k = 0; k < md->n && k < g_levels; k++)
+            if (!g_avg[k] && !Upload(md->px[k], md->w[k], md->h[k], &g_avg[k]) && g_avg[k]) { g_avg[k]->Release(); g_avg[k] = nullptr; }
+        for (auto& s : g_strips) if (s.v2 && g_avg[s.level]) s.v2->SetContent(g_avg[s.level]);
+        g_dev->Commit();
+        Log(L"gênio (compositor): médias na tela %.0f ms depois do começo", anim::Now() - g_a.t0);
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -250,6 +286,10 @@ bool Snap(HWND h, bool show, std::vector<uint32_t>& px, int& w, int& hh) {
     if (w < 4 || hh < 4 || w > 16384 || hh > 16384) { HideCap(); return false; }
     BOOL cloak = show ? FALSE : TRUE;
     DwmSetWindowAttribute(g_cap, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    // a janela da foto cobre a janela no instante de minimizar: sem isto ela era um retângulo de canto vivo e os cantos
+    // arredondados "ficavam pontudos" logo no começo do gênio (issue #28, 22/11/2026)
+    DWORD corner = g_a.maxed ? 1 : 2;  // DWMWCP_DONOTROUND / DWMWCP_ROUND
+    DwmSetWindowAttribute(g_cap, 33, &corner, sizeof(corner));
     SetWindowPos(g_cap, HWND_TOPMOST, g_a.win.left, g_a.win.top, w, hh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     DWM_THUMBNAIL_PROPERTIES tp{};
     tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
@@ -275,6 +315,19 @@ bool Snap(HWND h, bool show, std::vector<uint32_t>& px, int& w, int& hh) {
             // opaca, com os cantos arredondados das janelas do Windows 11 (maximizada não tem)
             UINT dpi = GetDpiForWindow(h); if (!dpi) dpi = 96;
             float r = g_a.maxed ? 0.f : 8.f * dpi / 96;
+            // issue #56: janela com as "capas" de canto do Mac (MacJanelaCanto, a DLL das barras: canto de 12 pt, 16 no
+            // Tahoe/Golden Gate) — a foto vem sem as capas, e com o canto de 8 px do Windows o gênio saía pontudo
+            if (!g_a.maxed) {
+                struct B { HWND dono; bool achou; } b{ h, false };
+                EnumWindows([](HWND w, LPARAM p) -> BOOL {
+                    auto* bb = (B*)p;
+                    if (GetWindow(w, GW_OWNER) != bb->dono) return TRUE;
+                    wchar_t c[32] = {}; GetClassNameW(w, c, 32);
+                    if (!wcscmp(c, L"MacJanelaCanto")) { bb->achou = true; return FALSE; }
+                    return TRUE;
+                }, (LPARAM)&b);
+                if (b.achou) r = (liquid::On() ? 16.f : 12.f) * dpi / 96;
+            }
             for (auto& c : px) c |= 0xFF000000;
             if (r > 0) {
                 int R = (int)std::ceil(r);
@@ -369,17 +422,19 @@ bool Start(HWND h) {
     // as faixas acompanham essa altura. Com n0/2 em todos os níveis eram centenas de faixas e curvas montadas antes
     // de a janela se mexer (uma pausa no começo de minimizar em PCs mais fracos; PR #12 apontou, 21/11/2026)
     auto stripsOf = [&](int lvl) { return lvl == 0 ? n0 : std::max(10, (int)std::lround(n0 * std::pow(0.55f, (float)lvl))); };
+    g_gen++;
+    auto md = std::make_unique<Medias>(); md->gen = g_gen;
+    // Só o nível 0 (a foto inteira) sobe agora; os menores só aparecem com a janela já estreita no funil e são feitos
+    // na thread junto com as médias (numa janela de 3424 x 1296 o preparo todo levava 115 ms, 22/11/2026)
+    if (!Upload(lv, lw, lh, &g_surf[0])) { Log(L"gênio (compositor): superfície falhou; motor antigo"); Clear(); return false; }
     for (g_levels = 0; g_levels < MAX_LEVELS; g_levels++) {
-        if (!Upload(lv, lw, lh, &g_surf[g_levels])) break;
-        {
-            std::vector<uint32_t> av; RowAvg(lv, lw, lh, stripsOf(g_levels), av);
-            if (!Upload(av, lw, lh, &g_avg[g_levels]) && g_avg[g_levels]) { g_avg[g_levels]->Release(); g_avg[g_levels] = nullptr; }
-        }
         dims[g_levels][0] = lw; dims[g_levels][1] = lh;
+        md->w[g_levels] = lw; md->h[g_levels] = lh; md->strips[g_levels] = stripsOf(g_levels);
         if (lw < 24) { g_levels++; break; }
-        std::vector<uint32_t> nx; int nw, nh; Half(lv, lw, lh, nx, nw, nh);
-        lv = std::move(nx); lw = nw; lh = nh;
+        lw = std::max(1, (lw + 1) / 2);  // as medidas de Half
     }
+    md->px[0] = std::move(lv);
+    md->n = g_levels;
     if (!g_levels) { Log(L"gênio (compositor): superfície falhou; motor antigo"); Clear(); return false; }
     const double tLv = anim::Now() - t0;  // foto + níveis + cópias em média, já na placa
     // grupos de cada nível: o de baixo (o menor) primeiro, cada um por cima do anterior
@@ -400,7 +455,7 @@ bool Start(HWND h) {
             float top = v0 * lh2, bot = v1 * lh2;          // as linhas da foto (deste nível) desta faixa
             Strip st; st.level = lvl;
             if (FAILED(g_dev->CreateVisual(&st.v))) { Clear(); return false; }
-            st.v->SetContent(g_surf[lvl]);
+            if (g_surf[lvl]) st.v->SetContent(g_surf[lvl]);  // os níveis menores entram quando a thread terminar
             const float bh = bot - top;
             // 1 linha por baixo da seguinte (as bordas agora batem; mais que isso a perspectiva pode virar do avesso)
             const D2D_RECT_F clip{ 0.f, top, lw2, i + 1 < n ? std::min(lh2, bot + 1.f) : bot };
@@ -454,8 +509,8 @@ bool Start(HWND h) {
             if (fades) if (IDCompositionAnimation* ao = Curve(op, D)) { st.fx->SetOpacity(ao); ao->Release(); }
             st.v->SetEffect(st.fx);
             // a mesma faixa na cópia de linhas em média, logo por baixo (mesmo recorte e mesmo movimento)
-            if (low && g_avg[lvl] && SUCCEEDED(g_dev->CreateVisual(&st.v2))) {
-                st.v2->SetContent(g_avg[lvl]);
+            if (low && SUCCEEDED(g_dev->CreateVisual(&st.v2))) {  // a cópia em média entra quando a thread terminar
+                if (g_avg[lvl]) st.v2->SetContent(g_avg[lvl]);
                 st.v2->SetClip(clip);
                 if (SUCCEEDED(g_dev->CreateEffectGroup(&st.fx2)) && st.fx2) {
                     set3d(st.v2);
@@ -488,11 +543,26 @@ bool Start(HWND h) {
     g_running = true; g_active = true;
     g_a.t0 = anim::Now();
     g_dev->Commit();
+    {   // as cópias em média, fora desta thread (a foto de cada nível vai junto; a thread só lê e devolve)
+        HWND wnd = g_wnd;
+        Medias* job = md.release();
+        std::thread([wnd, job]() {
+            // 1) os níveis menores (metade da largura de cada anterior), que entram logo
+            for (int k = 1; k < job->n; k++) { int nw, nh; Half(job->px[k - 1], job->w[k - 1], job->h[k - 1], job->px[k], nw, nh); }
+            Medias* niveis = new Medias(*job);
+            if (!PostMessageW(wnd, WM_GN_MEDIA, 1, (LPARAM)niveis)) delete niveis;
+            // 2) as cópias em média de cada nível
+            for (int k = 0; k < job->n; k++) { std::vector<uint32_t> av; RowAvg(job->px[k], job->w[k], job->h[k], job->strips[k], av); job->px[k] = std::move(av); }
+            if (!PostMessageW(wnd, WM_GN_MEDIA, 0, (LPARAM)job)) delete job;
+        }).detach();
+    }
     SetWindowPos(g_wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);  // por cima da foto
     dock::Raise();
     if (!g_a.restore) { DwmFlush(); HideCap(); }  // o compositor já está na tela: a foto parada sai
     UINT ms = (UINT)std::lround(D * 1000);
-    if (g_a.restore) SetTimer(g_wnd, T_BACK, (UINT)(ms * 0.4f), nullptr);
+    // Restaurar: a janela de verdade só volta no fim, por baixo do último quadro (a janela inteira no lugar dela). Voltava
+    // aos 40% e, aqui no compositor, nada cobre o resto da tela (o motor antigo tinha a cópia da tela por cima): a janela
+    // inteira aparecia pelas partes transparentes do funil, junto com ele ("o gênio tá meio bugado", 21/11/2026).
     SetTimer(g_wnd, T_END, ms + 20, nullptr);
     Log(L"gênio (compositor): %d faixas em %d níveis, foto %dx%d em %.1f ms, níveis até %.1f ms, faixas até %.1f ms, preparo %.1f ms; o resto é com o DWM",
         n, g_levels, sw, sh, tSnap, tLv, tStrips, anim::Now() - t0);
@@ -503,7 +573,7 @@ bool Start(HWND h) {
 
 // Uma faixa de cada vez: v = 0 no alto da janela, 1 no pé.
 void Frame() {
-    if (g_a.settleAt) { if (anim::Now() - g_a.settleAt > 140) Finish(); return; }  // a janela já redesenhou atrás
+    if (g_a.settleAt) { if (anim::Now() - g_a.settleAt > 260) Finish(); return; }  // a janela já redesenhou atrás
     float t = std::min(1.f, (float)((anim::Now() - g_a.t0) / 1000.0) / DURATION);
     float p = g_a.restore ? 1 - anim::Ease(t) : anim::Ease(t);  // 0 = janela na tela, 1 = no Dock
     if (g_a.restore && t >= 0.4f) RealBack();  // volta cedo, escondida: tem tempo de redesenhar (e a animação do Windows acaba)
@@ -551,6 +621,13 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 // retângulo visível da janela na tela, mesmo minimizada (posição normal ou maximizada)
+// Onde a janela estava de verdade ao minimizar. Encaixada (meia tela, cantos) ou ajustada pelo Shell, a posição "normal"
+// do Windows é a de antes do encaixe, maior: ao restaurar pela Dock o gênio crescia até esse tamanho e, no fim, a janela
+// saltava para dentro, para o tamanho de verdade (issue #8, carlosjrrr, 22/11/2026; mais visível no Firefox). Vale enquanto
+// a posição normal for a mesma de quando ela minimizou.
+struct Lembrada { RECT normal, vis, src; int inset; };
+std::map<HWND, Lembrada> g_lembradas;
+
 bool WindowArea(HWND h, RECT& vis, RECT& src) {
     WINDOWPLACEMENT wp{ sizeof(wp) };
     if (!GetWindowPlacement(h, &wp)) return false;
@@ -578,6 +655,16 @@ bool WindowArea(HWND h, RECT& vis, RECT& src) {
         vis = fb;
         inset = fb.left - wr.left;
         src = { inset, fb.top - wr.top, (wr.right - wr.left) - (wr.right - fb.right), (wr.bottom - wr.top) - (wr.bottom - fb.bottom) };
+        if (g_lembradas.size() > 128) g_lembradas.clear();
+        g_lembradas[h] = { wp.rcNormalPosition, vis, src, inset };
+    } else if (!maxed && IsIconic(h)) {
+        auto it = g_lembradas.find(h);
+        if (it != g_lembradas.end() && EqualRect(&it->second.normal, &wp.rcNormalPosition)) {
+            if (!EqualRect(&vis, &it->second.vis))
+                Log(L"gênio: volta para onde a janela estava (%d,%d %dx%d), não para a posição normal (%d,%d %dx%d)", it->second.vis.left, it->second.vis.top,
+                    it->second.vis.right - it->second.vis.left, it->second.vis.bottom - it->second.vis.top, vis.left, vis.top, vis.right - vis.left, vis.bottom - vis.top);
+            vis = it->second.vis; src = it->second.src; inset = it->second.inset;
+        }
     }
     g_a.inset = inset; g_a.maxed = maxed;
     return vis.right > vis.left && vis.bottom > vis.top;
@@ -623,6 +710,11 @@ void Start(HWND h, RECT slot, bool restore) {
     }
     MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(MonitorFromRect(&vis, MONITOR_DEFAULTTONEAREST), &mi);
     g_ovRect = mi.rcMonitor;
+    {   // issue #336: janela no segundo monitor e o Dock no principal: a camada do gênio cobria só o monitor da janela,
+        // e a animação sumia no meio do caminho, na borda entre os dois. Agora cobre os dois monitores.
+        MONITORINFO ms{ sizeof(ms) };
+        if (GetMonitorInfoW(MonitorFromRect(&slot, MONITOR_DEFAULTTONEAREST), &ms)) UnionRect(&g_ovRect, &g_ovRect, &ms.rcMonitor);
+    }
     int inset = g_a.inset; bool maxed = g_a.maxed;  // calculados pelo WindowArea
     g_a = Anim{};
     g_a.target = h; g_a.win = vis; g_a.slot = slot; g_a.src = src; g_a.restore = restore; g_a.inset = inset; g_a.maxed = maxed;
@@ -672,36 +764,64 @@ bool Wanted(HWND h) {
 DWORD g_pauseUntil;  // Win+D: sem gênio até esta hora (genio::Pause)
 void CALLBACK OnMinimize(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD, DWORD) {
     if (obj != OBJID_WINDOW || ev != EVENT_SYSTEM_MINIMIZESTART || !Wanted(h)) return;
-    if (revelar::Owns(h) || apps::IsHidden(h)) return;  // Ocultar: some sem o gênio
+    const bool oculta = apps::IsHidden(h);
+    if (revelar::Owns(h) || (oculta && !apps::OcultaComGenio(h))) return;  // Ocultar: só a da frente vai pelo gênio
     if ((int)(g_pauseUntil - GetTickCount()) > 0) return;  // Win+D: sem o gênio
     if (g_running && g_a.target == h) { Log(L"gênio: aviso de minimizou %.1f ms depois do começo", anim::Now() - g_a.t0); return; }  // já começou pela pergunta do Windows
-    RECT slot = dock::MinimizeTarget(h);
+    RECT slot = oculta ? dock::AppIconTarget(h) : dock::MinimizeTarget(h);
+    if (slot.right <= slot.left) return;
     Start(h, slot, false);
 }
 
 }  // namespace
 
+// O valor salvo do usuário. O que está em vigor pode ser o que um Shell fechado à força (ou que caiu) deixou:
+// a animação do Windows ficava desligada até sair da conta, mesmo com o gênio desligado (#449).
+static int MinAnimateSalvo() {
+    wchar_t b[8] = {}; DWORD n = sizeof(b);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop\\WindowMetrics", L"MinAnimate", RRF_RT_REG_SZ, nullptr, b, &n) != ERROR_SUCCESS) return -1;
+    return _wtoi(b) ? 1 : 0;
+}
+
+static bool g_ligado;  // o gênio liga e desliga pelo Ajustes na hora, sem reiniciar o Shell (#404, #448)
+
 void genio::Create(HINSTANCE hi) {
-    if (shell::Setting(L"genio", L"1") != L"1") return;
-    WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"ShellGenio";
-    RegisterClassW(&wc);
-    g_ov = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hi, nullptr);
-    if (!g_ov) return;
-    apps::ours.push_back(g_ov);
+    if (g_ligado) return;
+    int salvo = MinAnimateSalvo();
+    if (shell::Setting(L"genio", L"1") != L"1") {
+        ANIMATIONINFO ai{ sizeof(ai) };
+        if (salvo == 1 && SystemParametersInfoW(SPI_GETANIMATION, sizeof(ai), &ai, 0) && !ai.iMinAnimate) {
+            ai.iMinAnimate = TRUE;
+            SystemParametersInfoW(SPI_SETANIMATION, sizeof(ai), &ai, 0);
+            Log(L"gênio: desligado; a animação de minimizar do Windows tinha ficado desligada e voltou");
+        }
+        return;
+    }
+    if (!g_ov) {  // ligado de novo pelo Ajustes: a mesma janela
+        WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"ShellGenio";
+        RegisterClassW(&wc);
+        g_ov = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hi, nullptr);
+        if (!g_ov) return;
+        apps::ours.push_back(g_ov);
+    }
     // a animação de minimizar do Windows sai de cena enquanto o Shell roda (só nesta sessão, sem gravar).
     // (Tentei manter ligada e cobrir a tela com uma cópia viva dela: apps Chromium/Electron param de
     // desenhar quando se acham cobertos e a cópia ficava preta. Descartado.)
     ANIMATIONINFO ai{ sizeof(ai) };
     if (SystemParametersInfoW(SPI_GETANIMATION, sizeof(ai), &ai, 0)) {
-        g_prevAnim = ai.iMinAnimate;
-        if (ai.iMinAnimate) { ai.iMinAnimate = FALSE; SystemParametersInfoW(SPI_SETANIMATION, sizeof(ai), &ai, 0); g_changedAnim = true; }
+        g_prevAnim = salvo >= 0 ? salvo : ai.iMinAnimate;
+        if (ai.iMinAnimate) { ai.iMinAnimate = FALSE; SystemParametersInfoW(SPI_SETANIMATION, sizeof(ai), &ai, 0); }
+        g_changedAnim = g_prevAnim != 0;  // ao sair devolve a do usuário, mesmo que já estivesse desligada por um Shell anterior
     }
-    if (shell::Setting(L"genio_motor", L"composicao") == L"composicao") comp::Init(hi);
+    static bool compIniciado;
+    if (!compIniciado && shell::Setting(L"genio_motor", L"composicao") == L"composicao") { comp::Init(hi); compIniciado = true; }
+    g_ligado = true;
     g_hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr, OnMinimize, 0, 0, WINEVENT_OUTOFCONTEXT | shell::SemProprio());
     Log(L"gênio: ligado (animação do Windows %ls)", g_changedAnim ? L"desligada nesta sessão" : L"já estava desligada");
 }
 
 void genio::Stop() {
+    g_ligado = false;
     if (g_hook) { UnhookWinEvent(g_hook); g_hook = nullptr; }
     if (g_running) { if (comp::g_active) comp::FinishComp(); else Finish(); }
     if (g_changedAnim) {  // devolve a animação do Windows
@@ -717,9 +837,13 @@ void genio::Pause(DWORD ms) { g_pauseUntil = GetTickCount() + ms; }
 // HSHELL_GETMINRECT: o Windows vai minimizar `h` (ela ainda está na tela). Começa o gênio agora e responde
 // com o lugar no Dock. false: não é uma janela nossa de animar (ou é a volta de uma restauração).
 bool genio::OnMinRect(HWND h, RECT* out) {
-    if (!g_ov || !Wanted(h) || revelar::Owns(h) || IsIconic(h) || apps::IsHidden(h) || (int)(g_pauseUntil - GetTickCount()) > 0) return false;
+    if (!g_ov || !g_ligado || !Wanted(h) || revelar::Owns(h) || IsIconic(h) || (int)(g_pauseUntil - GetTickCount()) > 0) return false;
     if (g_running && g_a.target == h) { *out = g_a.slot; return true; }
-    RECT slot = dock::MinimizeTarget(h);
+    // oculta pelo clique no ícone do Dock: entra no ícone do app pelo gênio, como o botão de minimizar (issue #29: "seria
+    // legal usar o gênio também ao clicar no ícone"). Só a da frente (apps::Hide marca); as outras somem sem animação
+    const bool oculta = apps::IsHidden(h);
+    if (oculta && !apps::OcultaComGenio(h)) return false;
+    RECT slot = oculta ? dock::AppIconTarget(h) : dock::MinimizeTarget(h);
     if (slot.right <= slot.left) return false;
     double t0 = anim::Now();
     Start(h, slot, false);
@@ -731,7 +855,7 @@ int genio::Phase(HWND h) { return g_running && g_a.target == h ? (g_a.restore ? 
 
 // clique na miniatura do Dock: a janela sai do lugar dela (tela) e volta pelo funil
 bool genio::Restore(HWND h, RECT fromSlot) {
-    if (!g_ov) return false;
+    if (!g_ov || !g_ligado) return false;
     Start(h, fromSlot, true);
     return true;
 }

@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <windowsx.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -137,8 +138,17 @@ static DWORD RunWait(const wstring& exe, const wstring& args, DWORD ms = 60000, 
     DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return code;
 }
+// Numa thread: com o antivírus olhando o .exe recém-instalado, o ShellExecute levava segundos, e no "Fechar" da última
+// etapa a janela do instalador ficava parada sem responder (issue #8, 22/11/2026: "congela, precisa apertar Esc").
+static std::atomic<int> g_abrindo{ 0 };
 static void Launch(const wstring& exe, const wstring& args = L"") {
-    ShellExecuteW(nullptr, L"open", exe.c_str(), args.empty() ? nullptr : args.c_str(), Parent(exe).c_str(), SW_SHOWNORMAL);
+    g_abrindo++;
+    std::thread([exe, args] {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        ShellExecuteW(nullptr, L"open", exe.c_str(), args.empty() ? nullptr : args.c_str(), Parent(exe).c_str(), SW_SHOWNORMAL);
+        CoUninitialize();
+        g_abrindo--;
+    }).detach();
 }
 static bool WaitGone(const wchar_t* exe, int ms) { for (int t = 0; t < ms; t += 250) { if (!Running(exe)) return true; Sleep(250); } return !Running(exe); }
 
@@ -391,11 +401,17 @@ static void AssocUndo(const Assoc& a) {
 }
 
 static const wchar_t* UNINST_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WacOS";
+// BETA-TEST (edição em Rust, ao lado: Programs\WacOS-Rust; o WacOSTroca.exe dela troca entre as duas)
+static wstring RustDir() { return Env(L"LOCALAPPDATA") + L"\\Programs\\WacOS-Rust"; }
+static bool BetaNoRust() {  // o beta está com a edição em Rust ativa (%APPDATA%\Shell\beta.txt: edicao=rust)
+    for (auto& l : Lines(ReadText(Env(L"APPDATA") + L"\\Shell\\beta.txt"))) if (Trim(l) == L"edicao=rust") return true;
+    return false;
+}
 static void RegisterUninstall() {
     wstring setup = g_dest + L"\\WacOSSetup.exe";
     RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayName", L"WacOS");
     RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayVersion", VersionOf(g_dest));
-    RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"Publisher", L"WacOS (open source)");
+    RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"Publisher", L"WacOS");
     RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"DisplayIcon", setup + L",0");
     RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"InstallLocation", g_dest);
     RegSetStr(HKEY_CURRENT_USER, UNINST_KEY, L"URLInfoAbout", L"https://github.com/kills1nt/WacOS");
@@ -408,8 +424,20 @@ static void RegisterUninstall() {
 }
 
 // O mesmo que o instalar.ps1. update = só os arquivos (o resto fica como estava).
+static bool g_betaVolta = false;  // o beta estava no Rust: depois de atualizar, a troca volta para ele
 static void DoInstall(bool update) {
     g_progress = 0.02f;
+    // BETA-TEST com a edição em Rust ativa: os dois Shells se chamam WacOSShell.exe e o --sair daqui fecharia o do Rust
+    // sem devolver a tarefa do login. Volta primeiro para esta edição pelo caminho certo; no fim, troca de novo.
+    {
+        wstring troca = RustDir() + L"\\bin\\WacOSTroca.exe";
+        if (Exists(troca) && BetaNoRust()) {
+            Status(T(L"Voltando da edição em Rust…", L"Switching back from the Rust edition…"));
+            RunWait(troca, L"--para-cpp", 90000);
+            g_betaVolta = true;
+            Anota(L"beta: WacOSTroca --para-cpp antes de " + wstring(update ? L"atualizar" : L"instalar"));
+        }
+    }
     if (!CloseEverything()) { g_workOk = false; g_workDone = true; return; }
     bool shellWasOpen = false;  // (fechado acima; quem volta a abrir é o "Abrir o WacOS" do fim)
     MkDirs(g_dest);
@@ -443,6 +471,17 @@ static void DoInstall(bool update) {
         // Música/QuickTime já registrados por esta instalação: registra de novo (nomes em inglês desde a issue #2)
         for (auto& a : ASSOC)
             if (Lower(RegGetStr(HKEY_CURRENT_USER, wstring(L"Software\\Classes\\") + a.prog + L"\\shell\\open\\command", nullptr)).find(Lower(g_dest + L"\\bin\\")) != wstring::npos) AssocRegister(a);
+        // BETA-TEST: a edição em Rust instalada (e parada) é atualizada pela mesma release (o WacOSTroca novo baixa o
+        // WacOS-Rust.zip). Solto: o download não segura o instalador.
+        if (IsDir(RustDir()) && !BetaNoRust() && Exists(g_dest + L"\\bin\\WacOSTroca.exe")) {
+            // estava no Rust antes de atualizar: atualiza e volta para ele
+            wstring cmd = L"\"" + g_dest + L"\\bin\\WacOSTroca.exe\" --instalar" + (g_betaVolta ? L" --para-rust" : L"");
+            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                Anota(L"beta: atualizando a edição em Rust (WacOSTroca --instalar)");
+            }
+        }
         Status(T(L"Atualizado.", L"Updated.")); g_progress = 1; g_workOk = true; g_workDone = true; (void)shellWasOpen; return; }
     bool full = g_ch.mode == M_FULL, apps = g_ch.mode == M_APPS || g_ch.mode == M_APPSBARS, bars = g_ch.mode == M_BARS || g_ch.mode == M_APPSBARS;
     // 3. fontes SF (só para este usuário)
@@ -533,6 +572,16 @@ static void DoInstall(bool update) {
 // O mesmo que o desinstalar.ps1
 static void DoUninstall() {
     g_progress = 0.03f;
+    // BETA-TEST: com a edição em Rust ativa, volta primeiro para esta (devolve a tarefa do login, o Abrir/Salvar e o
+    // Winlogon que o WacOSTroca trocou); a pasta do Rust sai no fim
+    {
+        wstring troca = RustDir() + L"\\bin\\WacOSTroca.exe";
+        if (Exists(troca) && BetaNoRust()) {
+            Status(T(L"Voltando da edição em Rust…", L"Switching back from the Rust edition…"));
+            RunWait(troca, L"--para-cpp", 90000);
+            Anota(L"beta: WacOSTroca --para-cpp antes de desinstalar");
+        }
+    }
     wstring help = Helper();
     if (!CloseEverything()) { g_workOk = false; g_workDone = true; return; }
     g_progress = 0.15f;
@@ -554,6 +603,20 @@ static void DoUninstall() {
     g_progress = 0.25f;
     Status(T(L"Removendo o início automático e os atalhos…", L"Removing autostart and shortcuts…"));
     for (auto t : { L"WacOS", L"SequoiaShell", L"WacOS Title Bars" }) TaskDelete(t);
+    // "Abrir no lugar da área de trabalho do Windows" (Ajustes > Geral, issue #39): o shell do Windows volta a ser o
+    // Explorador. Sem isso, depois de apagar os arquivos, o próximo login ficaria numa tela preta.
+    {
+        const wchar_t* wl = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+        wstring sh = Lower(RegGetStr(HKEY_CURRENT_USER, wl, L"Shell"));
+        if (sh.find(L"wacosshell.exe") != wstring::npos || sh.find(L"sequoiashell.exe") != wstring::npos) {
+            // o shell personalizado que o usuário tinha antes (os Ajustes guardam em winlogon_shell_antes) volta; sem ele, o Explorador
+            wstring antes;
+            for (auto& l : Lines(ReadText(Env(L"APPDATA") + L"\\Shell\\ajustes.txt")))
+                if (l.rfind(L"winlogon_shell_antes=", 0) == 0) antes = Trim(l.substr(21));
+            if (!antes.empty()) { RegSetStr(HKEY_CURRENT_USER, wl, L"Shell", antes); Anota(L"shell do Windows de volta ao anterior: " + antes); }
+            else { RegDelValue(HKEY_CURRENT_USER, wl, L"Shell"); Anota(L"shell do Windows de volta ao Explorador (HKCU Winlogon Shell apagado)"); }
+        }
+    }
     if (Exists(g_dest + L"\\bin\\WacOSFinder.exe")) RunWait(g_dest + L"\\bin\\WacOSFinder.exe", L"--quieto --padrao off", 30000);
     wstring progs = Programs();
     DeleteFileW((progs + L"\\WacOS.lnk").c_str());
@@ -608,6 +671,18 @@ static void DoUninstall() {
     for (auto& a : ASSOC) AssocUndo(a);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     RegDelTree(HKEY_CURRENT_USER, UNINST_KEY);
+    // BETA-TEST: a edição em Rust sai junto (tarefas, chave de desinstalação e a pasta)
+    if (IsDir(RustDir())) {
+        // o WacOSTroca limpa o que é da edição Rust (processos, tarefas, ProgIDs WacOSRust, Abrir com, atalhos); a pasta
+        // fica para cá (o exe dele está nela). Sem ele (edição antiga), ao menos as tarefas e a chave de desinstalação.
+        wstring troca = RustDir() + L"\\bin\\WacOSTroca.exe";
+        if (Exists(troca)) RunWait(troca, L"--desinstalar", 60000);
+        for (auto t : { L"WacOS-Rust", L"WacOS-Rust Title Bars", L"WacOS-Rust volta automatica" }) TaskDelete(t);
+        RegDelTree(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WacOS-Rust");
+        SHFILEOPSTRUCTW op{}; wstring d = RustDir(); d.push_back(0);
+        op.wFunc = FO_DELETE; op.pFrom = d.c_str(); op.fFlags = FOF_NO_UI; SHFileOperationW(&op);
+        Anota(L"beta: edição em Rust removida (" + RustDir() + L")");
+    }
     g_progress = 0.7f;
     Status(T(L"Apagando os arquivos…", L"Deleting files…"));
     {   // arquivo por arquivo: as cópias da DLL das janelas (bin\obj\mj) ficam presas nos apps abertos; essas vão para
@@ -629,8 +704,29 @@ static void DoUninstall() {
         SHFileOperationW(&o);
     }
     if (g_ch.delSettings) {
-        wstring cfg = Env(L"APPDATA") + L"\\Shell"; cfg.push_back(0);
-        SHFILEOPSTRUCTW o{}; o.wFunc = FO_DELETE; o.pFrom = cfg.c_str(); o.fFlags = FOF_NO_UI; SHFileOperationW(&o);
+        // Só os ajustes e os caches. A pasta inteira ia embora, e nela ficam também os documentos do usuário: as notas
+        // do Notas, os lembretes, os eventos do Calendário, os contatos e os alarmes. Quem marcava "ajustes" perdia tudo
+        // isso sem aviso. Esses ficam (o texto da opção diz).
+        static const wchar_t* FICAM[] = { L"notas", L"lembretes.txt", L"calendario.txt", L"contatos.txt", L"relogio.txt",
+                                           L"fotos-favoritos.txt", L"assinatura.txt", L"feriados.txt" };
+        wstring cfg = Env(L"APPDATA") + L"\\Shell";
+        WIN32_FIND_DATAW fd; HANDLE h = cfg.size() > 6 ? FindFirstFileW((cfg + L"\\*").c_str(), &fd) : INVALID_HANDLE_VALUE;
+        std::vector<wstring> sai;
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                wstring n = fd.cFileName;
+                if (n == L"." || n == L"..") continue;
+                bool fica = false;
+                for (auto k : FICAM) if (!_wcsicmp(n.c_str(), k)) fica = true;
+                if (!fica) sai.push_back(cfg + L"\\" + n);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        for (auto& p : sai) {
+            wstring from = p; from.push_back(0);
+            SHFILEOPSTRUCTW o{}; o.wFunc = FO_DELETE; o.pFrom = from.c_str(); o.fFlags = FOF_NO_UI; SHFileOperationW(&o);
+        }
+        RemoveDirectoryW(cfg.c_str());  // vazia (nenhum documento): a pasta sai também
     }
     g_progress = 0.85f;
     if (g_ch.cleanCache) {
@@ -672,13 +768,24 @@ static std::string HttpGet(const wstring& host, const wstring& path, const wchar
         wchar_t len[32] = {}; DWORD ln = sizeof(len); ULONGLONG total = 0;
         if (WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, len, &ln, nullptr)) total = _wcstoui64(len, nullptr, 10);
         if (code == 200) {
-            if (!outFile.empty()) f = CreateFileW(outFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if (!outFile.empty()) {
+                f = CreateFileW(outFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+                // sem o arquivo o pacote inteiro ia para a memória e a resposta dizia "ok" sem nada no disco
+                if (f == INVALID_HANDLE_VALUE) { WinHttpCloseHandle(r); if (c) WinHttpCloseHandle(c); WinHttpCloseHandle(s); return body; }
+            }
             std::vector<char> buf(1 << 16); ULONGLONG got = 0; DWORD n = 0;
+            bool escreveu = true;
             while (WinHttpReadData(r, buf.data(), (DWORD)buf.size(), &n) && n) {
-                if (f != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(f, buf.data(), n, &w, nullptr); } else body.append(buf.data(), n);
+                if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; if (!WriteFile(f, buf.data(), n, &w, nullptr) || w != n) { escreveu = false; break; } } else body.append(buf.data(), n);
                 got += n; if (prog) prog(got, total);
             }
-            if (f != INVALID_HANDLE_VALUE) { CloseHandle(f); body = "ok"; }
+            if (f != INVALID_HANDLE_VALUE) {
+                CloseHandle(f);
+                // Conexão que caiu no meio terminava o laço como se o download tivesse acabado: sem o SHA-256 publicado,
+                // o pacote cortado seguia para a instalação. Só vale inteiro (o tamanho do Content-Length) e gravado.
+                if (escreveu && (!total || got == total)) body = "ok";
+                else DeleteFileW(outFile.c_str());
+            }
         }
     }
     if (r) WinHttpCloseHandle(r); if (c) WinHttpCloseHandle(c); WinHttpCloseHandle(s);
@@ -781,7 +888,8 @@ static void DoUpdate() {
     });
     if (ok.empty()) {
         wchar_t b[200];
-        if (g_httpCode) swprintf_s(b, T(L"O download falhou (HTTP %lu). Tente de novo.", L"The download failed (HTTP %lu). Try again."), g_httpCode);
+        // 200 com falha: a conexão caiu no meio (vai a mensagem de sem conexão)
+        if (g_httpCode && g_httpCode != 200) swprintf_s(b, T(L"O download falhou (HTTP %lu). Tente de novo.", L"The download failed (HTTP %lu). Try again."), g_httpCode);
         else wcscpy_s(b, T(L"O download falhou (sem conexão com o GitHub). Tente de novo.", L"The download failed (couldn't reach GitHub). Try again."));
         Fail(b); g_workOk = false; g_workDone = true; return;
     }
@@ -837,7 +945,7 @@ static D2D1_COLOR_F Fg2() { return g_dark ? C(0xFFFFFF, 0.55f) : C(0x6E6E73); }
 
 static IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT w, bool title = false, DWRITE_TEXT_ALIGNMENT al = DWRITE_TEXT_ALIGNMENT_LEADING) {
     IDWriteTextFormat* f = nullptr;
-    g_dw->CreateTextFormat((title ? g_fontTitle : g_fontUI).c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, g_pt ? L"pt-BR" : L"en-US", &f);
+    cjk::Format(g_dw, (title ? g_fontTitle : g_fontUI).c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, g_pt ? L"pt-BR" : L"en-US", &f);
     if (f) { f->SetTextAlignment(al); f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); }
     return f;
 }
@@ -852,6 +960,11 @@ static float TextH(const wstring& s, float w, float size, DWRITE_FONT_WEIGHT wt 
     IDWriteTextFormat* f = Fmt(size, wt); IDWriteTextLayout* l = nullptr; float h = size * 1.3f;
     if (f && SUCCEEDED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, w, 10000, &l))) { DWRITE_TEXT_METRICS m; l->GetMetrics(&m); h = m.height; l->Release(); }
     if (f) f->Release(); return h;
+}
+static float TextW(const wstring& s, float size, DWRITE_FONT_WEIGHT wt = DWRITE_FONT_WEIGHT_REGULAR) {
+    IDWriteTextFormat* f = Fmt(size, wt); IDWriteTextLayout* l = nullptr; float w = s.size() * size * 0.55f;
+    if (f && SUCCEEDED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 10000, 100, &l))) { DWRITE_TEXT_METRICS m; l->GetMetrics(&m); w = m.widthIncludingTrailingWhitespace; l->Release(); }
+    if (f) f->Release(); return w;
 }
 static void Fill(D2D1_RECT_F r, float rad, D2D1_COLOR_F c) { ID2D1SolidColorBrush* b; g_rt->CreateSolidColorBrush(c, &b); g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), b); b->Release(); }
 static void Stroke(D2D1_RECT_F r, float rad, D2D1_COLOR_F c, float w = 1) { ID2D1SolidColorBrush* b; g_rt->CreateSolidColorBrush(c, &b); g_rt->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), b, w); b->Release(); }
@@ -978,8 +1091,8 @@ static void Paint() {
         Para(T(L"Você vai escolher se instala o WacOS completo, só os apps ou só as barras de título do Mac. Tudo fica só para o seu usuário, sem administrador, e dá para desfazer depois em Aplicativos instalados.",
                L"You'll choose the full WacOS, only the apps, or only the Mac title bars. Everything is installed for your user only, without administrator rights, and can be undone later in Installed apps."));
         if (!g_pkgVer.empty()) Para(wstring(T(L"Versão: ", L"Version: ")) + g_pkgVer, 12, Fg2());
-        Para(T(L"O WacOS é gratuito e de código aberto (GPL-3.0). Apple, macOS e os nomes e ícones relacionados são da Apple Inc.; este projeto não é afiliado à Apple.",
-               L"WacOS is free and open source (GPL-3.0). Apple, macOS and related names and icons belong to Apple Inc.; this project is not affiliated with Apple."), 11.5f, Fg2());
+        Para(T(L"O WacOS é gratuito para uso pessoal e não comercial. O código-fonte está disponível para consulta, mas não é de código aberto. © 2026 renzyxx. Todos os direitos reservados. Apple, macOS e os nomes e ícones relacionados são da Apple Inc.; este projeto não é afiliado à Apple.",
+               L"WacOS is free for personal, non-commercial use. It is source-available, not open source. © 2026 renzyxx. All rights reserved. Apple, macOS and related names and icons belong to Apple Inc.; this project is not affiliated with Apple."), 11.5f, Fg2());
         showBack = false;
         break;
     case P_HOME: {
@@ -1064,7 +1177,7 @@ static void Paint() {
         Para(T(L"O WacOS vai ser fechado e removido: programas, atalhos, início automático, fontes e cursor que ele colocou. A barra de tarefas e as janelas voltam ao visual do Windows.",
                L"WacOS will be closed and removed: programs, shortcuts, autostart, and the fonts and cursor it installed. The taskbar and windows go back to the Windows look."));
         Y += 4;
-        CheckBox(L, Y, T(L"Apagar também os meus ajustes do WacOS", L"Also delete my WacOS settings"), g_ch.delSettings, B_CHK0 + 4); Y += 28;
+        CheckBox(L, Y, T(L"Apagar também os meus ajustes do WacOS (notas, lembretes, eventos e contatos ficam)", L"Also delete my WacOS settings (notes, reminders, events and contacts are kept)"), g_ch.delSettings, B_CHK0 + 4, Rr - L); Y += 46;  // duas linhas
         CheckBox(L, Y, T(L"Limpar o cache de ícones do Windows (a área de trabalho pisca)", L"Clear the Windows icon cache (the desktop flickers)"), g_ch.cleanCache, B_CHK0 + 5); Y += 28;
         next = T(L"Desinstalar", L"Uninstall");
         showBack = g_installed && g_flow == F_UNINSTALL && !g_forceUninstallOnly;
@@ -1102,7 +1215,10 @@ static void Paint() {
         float sh = TextH(sub, Rr - L, 13);
         Text(sub, R(L, Y, Rr, Y + sh + 4), 13, Fg2(), DWRITE_FONT_WEIGHT_REGULAR, false, DWRITE_TEXT_ALIGNMENT_CENTER); Y += sh + 16;
         if (g_workOk && g_flow != F_UNINSTALL && (g_ch.mode == M_FULL || g_ch.mode == M_BARS || g_ch.mode == M_APPSBARS)) {
-            CheckBox(cx - 110, Y, g_ch.mode == M_FULL ? T(L"Abrir o WacOS agora", L"Open WacOS now") : T(L"Ligar as barras de título agora", L"Turn on the title bars now"), g_ch.launch, B_CHK0 + 6, 260);
+            // centrada pelo tamanho de verdade (caixa 16 + 10 de vão + o texto); antes a 110 fixos do centro, torta
+            const wstring lbl = g_ch.mode == M_FULL ? T(L"Abrir o WacOS agora", L"Open WacOS now") : T(L"Ligar as barras de título agora", L"Turn on the title bars now");
+            const float lw = 26 + TextW(lbl, 13);
+            CheckBox(cx - lw / 2, Y, g_ch.mode == M_FULL ? T(L"Abrir o WacOS agora", L"Open WacOS now") : T(L"Ligar as barras de título agora", L"Turn on the title bars now"), g_ch.launch, B_CHK0 + 6, 260);
         }
         next = T(L"Fechar", L"Close"); showBack = false;
         break;
@@ -1271,7 +1387,7 @@ static void Foto(const wstring& dir) {
     UINT pw = (UINT)(W * g_k), ph = (UINT)(H * g_k);
     g_instVer = L"build-13"; g_pkgVer = L"build-14"; g_installed = true; g_fromPkg = true;
     g_rel.tag = L"build-14"; g_rel.date = L"20/11/2026"; g_rel.size = 172ull << 20;
-    g_rel.notes = { L"Dynamic Island shows on the desktop again", L"License: GPL-3.0 instead of MIT", L"Mac OS X Leopard theme, Game Mode, apps and title bars without the shell" };
+    g_rel.notes = { L"Dynamic Island shows on the desktop again", L"License: source-available, all rights reserved", L"Mac OS X Leopard theme, Game Mode, apps and title bars without the shell" };
     struct Shot { const wchar_t* name; Page page; Flow flow; Mode mode; float prog; bool ok; };
     Shot shots[] = {
         { L"1-intro", P_INTRO, F_INSTALL, M_FULL, 0, true }, { L"2-home", P_HOME, F_INSTALL, M_FULL, 0, true },
@@ -1422,6 +1538,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmdLine, int) {
     if (g_checking) SetTimer(g_wnd, 1, 40, nullptr);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    for (int i = 0; i < 300 && g_abrindo > 0; i++) Sleep(50);  // a janela já fechou; o WacOS ainda está sendo aberto (Launch)
     CoUninitialize();
     return 0;
 }

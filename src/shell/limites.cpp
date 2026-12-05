@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include <map>
+#include <set>
 #include <thread>
 #include <mutex>
 
@@ -20,6 +22,7 @@ bool Candidate(HWND h) {
     if ((st & WS_CHILD) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST))) return false;
     if (!(st & WS_CAPTION) && !(st & WS_THICKFRAME)) return false;  // popups sem moldura (menus, avisos, splash)
     if (shell::Nossa(h)) return false;
+    if (palco::Estacionada(h)) return false;  // o Organizador Visual a deixou fora da tela de propósito
     if (GetPropW(h, L"MacJanelaAmpliada")) return false;  // ampliada pelo botão verde: já ocupa a área certa
     return true;
 }
@@ -53,7 +56,10 @@ bool InMoveSize(HWND h) {
     return GetGUIThreadInfo(GetWindowThreadProcessId(h, nullptr), &gi) && (gi.flags & GUI_INMOVESIZE) && gi.hwndMoveSize == h;
 }
 
-void Clamp(HWND h) {
+// na hora = janela que acabou de aparecer: vai direto para o lugar, ainda durante a animação de abrir do Windows. Antes
+// ela abria maior que a tela e encolhia deslizando à vista, e o Dock (que se esconde quando uma janela encosta) encolhia
+// e voltava junto (issue #29, 23/11/2026)
+void Clamp(HWND h, bool naHora = false) {
     if (!Candidate(h) || InMoveSize(h)) return;
     RECT wr, vis;
     GetWindowRect(h, &wr);
@@ -81,7 +87,7 @@ void Clamp(HWND h) {
     if (vis.top + dy + newH > wa.bottom && resizable) newH = wa.bottom - (vis.top + dy);
     // Dock à esquerda ou à direita (Ajustes > Posição na tela): a mesma conta na horizontal, só do lado dele
     int dx = 0, newW = w;
-    if (dock::Posicao() != 0 && hm == dock::MonitorHandle()) {
+    if (dock::Posicao() != 0 && dock::OnMonitor(hm)) {
         if (dock::Posicao() == 1 && vis.left < wa.left) dx = wa.left - vis.left;
         else if (dock::Posicao() == 2 && vis.right > wa.right) dx = -std::min((int)(vis.right - wa.right), std::max(0, (int)(vis.left - wa.left)));
         // à direita, mais larga que a área: encolhe até o Dock (à esquerda, empurrar para dentro já basta)
@@ -99,7 +105,11 @@ void Clamp(HWND h) {
     static UINT msgMove = RegisterWindowMessageW(L"MacJanelaMover");
     DWORD_PTR ok = 0;
     // a DLL das janelas só sabe deslizar na vertical: na horizontal (Dock do lado) a janela anda pela thread
-    if (!dx && newW == w && GetPropW(h, L"MacJanela") &&
+    if (naHora) {
+        SetWindowPos(h, nullptr, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        std::lock_guard<std::mutex> k(g_slideMx);
+        g_sliding.erase(std::remove(g_sliding.begin(), g_sliding.end(), h), g_sliding.end());
+    } else if (!dx && newW == w && GetPropW(h, L"MacJanela") &&
         SendMessageTimeoutW(h, msgMove, (WPARAM)(INT_PTR)dy, (LPARAM)(to.bottom - to.top), SMTO_ABORTIFHUNG, 300, &ok) && ok) {
         std::lock_guard<std::mutex> k(g_slideMx);
         g_sliding.erase(std::remove(g_sliding.begin(), g_sliding.end(), h), g_sliding.end());
@@ -107,7 +117,7 @@ void Clamp(HWND h) {
         std::thread(SlideThread, h, wr, to).detach();
     }
     wchar_t cls[64] = {}; GetClassNameW(h, cls, 64);
-    Log(L"limites: %ls voltando para a área (dx %d, dy %d, altura %d -> %d, largura %d -> %d)", cls, dx, dy, hh, newH, w, newW);
+    Log(L"limites: %ls voltando para a área%ls (dx %d, dy %d, altura %d -> %d, largura %d -> %d)", cls, naHora ? L" na hora" : L"", dx, dy, hh, newH, w, newW);
 }
 
 void CALLBACK OnMoveEnd(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG child, DWORD, DWORD) {
@@ -143,7 +153,7 @@ void CALLBACK OnShow(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG child, DWORD, 
     if (obj != OBJID_WINDOW || child != CHILDID_SELF || !Candidate(h)) return;
     if (GetPropW(h, L"ShellLimiteVisto")) return;  // só na primeira vez (depois o usuário manda)
     SetPropW(h, L"ShellLimiteVisto", (HANDLE)1);
-    Clamp(h);
+    Clamp(h, true);
     Later(h, { 600, 1800, 4500 });
 }
 
@@ -163,4 +173,53 @@ void limites::Stop() {
     if (g_show) { UnhookWinEvent(g_show); g_show = nullptr; }
     if (g_recheckTimer) { KillTimer(nullptr, g_recheckTimer); g_recheckTimer = 0; }
     g_rechecks.clear();
+}
+
+// Maximizada por cima da barra de menus e do Dock (issue #24, 21/11/2026): alguns apps calculam sozinhos o tamanho de
+// maximizada (o Bloco de Notas novo, apps WinUI de barra própria) e ocupam o monitor inteiro, sem olhar a área de
+// trabalho do Shell: o conteúdo de cima e de baixo ficava escondido atrás da barra e do Dock. A janela volta para a
+// área de trabalho, com as bordas invisíveis dela para fora (como uma maximizada comum). Só janelas com barra de título
+// (tela cheia de jogo/vídeo não tem) e no máximo 3 vezes por janela em 10 s, para não brigar com um app que insista.
+void limites::Maximizada(HWND h) {
+    // Até 3 vezes a cada vez que ela é maximizada (o Bloco de Notas refaz o tamanho depois da primeira e só a segunda
+    // acerta). Quem volta exatamente para onde estava antes da correção insiste no lugar dele (o Photoshop maximiza com a
+    // borda de redimensionar para fora, sem moldura do DWM): fica como quer, sem briga.
+    static std::set<HWND> feitas;
+    static std::map<HWND, std::pair<RECT, int>> antes;  // onde estava antes da última correção, e quantas foram
+    if (!h) return;
+    if (!IsZoomed(h) || IsIconic(h)) { feitas.erase(h); antes.erase(h); return; }
+    if (!IsWindowVisible(h) || apps::IsShellWindow(h) || feitas.count(h)) return;
+    if ((GetWindowLongW(h, GWL_STYLE) & WS_CAPTION) != WS_CAPTION || GetPropW(h, L"MacJanela")) return;  // a da DLL usa o ampliar
+    HMONITOR hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    RECT wa = shell::WorkAreaFor(hm), wr, fb;
+    if (!GetWindowRect(h, &wr)) return;
+    if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)))) fb = wr;
+    // A borda invisível de redimensionar (~8 px a 100%) fica para fora numa maximizada comum, e os apps de barra própria
+    // (Chromium, Spotify, Gerenciador de Tarefas) não têm moldura do DWM: as "bordas" do quadro passam dela de propósito.
+    // Antes isso contava como "por cima da barra": a correção empurrava 8 px, o app maximizava de novo e a janela pulava
+    // para dentro e para fora da barra de menus (issue #24, 23/11/2026). Só corrige quem passa mais que essa borda.
+    UINT dpi = GetDpiForWindow(h);
+    int borda = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) + 2;
+    if (fb.top >= wa.top - borda && fb.bottom <= wa.bottom + borda) return;  // dentro da área: nada a fazer
+    if (feitas.size() > 64) feitas.clear();
+    if (antes.size() > 64) antes.clear();
+    // a correção vai sem esperar o app (SWP_ASYNCWINDOWPOS): esperando, um app ocupado prendia o Shell inteiro. Enquanto
+    // ela não chega, os avisos que já estavam na fila mostram o lugar de antes: isso não é o app insistindo.
+    static std::map<HWND, DWORD> quando;
+    if (quando.size() > 64) quando.clear();
+    auto& a = antes[h];
+    if (a.second > 0 && EqualRect(&a.first, &wr) && GetTickCount() - quando[h] < 300) return;
+    if (a.second >= 3 || (a.second > 0 && EqualRect(&a.first, &wr))) {
+        feitas.insert(h);
+        wchar_t c[64] = {}; GetClassNameW(h, c, 64);
+        Log(L"limites: maximizada '%ls' fica onde o programa quer (insistiu)", c);
+        return;
+    }
+    a.first = wr; a.second++;
+    quando[h] = GetTickCount();
+    int dl = fb.left - wr.left, dt = fb.top - wr.top, dr = wr.right - fb.right, db = wr.bottom - fb.bottom;
+    SetWindowPos(h, nullptr, wa.left - dl, wa.top - dt, (wa.right - wa.left) + dl + dr, (wa.bottom - wa.top) + dt + db,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    wchar_t c[64] = {}; GetClassNameW(h, c, 64);
+    Log(L"limites: maximizada '%ls' por cima da barra/do Dock: volta para a área de trabalho", c);
 }

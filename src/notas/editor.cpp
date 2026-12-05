@@ -3,6 +3,7 @@
 // listas (marcadores, traços, números, verificação com bolinhas), seções recolhíveis nos títulos,
 // desfazer/refazer e área de transferência com formatação (formato próprio + texto puro).
 #include "notas.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <cwctype>
 #include <algorithm>
 #include <cmath>
@@ -424,12 +425,19 @@ UINT ClipFormat() { static UINT f = RegisterClipboardFormatW(L"NotasParagrafos")
 
 // ---------------------------------------------------------------------------
 namespace editor {
+// um desenho editado de novo regravou o PNG: solta a imagem guardada para ela ser lida outra vez
+void ForgetImage(const std::wstring& path) {
+    auto it = imgs.find(path);
+    if (it != imgs.end()) { if (it->second) it->second->Release(); imgs.erase(it); }
+    dirtyLayout = true;
+}
+bool (*OpenDrawing)(const std::wstring& path) = nullptr;
 
 void SetFormats(const std::wstring& fam, const std::wstring& mono) {
     family = fam; monoFamily = mono;
     for (int s = 0; s < 5; s++) {
         if (fmt[s]) fmt[s]->Release();
-        gfx::dw->CreateTextFormat(s == S_MONO ? monoFamily.c_str() : family.c_str(), nullptr, SM[s].w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, SM[s].size, L"pt-br", &fmt[s]);
+        cjk::Format(gfx::dw, s == S_MONO ? monoFamily.c_str() : family.c_str(), nullptr, SM[s].w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, SM[s].size, L"pt-br", &fmt[s]);
         if (fmt[s]) fmt[s]->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     }
     ReleaseLayouts();
@@ -516,8 +524,8 @@ void DrawFile(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Para& p, c
         std::wstring ext = name.substr(name.find_last_of(L'.') + 1);
         if (ext.size() < name.size() && ext.size() <= 5) { for (auto& c : ext) c = towupper(c); info = ext + L" · " + info; }
         IDWriteTextFormat *t1 = nullptr, *t2 = nullptr;
-        gfx::dw->CreateTextFormat(family.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &t1);
-        gfx::dw->CreateTextFormat(family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11, L"pt-br", &t2);
+        cjk::Format(gfx::dw, family.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &t1);
+        cjk::Format(gfx::dw, family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 11, L"pt-br", &t2);
         DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
         if (t1) { t1->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); t1->SetTrimming(&tr, nullptr); br->SetColor(TextColor()); dc->DrawTextW(name.c_str(), (UINT32)name.size(), t1, D2D1::RectF(r.left + 48, r.top + 9, r.right - 10, r.top + 27), br); t1->Release(); }
         if (t2) { br->SetColor(Text2()); dc->DrawTextW(info.c_str(), (UINT32)info.size(), t2, D2D1::RectF(r.left + 48, r.top + 28, r.right - 10, r.top + 44), br); t2->Release(); }
@@ -556,7 +564,7 @@ void Draw(ID2D1DeviceContext* dc, D2D1_RECT_F a) {
     {
         std::wstring d = LongDate(N->modified);
         IDWriteTextFormat* tf = nullptr;
-        gfx::dw->CreateTextFormat(family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"pt-br", &tf);
+        cjk::Format(gfx::dw, family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"pt-br", &tf);
         if (tf) {
             tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             br->SetColor(Text2());
@@ -748,7 +756,7 @@ void OnMouseDown(D2D1_POINT_2F p, bool shift, int clicks) {
     if (P(q.p).kind == K_FILE) {  // anexo: clique põe o cursor nele; clique duplo abre no programa padrão
         caret = q; if (!shift) anchor = q;
         clickMode = 1;
-        if (clicks == 2) ShellExecuteW(nullptr, L"open", P(q.p).src.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (clicks == 2 && !(OpenDrawing && OpenDrawing(P(q.p).src))) ShellExecuteW(nullptr, L"open", P(q.p).src.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         RequestPaint();
         return;
     }
@@ -1034,6 +1042,129 @@ bool Transform(int kind) {
     }
     if (!changed) { if (N->undo.size() > undoN - 1 && N->undo.size() == undoN) N->undo.pop_back(); return false; }
     if (kind == W_TABLE && (b + 1 >= Count() || P(b + 1).kind != K_TEXT)) N->paras.insert(N->paras.begin() + b + 1, Para{});
+    Clamp();
+    Changed();
+    return true;
+}
+
+// ---- Ferramentas de Escrita com IA
+// Markdown simples nos dois sentidos: o modelo entende e devolve listas, títulos e tabelas que viram parágrafos de verdade
+static std::wstring ParaMd(const Para& p, int numero) {
+    if (p.kind == K_FILE) return L"";
+    if (p.kind == K_ROW) {
+        std::wstring t = L"| ";
+        for (wchar_t c : p.text) t += c == L'\t' ? std::wstring(L" | ") : std::wstring(1, c);
+        return t + L" |";
+    }
+    std::wstring pre(p.indent * 2, L' ');
+    if (p.style == S_TITLE) pre += L"# ";
+    else if (p.style == S_HEADING) pre += L"## ";
+    else if (p.style == S_SUBHEADING) pre += L"### ";
+    if (p.list == L_BULLET || p.list == L_DASH) pre += L"- ";
+    else if (p.list == L_NUMBER) pre += std::to_wstring(numero) + L". ";
+    else if (p.list == L_CHECK) pre += p.checked ? L"- [x] " : L"- [ ] ";
+    return pre + p.text;
+}
+
+editor::AiRange AiTake() {
+    editor::AiRange r;
+    if (!N) return r;
+    r.n = N;
+    r.all = !HasSel();
+    if (r.all) { r.a = 0; r.b = Count() - 1; } else SelParas(r.a, r.b);
+    int num = 0;
+    for (int i = r.a; i <= r.b; i++) {
+        const Para& p = P(i);
+        num = p.list == L_NUMBER ? num + 1 : 0;
+        std::wstring l = ParaMd(p, num);
+        if (p.kind == K_FILE) continue;
+        r.antes += l + L"\n";
+    }
+    while (!r.antes.empty() && r.antes.back() == L'\n') r.antes.pop_back();
+    return r;
+}
+
+static std::wstring SemMarcas(std::wstring t) {  // **negrito**, __x__ e `código` viram texto puro
+    for (const wchar_t* m : { L"**", L"__", L"`" }) for (size_t i; (i = t.find(m)) != std::wstring::npos;) t.erase(i, wcslen(m));
+    return t;
+}
+
+bool AiReplace(const editor::AiRange& r, const std::wstring& md) {
+    if (!N || N != r.n || r.b >= Count()) return false;
+    {   // a nota mudou enquanto a IA escrevia: não troca (o texto novo iria para o lugar errado)
+        editor::AiRange agora; agora.n = N; agora.a = r.a; agora.b = r.b;
+        int num = 0; std::wstring t;
+        for (int i = r.a; i <= r.b; i++) { const Para& p = P(i); num = p.list == L_NUMBER ? num + 1 : 0; if (p.kind != K_FILE) t += ParaMd(p, num) + L"\n"; }
+        while (!t.empty() && t.back() == L'\n') t.pop_back();
+        if (t != r.antes) return false;
+    }
+    std::vector<Para> novos;
+    std::wstring s = md;
+    // o modelo às vezes embrulha tudo num bloco ```
+    if (s.rfind(L"```", 0) == 0) { size_t q = s.find(L'\n'); s = q == std::wstring::npos ? L"" : s.substr(q + 1); }
+    if (s.size() >= 3 && s.compare(s.size() - 3, 3, L"```") == 0) s.resize(s.size() - 3);
+    size_t i = 0;
+    bool brancoAntes = false;
+    while (i <= s.size()) {
+        size_t f = s.find(L'\n', i); if (f == std::wstring::npos) f = s.size();
+        std::wstring l = s.substr(i, f - i);
+        i = f + 1;
+        if (!l.empty() && l.back() == L'\r') l.pop_back();
+        size_t ind = 0; while (ind < l.size() && (l[ind] == L' ' || l[ind] == L'\t')) ind++;
+        std::wstring t = l.substr(ind);
+        if (t.empty()) { brancoAntes = true; if (f >= s.size()) break; continue; }
+        Para p;
+        p.indent = (uint8_t)std::min<size_t>(ind / 2, 4);
+        if (t[0] == L'|') {  // tabela; a linha de traços (|---|) some
+            bool tracos = t.find_first_not_of(L"|-: ") == std::wstring::npos;
+            if (tracos) continue;
+            std::wstring c = t.substr(1);
+            if (!c.empty() && c.back() == L'|') c.pop_back();
+            std::wstring cel, o;
+            for (size_t k = 0; k <= c.size(); k++) {
+                if (k == c.size() || c[k] == L'|') {
+                    size_t x = cel.find_first_not_of(L' '), y = cel.find_last_not_of(L' ');
+                    o += (x == std::wstring::npos ? L"" : cel.substr(x, y - x + 1));
+                    if (k < c.size()) o += L'\t';
+                    cel.clear();
+                } else cel += c[k];
+            }
+            p.kind = K_ROW; p.text = SemMarcas(o); p.indent = 0;
+        } else {
+            if (t.rfind(L"### ", 0) == 0) { p.style = S_SUBHEADING; t = t.substr(4); }
+            else if (t.rfind(L"## ", 0) == 0) { p.style = S_HEADING; t = t.substr(3); }
+            else if (t.rfind(L"# ", 0) == 0) { p.style = S_TITLE; t = t.substr(2); }
+            if (t.rfind(L"- [ ] ", 0) == 0 || t.rfind(L"* [ ] ", 0) == 0) { p.list = L_CHECK; t = t.substr(6); }
+            else if (t.rfind(L"- [x] ", 0) == 0 || t.rfind(L"- [X] ", 0) == 0) { p.list = L_CHECK; p.checked = true; t = t.substr(6); }
+            else if (t.rfind(L"- ", 0) == 0 || t.rfind(L"* ", 0) == 0 || t.rfind(L"• ", 0) == 0) { p.list = L_BULLET; t = t.substr(2); }
+            else {
+                size_t d = 0; while (d < t.size() && iswdigit(t[d])) d++;
+                if (d > 0 && d < 4 && d + 1 < t.size() && (t[d] == L'.' || t[d] == L')') && t[d + 1] == L' ') { p.list = L_NUMBER; t = t.substr(d + 2); }
+            }
+            p.text = SemMarcas(t);
+            if (p.list != L_NONE && p.style != S_BODY) p.style = S_BODY;
+        }
+        // um parágrafo em branco entre blocos de texto comum (como o modelo separa): fica um vazio na nota também
+        if (brancoAntes && !novos.empty() && p.list == L_NONE && p.kind == K_TEXT && novos.back().list == L_NONE && novos.back().kind == K_TEXT)
+            novos.push_back(Para{});
+        brancoAntes = false;
+        p.at.assign(p.text.size(), 0);
+        novos.push_back(std::move(p));
+        if (f >= s.size()) break;
+    }
+    if (novos.empty()) return false;
+    // a nota inteira: o primeiro parágrafo continua título (o nome da nota na lista)
+    if (r.all && r.a == 0 && P(0).style == S_TITLE && novos[0].kind == K_TEXT && novos[0].list == L_NONE) novos[0].style = S_TITLE;
+    // anexos dentro do trecho ficam (no fim do texto novo)
+    for (int k = r.a; k <= r.b; k++) if (P(k).kind == K_FILE) novos.push_back(P(k));
+    Checkpoint(3);
+    N->paras.erase(N->paras.begin() + r.a, N->paras.begin() + r.b + 1);
+    N->paras.insert(N->paras.begin() + r.a, novos.begin(), novos.end());
+    if (N->paras.empty()) N->paras.push_back(Para{});
+    // a seleção cobre o texto novo (como no Mac: dá para ver o que mudou e desfazer com Ctrl+Z)
+    int fim = r.a + (int)novos.size() - 1;
+    anchor = { r.a, 0 };
+    caret = { fim, (int)P(fim).text.size() };
     Clamp();
     Changed();
     return true;

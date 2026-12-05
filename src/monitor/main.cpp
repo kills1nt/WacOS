@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
@@ -49,7 +50,7 @@
 // Peças do Finder (src/finder): desenho com alfa real (Direct2D sobre DirectComposition), a janela do
 // Tahoe com cantos de 26 pt e vidro da Composição, e a sombra própria que segue o canto redondo. As mesmas
 // que o Ajustes do Sistema usa. Declaradas aqui (o finder.h traz o Finder inteiro).
-namespace gfx { bool Init(HWND hwnd); void Resize(UINT w, UINT h); ID2D1DeviceContext* Begin(float dpi); void End(); }
+namespace gfx { bool Init(HWND hwnd); void Resize(UINT w, UINT h); ID2D1DeviceContext* Begin(float dpi); void End(double* ms = nullptr); }
 namespace shadow { void Create(HWND main); void SetActive(bool active); void Update(); void Destroy(); void SetRadius(float dip); }
 namespace tahoe {
 float WindowR();  // 26 pt no Tahoe, 16 pt no Golden Gate
@@ -213,7 +214,7 @@ void Identify(Proc& p) {
         USHORT pm = 0, nm = 0;
         if (IsWow64Process2(h, &pm, &nm)) {
             USHORT m = pm == IMAGE_FILE_MACHINE_UNKNOWN ? nm : pm;
-            p.kind = m == IMAGE_FILE_MACHINE_AMD64 ? L"64 bits" : m == IMAGE_FILE_MACHINE_ARM64 ? L"ARM64" : m == IMAGE_FILE_MACHINE_I386 ? L"32 bits" : L"—";
+            p.kind = m == IMAGE_FILE_MACHINE_AMD64 ? Tr(L"64 bits") : m == IMAGE_FILE_MACHINE_ARM64 ? L"ARM64" : m == IMAGE_FILE_MACHINE_I386 ? Tr(L"32 bits") : L"—";
         }
         HANDLE tok = nullptr;
         if (OpenProcessToken(h, TOKEN_QUERY, &tok)) {
@@ -228,7 +229,7 @@ void Identify(Proc& p) {
         CloseHandle(h);
     }
     if (p.user.empty()) p.user = p.session == 0 ? L"SYSTEM" : g_me;
-    if (p.kind.empty()) p.kind = L"64 bits";  // protegidos do sistema: sempre nativos
+    if (p.kind.empty()) p.kind = Tr(L"64 bits");  // protegidos do sistema: sempre nativos
     // apps (fora da pasta do Windows): nome do app e ícone; serviços do sistema: o nome do executável, como no Mac
     std::wstring base = p.exe;
     if (base.size() > 4 && !_wcsicmp(base.c_str() + base.size() - 4, L".exe")) base.resize(base.size() - 4);
@@ -483,13 +484,33 @@ void Sample() {
 // ---------------------------------------------------------------------------
 // Textos (pt-BR, unidades decimais como no Mac)
 
+// Separadores do idioma do WacOS, pelo Windows (GetLocaleInfoEx com idioma::Locale()): "1,234.5" em inglês, chinês,
+// japonês e coreano, "1.234,5" em português, espanhol, alemão, italiano e turco, "1 234,5" em francês, russo e
+// polonês. Antes eram sempre os do português, em qualquer idioma.
+const std::wstring& Separador(bool decimal) {
+    static std::wstring dec, mil;
+    if (dec.empty()) {
+        wchar_t b[8] = {};
+        dec = GetLocaleInfoEx(idioma::Locale(), LOCALE_SDECIMAL, b, 8) > 1 ? b : (idioma::DecimalComma() ? L"," : L".");
+        b[0] = 0;
+        mil = GetLocaleInfoEx(idioma::Locale(), LOCALE_STHOUSAND, b, 8) > 1 ? b : (idioma::DecimalComma() ? L"." : L",");
+    }
+    return decimal ? dec : mil;
+}
 std::wstring Thousands(ULONGLONG v) {
     std::wstring s = std::to_wstring(v), o;
+    const std::wstring& mil = Separador(false);
     int n = 0;
-    for (int i = (int)s.size() - 1; i >= 0; i--) { o.insert(o.begin(), s[i]); if (++n % 3 == 0 && i > 0) o.insert(o.begin(), L'.'); }
+    for (int i = (int)s.size() - 1; i >= 0; i--) { o.insert(o.begin(), s[i]); if (++n % 3 == 0 && i > 0) o.insert(0, mil); }
     return o;
 }
-std::wstring Comma(std::wstring s) { for (auto& c : s) if (c == L'.') c = L','; return s; }
+// "12.5" (swprintf) -> com o separador decimal do idioma
+std::wstring Comma(std::wstring s) {
+    const std::wstring& dec = Separador(true);
+    std::wstring o;
+    for (wchar_t c : s) { if (c == L'.') o += dec; else o += c; }
+    return o;
+}
 std::wstring Bytes(double b) {
     wchar_t buf[48];
     if (b < 1000) swprintf_s(buf, Tr(L"%.0f bytes"), b);
@@ -503,9 +524,9 @@ std::wstring Pct(double v) { wchar_t b[32]; swprintf_s(b, L"%.1f", v); return Co
 std::wstring CpuTime(ULONGLONG t100ns) {
     ULONGLONG cs = t100ns / 100000, s = cs / 100, h = s / 3600, m = (s / 60) % 60; s %= 60; cs %= 100;
     wchar_t b[48];
-    if (h) swprintf_s(b, L"%llu:%02llu:%02llu,%02llu", h, m, s, cs);
-    else swprintf_s(b, L"%llu:%02llu,%02llu", m, s, cs);
-    return b;
+    if (h) swprintf_s(b, L"%llu:%02llu:%02llu.%02llu", h, m, s, cs);
+    else swprintf_s(b, L"%llu:%02llu.%02llu", m, s, cs);
+    return Comma(b);  // os centésimos com o separador decimal do idioma
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +626,7 @@ Pal ColorsBase() {
 
 IDWriteTextFormat* Fmt(float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT a = DWRITE_TEXT_ALIGNMENT_LEADING) {
     IDWriteTextFormat* tf = nullptr;
-    if (FAILED(g_dw->CreateTextFormat(g_family.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) return nullptr;
+    if (FAILED(cjk::Format(g_dw, g_family.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) return nullptr;
     tf->SetTextAlignment(a);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -805,7 +826,7 @@ void DrawToolbarLeopard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const P
     DrawLights(rt, br);
     static IDWriteTextFormat* tt = [] {
         IDWriteTextFormat* f = nullptr;
-        g_dw->CreateTextFormat(L"Lucida Sans Unicode", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &f);
+        cjk::Format(g_dw, L"Lucida Sans Unicode", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &f);
         if (f) { f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
         return f;
     }();
@@ -854,7 +875,7 @@ void DrawToolbarLeopard(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const P
     }
     static IDWriteTextFormat* ts = [] {
         IDWriteTextFormat* f = nullptr;
-        g_dw->CreateTextFormat(L"Lucida Sans Unicode", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"pt-br", &f);
+        cjk::Format(g_dw, L"Lucida Sans Unicode", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12, L"pt-br", &f);
         if (f) { f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
         return f;
     }();

@@ -35,6 +35,7 @@ bool g_glass;
 ui::GpuSurface g_s;
 std::vector<Entry> g_list;
 int g_sel = 0;
+POINT g_cursorRef{};  // onde o cursor estava quando o seletor abriu: só mexer o mouse muda a seleção (issue #324)
 bool g_frenteNaLista;  // o 1º da lista é o app que está na frente (senão o Tab começa nele, não no 2º)
 bool g_active, g_visible;
 float g_k = 1;  // encolhe tudo quando não cabe na tela
@@ -200,6 +201,7 @@ void Show() {
     Metricas();
     MONITORINFO mi{ sizeof(mi) };
     POINT c; GetCursorPos(&c);
+    g_cursorRef = c;
     GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mi);
     g_mon = mi.rcMonitor;
     float sc = Sc();
@@ -257,7 +259,15 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SHOWNOW: ShowNow(); return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;  // o app de baixo continua com o teclado
     case WM_CLOSE: if (g_active) Hide(); return 0;  // nunca destrói (o seletor vive enquanto o Shell vive)
-    case WM_MOUSEMOVE: { int i = HitIcon(l); if (i >= 0 && i != g_sel) { g_sel = i; Paint(); } return 0; }
+    case WM_MOUSEMOVE: {
+        // o Windows manda WM_MOUSEMOVE para a janela que aparece debaixo de um cursor parado (jogo que prende o mouse
+        // no centro): sem mexer o mouse, a seleção do teclado não pode ser trocada pelo ícone que ficou embaixo dele
+        POINT p; GetCursorPos(&p);
+        if (p.x == g_cursorRef.x && p.y == g_cursorRef.y) return 0;
+        g_cursorRef = p;
+        int i = HitIcon(l); if (i >= 0 && i != g_sel) { g_sel = i; Paint(); }
+        return 0;
+    }
     case WM_LBUTTONUP: { int i = HitIcon(l); if (i >= 0) { g_sel = i; Commit(); } return 0; }
     }
     return DefWindowProcW(h, m, w, l);

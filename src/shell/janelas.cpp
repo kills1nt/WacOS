@@ -17,6 +17,7 @@
 #include <shlobj.h>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace {
 
@@ -33,8 +34,20 @@ std::map<DWORD, Permissao> g_procOk; // processo -> permitido (chromium: Chromiu
 std::vector<std::wstring> g_extra;   // exclusões do usuário
 const UINT HOST_HOOK = WM_APP + 1, HOST_QUIT = WM_APP + 2;
 
-// Jogos, launchers, anti-cheat e partes do próprio Windows: nunca recebem a DLL
+// Jogos, launchers, anti-cheat, partes do próprio Windows e apps cuja janela a DLL quebra: nunca recebem a DLL
 const wchar_t* EXCLUDED_EXE[] = {
+    // apps Qt e de jogo cuja janela a DLL quebra (PRs #224 e #225 do 404-Page-Found, 28/11/2026):
+    // Premiere Pro (issue #219): atalhos de teclado (espaço, Ctrl+S) e o fechar da barra paravam;
+    // VLC (issue #220): barra quebrada e o duplo clique não ia para a tela cheia com a janela pequena;
+    // GeForce NOW (issues #195 e #197): os botões do Windows apareciam na barra e o jogo abria numa janela pequena
+    L"adobe premiere pro.exe", L"vlc.exe", L"geforcenow.exe",
+    // PeaZip (issue #281, Lazarus/LCL): fechava com a barra do Mac; o usuário tinha de sair do WacOS para usar
+    L"peazip.exe", L"pea.exe",
+    // SolidWorks (issue #369): com a DLL, o painel de propriedades da esquerda (PropertyManager) não aparecia ao usar uma
+    // ferramenta; a árvore ficava no lugar dele
+    L"sldworks.exe",
+    // Outlook clássico (issue #322): com a DLL, o cabeçalho da mensagem (De, Para, Assunto) sumia do Painel de Leitura
+    L"outlook.exe",
     L"explorer.exe", L"dwm.exe", L"shell.exe", L"arquivos.exe", L"ajustes.exe", L"monitoratividade.exe", L"terminal.exe", L"calculadora.exe", L"notas.exe",
     L"wacosshell.exe", L"wacosfinder.exe", L"wacossettings.exe", L"wacosactivitymonitor.exe", L"wacosterminal.exe", L"wacoscalculator.exe", L"wacosnotes.exe", L"wacoswindow32host.exe", L"searchhost.exe", L"startmenuexperiencehost.exe",
     L"snippingtool.exe", L"screenclippinghost.exe",  // Ferramenta de Captura (gravação de tela parava: prints do Discord, 19/11/2026)
@@ -71,11 +84,17 @@ std::wstring LoginId() {
     return b;
 }
 
-void GanchoFalhou(DWORD tid, DWORD err, const wchar_t* onde) {
-    if (err != ERROR_MOD_NOT_FOUND) { Log(L"janelas: gancho falhou %ls, thread %lu (erro %lu)", onde, tid, err); return; }
-    if (g_cheio) return;
-    g_cheio = true;
-    Log(L"janelas: tabela de DLLs de gancho do Windows cheia (erro 126, thread %lu): sem novas barras até sair e entrar no Windows", tid);
+// Os de 32 bits vão por outra carregadora (WacOSGancho32, pelo hospedeiro): com a tabela cheia ela pode ficar de fora
+// enquanto a de 64 bits, que já estava na tabela, continua entrando. Por isso a marca é separada (os apps de 64 bits
+// seguem ganhando a barra).
+bool g_cheio32 = false;
+void GanchoFalhou(DWORD tid, DWORD err, const wchar_t* onde, bool b32 = false) {
+    if (err != ERROR_MOD_NOT_FOUND) { Log(L"janelas: gancho%ls falhou %ls, thread %lu (erro %lu)", b32 ? L" de 32 bits" : L"", onde, tid, err); return; }
+    bool& cheio = b32 ? g_cheio32 : g_cheio;
+    if (cheio) return;
+    cheio = true;
+    Log(L"janelas: tabela de DLLs de gancho do Windows cheia (erro 126, thread %lu%ls): sem novas barras%ls até sair e entrar no Windows",
+        tid, b32 ? L", carregadora de 32 bits" : L"", b32 ? L" nos apps de 32 bits" : L"");
     std::wstring id = LoginId();
     if (!id.empty() && shell::Setting(L"aviso_ganchos", L"") == id) return;  // já avisou neste login
     shell::SetSetting(L"aviso_ganchos", id);
@@ -136,9 +155,23 @@ void LoadExtra() {
 }
 
 // Um app está em tela cheia exclusiva (Direct3D) ou em modo apresentação/jogo: nenhum gancho novo agora.
+// QUNS_BUSY vem também quando a janela da frente é a NOSSA mesa ou outra janela do Shell que cobre a tela (o Windows
+// acha que é um app em tela cheia): aí o gancho nunca entrava nos apps abertos a partir da mesa (issue #248). Janela do
+// próprio Shell na frente não conta. Quando bloqueia, o log diz (uma vez por minuto) o estado e quem está na frente.
 bool TelaCheiaExclusiva() {
     QUERY_USER_NOTIFICATION_STATE q{};
-    return SUCCEEDED(SHQueryUserNotificationState(&q)) && (q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_BUSY || q == QUNS_PRESENTATION_MODE);
+    if (FAILED(SHQueryUserNotificationState(&q)) || !(q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_BUSY || q == QUNS_PRESENTATION_MODE)) return false;
+    HWND fg = GetForegroundWindow();
+    DWORD fpid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fpid);
+    if (q == QUNS_BUSY && (!fg || fpid == GetCurrentProcessId())) return false;
+    static ULONGLONG ultimo = 0;
+    if (GetTickCount64() - ultimo > 60000) {
+        ultimo = GetTickCount64();
+        wchar_t cls[64] = {}; if (fg) GetClassNameW(fg, cls, 64);
+        Log(L"janelas: nada novo agora: tela cheia/apresentação (estado %d, frente: %ls, processo %lu)", (int)q, cls, fpid);
+    }
+    return true;
 }
 
 bool CobreMonitor(HWND h) {
@@ -266,8 +299,11 @@ void Consider(HWND h) {
     if (!pm.ok || (tipo == 2 && !pm.chromium)) return;
     if (is32) {
         HWND host = FindWindowExW(HWND_MESSAGE, nullptr, L"MacJanela32Host", nullptr);
-        if (!host) return;
-        PostMessageW(host, HOST_HOOK, tid, (LPARAM)h);
+        if (!host || g_cheio32) return;
+        // esperando a resposta (antes era PostMessage e uma falha do gancho passava calada)
+        DWORD_PTR r = 0;
+        if (!SendMessageTimeoutW(host, HOST_HOOK, tid, (LPARAM)h, SMTO_ABORTIFHUNG, 200, &r)) return;
+        if (r) { GanchoFalhou(tid, (DWORD)r, L"ao mostrar", true); return; }
         g_hooks32.insert(tid);
         g_nasc[tid] = NascThread(tid);
         return;
@@ -308,9 +344,10 @@ void CALLBACK OnCreate(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWOR
         // 32 bits: pelo hospedeiro, já na criação (só no "mostrar" a primeira janela aparecia antes de a DLL
         // entrar e abria sem a animação). Esperando o hospedeiro pôr o gancho: a janela ainda está escondida
         HWND host = FindWindowExW(HWND_MESSAGE, nullptr, L"MacJanela32Host", nullptr);
-        if (!host) return;
+        if (!host || g_cheio32) return;
         DWORD_PTR r = 0;
-        SendMessageTimeoutW(host, HOST_HOOK, tid, (LPARAM)h, SMTO_ABORTIFHUNG, 200, &r);
+        if (!SendMessageTimeoutW(host, HOST_HOOK, tid, (LPARAM)h, SMTO_ABORTIFHUNG, 200, &r)) return;
+        if (r) { GanchoFalhou(tid, (DWORD)r, L"na criação", true); return; }
         g_hooks32.insert(tid);
         g_nasc[tid] = NascThread(tid);
         return;
@@ -431,12 +468,16 @@ void janelas::Start() {
     // programas de 32 bits: a DLL de 32 bits fica no rundll32.exe de 32 bits do Windows (entrada WacOSHost, ver
     // macjanela.cpp), que recebe os pedidos de gancho pela janela "MacJanela32Host" (e põe o gancho com a carregadora de 32)
     if (tem32 && !FindWindowExW(HWND_MESSAGE, nullptr, L"MacJanela32Host", nullptr) && !copy32.empty()) {
-        STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+        // numa thread: abrir o processo e esperar ele ficar pronto parou a interface 2,9 s ao iniciar com o disco
+        // ocupado (pilha de 22/11/2026 20:01, issue #32). Pronto o hospedeiro, as janelas de 32 bits já abertas são revistas.
         std::wstring cmd = L"\"" + std::wstring(wow) + L"\\rundll32.exe\" \"" + copy32 + L"\",WacOSHost";
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            WaitForInputIdle(pi.hProcess, 2000);
+        std::thread([cmd]() mutable {
+            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return;
+            WaitForInputIdle(pi.hProcess, 5000);
             CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-        }
+            shell::NaInterface([] { if (g_proc) EnumWindows([](HWND h, LPARAM) -> BOOL { Consider(h); return TRUE; }, 0); });
+        }).detach();
     }
     g_ev = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     g_evCreate = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, nullptr, OnCreate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);

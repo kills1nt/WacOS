@@ -10,6 +10,7 @@
 #include "shell.h"
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <commctrl.h>
 #include <UIAutomation.h>
 #include <algorithm>
 #include <atomic>
@@ -34,10 +35,37 @@ std::map<HWND, DWORD> g_finderTid;
 std::map<HWND, HWND> g_finderWnd;    // ou a janela do Finder reserva que atende
 std::atomic<bool> g_stopping{ false };  // o Shell está saindo: não responde mais nada às originais   // o Finder que atende cada um (para fechar se o Shell sair)
 
+thread_local DWORD g_textMs = 300;  // Finish espera mais: a original pode estar ocupada (abaixo)
 std::wstring Text(HWND h) {
     wchar_t buf[2048] = {};
-    SendMessageTimeoutW(h, WM_GETTEXT, 2048, (LPARAM)buf, SMTO_ABORTIFHUNG, 300, nullptr);
+    SendMessageTimeoutW(h, WM_GETTEXT, 2048, (LPARAM)buf, SMTO_ABORTIFHUNG, g_textMs, nullptr);
     return buf;
+}
+
+// A original responde a mensagens? Depois de trocar de pasta a janela do Photoshop/Illustrator fica alguns segundos
+// ocupada (o programa trabalha a cada troca de pasta); as mensagens com 300 ms de espera desistiam em silêncio: o nome
+// escolhido não entrava no campo, o OK (postado) ia mesmo assim e o arquivo saía com o nome original, ou a janela de
+// escolher pasta confirmava a pasta de antes (issue #15, 22/11/2026). Espera ela ficar livre, até ms.
+bool Responde(HWND dlg, DWORD ms) {
+    ULONGLONG fim = GetTickCount64() + ms;
+    do {
+        DWORD_PTR r = 0;
+        if (SendMessageTimeoutW(dlg, WM_NULL, 0, 0, SMTO_NORMAL, 250, &r)) return true;
+        if (!IsWindow(dlg)) return false;
+        Sleep(50);
+    } while (GetTickCount64() < fim);
+    return false;
+}
+
+// Escreve no campo e confere (até 5 vezes, esperando a janela ficar livre entre elas).
+bool PoeTexto(HWND dlg, HWND edit, const std::wstring& v) {
+    for (int k = 0; k < 5 && IsWindow(edit); k++) {
+        Responde(dlg, 3000);
+        SendMessageTimeoutW(edit, WM_SETTEXT, 0, (LPARAM)v.c_str(), SMTO_NORMAL, 3000, nullptr);
+        if (Text(edit) == v) return true;
+        Sleep(100);
+    }
+    return false;
 }
 
 // Controle pelo id em qualquer nível. Nas janelas antigas com modelo próprio (GetSaveFileName com
@@ -151,9 +179,70 @@ void CALLBACK VeilTimer(HWND, UINT, UINT_PTR, DWORD) {  // segurança: nada fica
     if (g_veiled.empty()) { KillTimer(nullptr, g_veilTimer); g_veilTimer = 0; }
 }
 
+// Pastas especiais pelo nome que a barra de endereço mostra. Nelas a barra não traz o caminho, e sim o nome
+// ("Address: Desktop", "Endereço: Área de Trabalho", "Bibliotecas\Documentos"): a pasta atual saía vazia, o Finder
+// abria em Documentos em vez de onde o programa estava e a entrada da original na pasta escolhida não se confirmava
+// (issue #15, 22/11/2026). Nome → caminho de todas as pastas conhecidas do Windows que têm caminho, montado uma vez.
+std::wstring KnownFolderByName(const std::wstring& name) {
+    static std::mutex mu;
+    static std::map<std::wstring, std::wstring> byName;
+    static bool built = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!built) {
+        built = true;
+        HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IKnownFolderManager* km = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_KnownFolderManager, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&km))) && km) {
+            KNOWNFOLDERID* ids = nullptr; UINT n = 0;
+            if (SUCCEEDED(km->GetFolderIds(&ids, &n))) {
+                for (UINT i = 0; i < n; i++) {
+                    IKnownFolder* kf = nullptr;
+                    if (FAILED(km->GetFolder(ids[i], &kf)) || !kf) continue;
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(kf->GetPath(0, &path)) && path) {
+                        DWORD a = GetFileAttributesW(path);
+                        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+                            // os nomes que a barra pode mostrar: o da pasta conhecida ("Desktop"), o da própria pasta
+                            // traduzido ("Área de Trabalho", que a barra usa) e o nome no disco
+                            std::vector<std::wstring> nomes{ PathFindFileNameW(path) };
+                            auto nome = [&](IShellItem* it) {
+                                PWSTR dn = nullptr;
+                                if (it && SUCCEEDED(it->GetDisplayName(SIGDN_NORMALDISPLAY, &dn)) && dn) { nomes.push_back(dn); CoTaskMemFree(dn); }
+                                if (it) it->Release();
+                            };
+                            IShellItem* it = nullptr;
+                            if (SUCCEEDED(kf->GetShellItem(0, IID_PPV_ARGS(&it)))) nome(it);
+                            it = nullptr;
+                            if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&it)))) nome(it);
+                            // o mesmo nome em duas (a Mesa do usuário e a pública): fica a do usuário
+                            static const std::wstring perfil = [] { wchar_t p[MAX_PATH] = {}; GetEnvironmentVariableW(L"USERPROFILE", p, MAX_PATH); return std::wstring(p); }();
+                            auto doUsuario = [&](const std::wstring& p) { return !perfil.empty() && !_wcsnicmp(p.c_str(), perfil.c_str(), perfil.size()); };
+                            for (auto& n : nomes) {
+                                std::wstring k = n; for (auto& ch : k) ch = towlower(ch);
+                                auto [pos, novo] = byName.emplace(k, path);
+                                if (!novo && !doUsuario(pos->second) && doUsuario(path)) pos->second = path;
+                            }
+                        }
+                    }
+                    if (path) CoTaskMemFree(path);
+                    kf->Release();
+                }
+                CoTaskMemFree(ids);
+            }
+            km->Release();
+        }
+        if (SUCCEEDED(ci)) CoUninitialize();
+    }
+    std::wstring k = name; for (auto& ch : k) ch = towlower(ch);
+    auto it = byName.find(k);
+    return it == byName.end() ? L"" : it->second;
+}
+
 // Pasta onde a janela original está: a barra de endereço tem o texto "Endereço: C:\..." / "Address: ...".
-std::wstring CurrentFolder(HWND dlg) {
-    struct C { std::wstring found; } c;
+// porNome: a barra só trazia o nome (pasta especial) e o caminho veio de KnownFolderByName, que pode errar quando
+// duas pastas têm o mesmo nome ("Vídeos" do usuário e uma "Videos" dentro de Imagens do OneDrive).
+std::wstring CurrentFolder(HWND dlg, bool* porNome = nullptr) {
+    struct C { std::wstring found, name; } c;
     EnumChildWindows(dlg, [](HWND w, LPARAM p) -> BOOL {
         wchar_t cls[32]; GetClassNameW(w, cls, 32);
         if (wcscmp(cls, L"ToolbarWindow32")) return TRUE;
@@ -163,9 +252,56 @@ std::wstring CurrentFolder(HWND dlg) {
         std::wstring path = t.substr(colon + 2);
         DWORD a = GetFileAttributesW(path.c_str());
         if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) { ((C*)p)->found = path; return FALSE; }
+        if (((C*)p)->name.empty() && !path.empty()) ((C*)p)->name = path;  // pasta especial: só o nome
         return TRUE;
     }, (LPARAM)&c);
+    if (c.found.empty() && !c.name.empty()) {
+        std::wstring n = c.name;
+        if (size_t s = n.find_last_of(L'\\'); s != std::wstring::npos) n = n.substr(s + 1);  // "Bibliotecas\Documentos"
+        c.found = KnownFolderByName(n);
+        if (porNome) *porNome = true;
+    }
     return c.found;
+}
+
+bool SameFolder(const std::wstring& a, const std::wstring& b);
+// Entra na pasta pela barra de endereço da janela original (a caixa de texto do "Address Band Root", que existe mesmo
+// escondida atrás do caminho em migalhas): texto + Enter, sem o OK. Issue #35 (Illustrator e outros da Adobe): com a
+// pasta no campo do nome + OK, o diálogo deles fechava e salvava "Sem título-1" na pasta de antes. true = a original
+// está na pasta; false = não deu (sem a barra, ou não entrou em 4 s): segue o jeito antigo.
+bool EntraPelaBarra(HWND dlg, const std::wstring& dir) {
+    struct C { HWND combo = nullptr; } c;
+    EnumChildWindows(dlg, [](HWND w, LPARAM p) -> BOOL {
+        wchar_t cls[32] = {}; GetClassNameW(w, cls, 32);
+        if (wcscmp(cls, L"ComboBoxEx32")) return TRUE;
+        for (HWND a = GetParent(w); a; a = GetParent(a)) {
+            wchar_t pc[32] = {}; GetClassNameW(a, pc, 32);
+            if (!wcscmp(pc, L"Address Band Root")) { ((C*)p)->combo = w; return FALSE; }
+        }
+        return TRUE;
+    }, (LPARAM)&c);
+    if (!c.combo) return false;
+    DWORD_PTR r = 0;
+    HWND edit = SendMessageTimeoutW(c.combo, CBEM_GETEDITCONTROL, 0, 0, SMTO_ABORTIFHUNG, 3000, &r) ? (HWND)r : nullptr;
+    if (!edit) return false;
+    SendMessageTimeoutW(edit, WM_SETTEXT, 0, (LPARAM)dir.c_str(), SMTO_ABORTIFHUNG, 3000, nullptr);
+    SendMessageTimeoutW(edit, WM_KEYDOWN, VK_RETURN, 0x001C0001, SMTO_ABORTIFHUNG, 3000, nullptr);
+    SendMessageTimeoutW(edit, WM_CHAR, L'\r', 0x001C0001, SMTO_ABORTIFHUNG, 3000, nullptr);
+    SendMessageTimeoutW(edit, WM_KEYUP, VK_RETURN, 0xC01C0001, SMTO_ABORTIFHUNG, 3000, nullptr);
+    ULONGLONG ate = GetTickCount64() + 4000;
+    while (IsWindow(dlg) && GetTickCount64() < ate) {
+        Sleep(40);
+        if (SameFolder(CurrentFolder(dlg), dir)) return true;
+    }
+    return false;
+}
+
+bool SameFolder(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    std::wstring x = a, y = b;
+    while (x.size() > 3 && x.back() == L'\\') x.pop_back();
+    while (y.size() > 3 && y.back() == L'\\') y.pop_back();
+    return !_wcsicmp(x.c_str(), y.c_str());
 }
 
 struct Request {
@@ -183,14 +319,24 @@ Request Read(HWND dlg) {
     std::wstring ok = Text(GetDlgItem(dlg, IDOK));
     for (auto& ch : ok) ch = towlower(ch);
     HWND combo = TypeCombo(dlg);
-    if (ok.find(L"salv") != std::wstring::npos || ok.find(L"save") != std::wstring::npos) r.mode = 1;
-    else if (ok.find(L"pasta") != std::wstring::npos || ok.find(L"folder") != std::wstring::npos || !combo) r.mode = 2;
+    // o texto do OK no idioma do Windows: antes só "salv"/"save" e "pasta"/"folder", e no Windows em coreano
+    // ("저장(&S)", "폴더 선택") a janela de Salvar abria o Finder em modo Abrir: o nome digitado não valia e o OK
+    // só fazia o bipe (21/11/2026, salvar um arquivo pelo app do Claude)
+    auto has = [&](std::initializer_list<const wchar_t*> ws) { for (auto w : ws) if (ok.find(w) != std::wstring::npos) return true; return false; };
+    if (has({ L"salv", L"save", L"저장", L"保存", L"guard", L"enregistr", L"speicher", L"сохран", L"zapisz", L"kaydet" })) r.mode = 1;
+    else if (has({ L"pasta", L"folder", L"폴더", L"フォルダー", L"文件夹", L"資料夾", L"carpeta", L"dossier", L"ordner", L"cartella", L"папк", L"klasör" }) || !combo) r.mode = 2;
     if (combo) {  // "Imagens (*.png;*.jpg)" → descrição + padrões
-        int n = (int)SendMessageW(combo, CB_GETCOUNT, 0, 0);
+        // com tempo-limite, como o Text(): o combo é do programa que pediu a janela; ocupado, ele segurava o Shell
+        auto cb = [&](UINT m, WPARAM w, LPARAM l) -> LRESULT {
+            DWORD_PTR res = 0;
+            return SendMessageTimeoutW(combo, m, w, l, SMTO_ABORTIFHUNG, g_textMs, &res) ? (LRESULT)res : CB_ERR;
+        };
+        int n = (int)cb(CB_GETCOUNT, 0, 0);
         for (int i = 0; i < n && i < 64; i++) {
             wchar_t buf[512] = {};
-            if (SendMessageW(combo, CB_GETLBTEXTLEN, i, 0) >= 511) continue;
-            SendMessageW(combo, CB_GETLBTEXT, i, (LPARAM)buf);
+            LRESULT len = cb(CB_GETLBTEXTLEN, i, 0);
+            if (len < 0 || len >= 511) continue;
+            cb(CB_GETLBTEXT, i, (LPARAM)buf);
             std::wstring t = buf, desc = t, spec = L"*.*";
             size_t o = t.rfind(L'('), c = t.rfind(L')');
             if (o != std::wstring::npos && c != std::wstring::npos && c > o) {
@@ -201,7 +347,7 @@ Request Read(HWND dlg) {
             for (auto& ch : spec) if (ch == L',' ) ch = L';';
             r.types.push_back({ desc.empty() ? t : desc, spec });
         }
-        r.type = std::max(0, (int)SendMessageW(combo, CB_GETCURSEL, 0, 0));
+        r.type = std::max(0, (int)cb(CB_GETCURSEL, 0, 0));
     }
     // Salvar pela estrutura, não só pelo texto do botão: a janela de Abrir do Windows sempre tem o campo do nome 1148
     // (ComboBoxEx32); a de Salvar não tem, o nome fica num Edit 1001 dentro de FloatNotifySink. O botão nasce com o
@@ -221,18 +367,20 @@ ULONGLONG g_lastSavedAt = 0;
 void Finish(const Request& r, const std::vector<std::wstring>& paths, int type) {
     if (!IsWindow(r.dlg)) return;  // o programa já fechou a janela
     if (paths.empty()) { PostMessageW(r.dlg, WM_COMMAND, IDCANCEL, 0); return; }
+    g_textMs = 2000;
+    Responde(r.dlg, 10000);
     if (r.mode == 1) { std::lock_guard<std::mutex> lk(g_lastMu); g_lastSaved = paths[0]; g_lastSavedAt = GetTickCount64(); }
     if (HWND combo = TypeCombo(r.dlg); combo && type >= 0 && type != r.type) {
-        SendMessageTimeoutW(combo, CB_SETCURSEL, type, 0, SMTO_ABORTIFHUNG, 300, nullptr);
-        SendMessageTimeoutW(r.dlg, WM_COMMAND, MAKEWPARAM(1136, CBN_SELCHANGE), (LPARAM)combo, SMTO_ABORTIFHUNG, 300, nullptr);
+        SendMessageTimeoutW(combo, CB_SETCURSEL, type, 0, SMTO_NORMAL, 3000, nullptr);
+        SendMessageTimeoutW(r.dlg, WM_COMMAND, MAKEWPARAM(1136, CBN_SELCHANGE), (LPARAM)combo, SMTO_NORMAL, 3000, nullptr);
     }
     HWND edit = NameEdit(r.dlg);
     if (!edit) edit = FolderEdit(r.dlg);
     std::wstring value = paths[0];
     if (paths.size() > 1) {  // vários: entra na pasta e depois lista os nomes entre aspas
         std::wstring dir = paths[0].substr(0, paths[0].find_last_of(L'\\'));
-        SendMessageTimeoutW(edit, WM_SETTEXT, 0, (LPARAM)dir.c_str(), SMTO_ABORTIFHUNG, 300, nullptr);
-        SendMessageTimeoutW(r.dlg, WM_COMMAND, IDOK, 0, SMTO_ABORTIFHUNG, 2000, nullptr);
+        PoeTexto(r.dlg, edit, dir);
+        SendMessageTimeoutW(r.dlg, WM_COMMAND, IDOK, 0, SMTO_NORMAL, 10000, nullptr);
         value.clear();
         for (auto& p : paths) value += L"\"" + std::wstring(PathFindFileNameW(p.c_str())) + L"\" ";
     } else if (r.mode != 2 && edit == NameEdit(r.dlg)) {
@@ -242,34 +390,83 @@ void Finish(const Request& r, const std::vector<std::wstring>& paths, int type) 
         size_t cut = paths[0].find_last_of(L'\\');
         std::wstring dir = cut == std::wstring::npos ? L"" : paths[0].substr(0, cut);
         if (dir.size() == 2) dir += L'\\';
-        if (!dir.empty() && _wcsicmp(CurrentFolder(r.dlg).c_str(), dir.c_str())) {
-            SendMessageTimeoutW(edit, WM_SETTEXT, 0, (LPARAM)dir.c_str(), SMTO_ABORTIFHUNG, 300, nullptr);
-            SendMessageTimeoutW(r.dlg, WM_COMMAND, IDOK, (LPARAM)GetDlgItem(r.dlg, IDOK), SMTO_ABORTIFHUNG, 2000, nullptr);
+        // Já "na" pasta escolhida só vale com o caminho lido na barra: pelo nome (pasta especial) pode ser outra de
+        // mesmo nome, e aí o arquivo ia para a pasta errada com o nome errado (ScreenRec: salvava uma pasta acima,
+        // com o nome original; issue #8, 23/11/2026). Entrar de novo na mesma pasta não faz mal.
+        bool porNome = false;
+        std::wstring atual = CurrentFolder(r.dlg, &porNome);
+        bool jaNela = !porNome && SameFolder(atual, dir);
+        Log(L"  original em '%ls'%ls; escolhida '%ls'", atual.c_str(), porNome ? L" (pelo nome)" : L"", dir.c_str());
+        if (jaNela) value = PathFindFileNameW(paths[0].c_str());
+        if (!dir.empty() && !jaNela && EntraPelaBarra(r.dlg, dir)) {
+            Log(L"  original na pasta escolhida pela barra de endereço");
+            value = PathFindFileNameW(paths[0].c_str());
+            jaNela = true;
+        }
+        if (!dir.empty() && !jaNela) {
+            PoeTexto(r.dlg, edit, dir);
+            SendMessageTimeoutW(r.dlg, WM_COMMAND, IDOK, (LPARAM)GetDlgItem(r.dlg, IDOK), SMTO_NORMAL, 10000, nullptr);
             bool entrou = false;
-            for (int i = 0; i < 30 && IsWindow(r.dlg) && !entrou; i++) { Sleep(40); entrou = !_wcsicmp(CurrentFolder(r.dlg).c_str(), dir.c_str()); }
+            ULONGLONG ate = GetTickCount64() + 10000;  // pasta do OneDrive/rede e programa ocupado podem demorar
+            while (IsWindow(r.dlg) && !entrou && GetTickCount64() < ate) { Sleep(40); if (Responde(r.dlg, 2000)) entrou = SameFolder(CurrentFolder(r.dlg), dir); }
             if (!IsWindow(r.dlg)) return;
             if (entrou) value = PathFindFileNameW(paths[0].c_str());  // sem confirmar a pasta, segue com o caminho inteiro
-            Log(L"  original na pasta escolhida: %ls", entrou ? L"sim" : L"não (vai o caminho inteiro)");
+            Log(L"  original na pasta escolhida: %ls (está em '%ls')", entrou ? L"sim" : L"não (vai o caminho inteiro)", CurrentFolder(r.dlg).c_str());
         }
     }
-    SendMessageTimeoutW(edit, WM_SETTEXT, 0, (LPARAM)value.c_str(), SMTO_ABORTIFHUNG, 300, nullptr);
+    // a janela pode refazer o campo do nome ao trocar de pasta: o de antes já não vale
+    Responde(r.dlg, 10000);
+    if (HWND e2 = NameEdit(r.dlg); e2 && e2 != edit && r.mode != 2) { Log(L"  o campo do nome mudou ao trocar de pasta"); edit = e2; }
+    // Só o nome: confere de novo que a original continua na pasta escolhida (o programa pode trocar a pasta ao mudar o
+    // tipo ou ao recriar o campo). Se saiu, vai o caminho inteiro.
+    if (r.mode == 1 && paths.size() == 1 && value.find(L'\\') == std::wstring::npos) {
+        std::wstring dir = paths[0].substr(0, paths[0].find_last_of(L'\\'));
+        if (dir.size() == 2) dir += L'\\';
+        std::wstring atual = CurrentFolder(r.dlg);
+        if (!SameFolder(atual, dir)) { Log(L"  a original saiu da pasta escolhida ('%ls'): vai o caminho inteiro", atual.c_str()); value = paths[0]; }
+    }
+    bool nomeOk = PoeTexto(r.dlg, edit, value);
+    if (!nomeOk) {  // o campo pode ter sido refeito: procura de novo e tenta mais uma vez
+        Responde(r.dlg, 5000);
+        if (HWND e3 = r.mode != 2 ? NameEdit(r.dlg) : nullptr; e3) edit = e3;
+        nomeOk = PoeTexto(r.dlg, edit, value);
+    }
+    if (!nomeOk) Log(L"  o campo do nome não ficou com o escolhido ('%ls')", Text(edit).c_str());
+    // O programa pode trocar o nome DEPOIS, ao tratar a mudança de pasta ou de tipo (o Illustrator põe de volta
+    // "Sem título-1": issue #35, 23/11/2026). O nome tem que ficar igual em 3 conferências seguidas (~300 ms) antes do OK.
+    if (nomeOk && r.mode != 2) {
+        int iguais = 0, refeitos = 0;
+        for (int i = 0; i < 25 && iguais < 3 && IsWindow(r.dlg); i++) {
+            Sleep(100);
+            Responde(r.dlg, 2000);
+            if (HWND e4 = NameEdit(r.dlg); e4 && e4 != edit) edit = e4;
+            if (Text(edit) == value) { iguais++; continue; }
+            iguais = 0; refeitos++;
+            Log(L"  o programa trocou o nome para '%ls': escrevendo de novo", Text(edit).c_str());
+            PoeTexto(r.dlg, edit, value);
+        }
+        if (refeitos) Log(L"  nome %ls depois de %d troca(s) do programa", iguais >= 3 ? L"firme" : L"ainda instável", refeitos);
+    }
+    if (!IsWindow(r.dlg)) return;
     PostMessageW(r.dlg, WM_COMMAND, IDOK, (LPARAM)GetDlgItem(r.dlg, IDOK));
     // A original (fora da tela) pode abrir uma pergunta depois do OK: "já existe, substituir?" ou um aviso de nome
     // inválido, que nascia fora da tela junto: o programa ficava travado até alguém apertar Esc (Firefox, issue #8,
     // 21/11/2026). Caixas de mensagem (#32770) viram o alerta do Mac no meio da tela (alertas.cpp, que agora não usa
     // mais o lugar da original quando ela está fora da tela); qualquer outra vem para o meio da tela, à frente.
     bool reenviou = false;
-    for (int i = 0; i < 40 && IsWindow(r.dlg); i++) {
+    for (int i = 0; i < 60 && IsWindow(r.dlg); i++) {
         Sleep(50);
         HWND pop = GetWindow(r.dlg, GW_ENABLEDPOPUP);
         if (!pop || pop == r.dlg) {
             // escolher pasta (VS Code "Abrir Pasta", issue #8): com o caminho de uma pasta no campo, o OK da original
             // entra nela em vez de devolvê-la e a janela continuava aberta fora da tela (o programa não fazia nada).
-            // Já dentro da pasta, o campo vazio + OK escolhe a pasta atual.
-            if (r.mode == 2 && !reenviou && i >= 8) {
+            // Já dentro da pasta, o campo vazio + OK escolhe a pasta atual. Só depois de ela estar MESMO na pasta
+            // escolhida: com 400 ms fixos, numa pasta que demora a abrir (OneDrive, rede, PC mais lento) o OK ia antes
+            // e o programa recebia a pasta onde a janela abriu (Illustrator, Figma, Photoshop: issue #15, 22/11/2026).
+            if (r.mode == 2 && !reenviou && i >= 4 && Responde(r.dlg, 5000) && (SameFolder(CurrentFolder(r.dlg), paths[0]) || i >= 50)) {
                 reenviou = true;
-                Log(L"  a original entrou na pasta: confirma a pasta atual");
-                if (edit) SendMessageTimeoutW(edit, WM_SETTEXT, 0, (LPARAM)L"", SMTO_ABORTIFHUNG, 300, nullptr);
+                Log(L"  a original entrou na pasta: confirma a pasta atual (%ls)", SameFolder(CurrentFolder(r.dlg), paths[0]) ? L"a escolhida" : L"não confirmada");
+                if (edit) PoeTexto(r.dlg, edit, L"");
                 PostMessageW(r.dlg, WM_COMMAND, IDOK, (LPARAM)GetDlgItem(r.dlg, IDOK));
             }
             continue;

@@ -360,6 +360,8 @@ void MediaThread() {
                 g_md.has = out.has; g_md.playing = out.playing; g_md.shuffle = out.shuffle; g_md.canShuffle = out.canShuffle;
                 g_md.title = out.title; g_md.artist = out.artist; g_md.aumid = out.aumid;
                 g_md.pos = out.pos; g_md.len = out.len; g_md.start = out.start; g_md.at = out.at;
+                static std::wstring lyricKey;  // a new track: its lyrics (letra.cpp, upstream #342) for the menu bar line
+                if (out.has && out.title + L"\x1f" + out.artist != lyricKey) { lyricKey = out.title + L"\x1f" + out.artist; letra::Pedir(out.title, out.artist, out.len); }
             } else {
                 std::lock_guard<std::mutex> l(g_mmx);
                 g_md.has = g_md.playing = false;
@@ -2325,6 +2327,17 @@ void ilha::Captura(bool copiada) {
 bool ilha::On() { return g_on; }
 void ilha::Refresh() { if (g_wnd && g_shown && !g_running) Paint(); }
 std::wstring ilha::ClockText() { std::wstring d, t; ClockParts(d, t); return d + L"  " + t; }
+
+// upstream (build-62) API: lyrics live in the menu bar (ilha_letra); the island keeps our layout. Brightness HUD and the
+// drag-to-island strip are laptop/island-off features, not drawn here.
+bool ilha::LetraOn() { return shell::Setting(L"ilha_letra", L"0") == L"1"; }
+void ilha::LetraToggle() { shell::SetSetting(L"ilha_letra", LetraOn() ? L"0" : L"1"); if (!LetraOn()) letra::Parar(); }
+std::wstring ilha::LetraTexto() {
+    if (!LetraOn() || !g_m.has || !letra::Tem()) return L"";
+    return letra::Texto(g_m.pos + (g_m.playing ? (anim::Now() - g_m.at) / 1000.0 : 0));
+}
+void ilha::Brilho(int) {}
+void ilha::BotaoMouse(bool, POINT) {}
 
 // microfone/câmera em uso (1 microfone, 2 câmera) para a barra de menus; a 1ª chamada começa a vigiar o registro
 int ilha::Privacidade() { StartPrivacy(); return g_priv; }

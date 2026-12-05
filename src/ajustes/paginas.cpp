@@ -1,6 +1,7 @@
 ﻿// As páginas do Ajustes do Sistema, na ordem e com os nomes do macOS Sequoia (pt-BR). Cada uma
 // mostra e muda o equivalente do Windows; o que não tem como ser feito aqui abre a página do Windows.
 #include "ajustes.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <set>
 #include <mutex>
 #include <thread>
@@ -15,14 +16,29 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include "../comum/simbolos.h"  // símbolos SF da prévia do Liquid Glass (Golden Gate)
+#include "../comum/siri.h"      // Siri com a chave do usuário (issue #39)
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
 
 void AskText(const std::wstring& title, const std::wstring& message, const std::wstring& okLabel, bool password,
-             std::function<void(const std::wstring&)> ok);
+             std::function<void(const std::wstring&)> ok, const std::wstring& prefill = L"");
 
 using namespace aj;
+
+// Issue #346: os nomes embaixo das miniaturas (Estilo de ícones e widgets) passavam um por cima do outro nos idiomas
+// de palavras compridas (vietnamita: "Trong suốt", "Nhuộm màu"). O espaço entre elas cresce com o nome mais largo.
+static float g_estiloPasso = 0;   // passo entre as miniaturas do macOS 26/27, medido no último desenho (o clique usa o mesmo)
+static float g_estiloCelula = 0;  // o mesmo para a versão antiga (Tahoe)
+static float LarguraRotulo(const wchar_t* pt, IDWriteTextFormat* tf) {
+    static IDWriteFactory* dw = [] { IDWriteFactory* f = nullptr; DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&f); return f; }();
+    if (!dw || !tf) return 0;
+    std::wstring s = Tr(pt);
+    IDWriteTextLayout* tl = nullptr;
+    float w = 0;
+    if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, 4000, 100, &tl))) { DWRITE_TEXT_METRICS m{}; tl->GetMetrics(&m); w = m.width; tl->Release(); }
+    return w;
+}
 
 Page Armazenamento();
 
@@ -98,7 +114,7 @@ Row Buttons(std::vector<std::pair<std::wstring, std::function<void()>>> bs) {
             float w = 0;
             IDWriteTextLayout* tl = nullptr;
             IDWriteTextFormat* tf = nullptr;
-            gfx::dw->CreateTextFormat(tahoe::Wac() ? L"Segoe UI Variable Text" : L"SF Pro Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &tf);
+            cjk::Format(gfx::dw, tahoe::Wac() ? L"Segoe UI Variable Text" : L"SF Pro Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 13, L"pt-br", &tf);
             if (tf && SUCCEEDED(gfx::dw->CreateTextLayout(bs[i].first.c_str(), (UINT32)bs[i].first.size(), tf, 400, 30, &tl))) { DWRITE_TEXT_METRICS m{}; tl->GetMetrics(&m); w = m.width; tl->Release(); }
             if (tf) tf->Release();
             w = std::max(w + (tahoe::On() ? 28 : 22), 60.f);
@@ -117,7 +133,7 @@ Row Hero(wchar_t glyph, UINT32 color, const std::wstring& title, const std::wstr
         float cx = (rr.left + rr.right) / 2;
         Tile(c, D2D1::RectF(cx - 24, rr.top + 14, cx + 24, rr.top + 62), glyph, color, SymbolFor(title));
         IDWriteTextFormat* tf = nullptr;
-        gfx::dw->CreateTextFormat(tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15, L"pt-br", &tf);
+        cjk::Format(gfx::dw, tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15, L"pt-br", &tf);
         if (tf) { tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); Text(c, title, D2D1::RectF(rr.left + 10, rr.top + 66, rr.right - 10, rr.top + 86), tf, c.text); tf->Release(); }
         c.note->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         c.note->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -161,7 +177,7 @@ Page Conta() {
             c.dc->FillEllipse(D2D1::Ellipse(m, 40, 40), c.br);
         }
         IDWriteTextFormat* tf = nullptr;
-        gfx::dw->CreateTextFormat(tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"pt-br", &tf);
+        cjk::Format(gfx::dw, tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"pt-br", &tf);
         if (tf) { tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); Text(c, inf.fullName, D2D1::RectF(rr.left, rr.top + 100, rr.right, rr.top + 126), tf, c.text); tf->Release(); }
         c.note->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         Text(c, inf.user + L" · " + inf.computer, D2D1::RectF(rr.left, rr.top + 126, rr.right, rr.top + 144), c.note, c.text2);
@@ -358,12 +374,14 @@ Page Sobre() {
         c.dc->FillRectangle(D2D1::RectF(cx - 8, scr.bottom, cx + 8, scr.bottom + 12), c.br);
         c.dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 24, scr.bottom + 11, cx + 24, scr.bottom + 15), 2, 2), c.br);
         IDWriteTextFormat* tf = nullptr;
-        gfx::dw->CreateTextFormat(tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"pt-br", &tf);
+        cjk::Format(gfx::dw, tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20, L"pt-br", &tf);
         if (tf) { tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); Text(c, model, D2D1::RectF(rr.left, rr.top + 102, rr.right, rr.top + 128), tf, c.text); tf->Release(); }
     };
     p.groups.push_back(Plain(head));
     p.groups.push_back(G({ Value(L"Nome", i.computer), Value(L"Processador", i.cpu), Value(L"Memória", i.ram), Value(L"Gráficos", i.gpu) }));
-    p.groups.push_back(G({ Value(L"Windows", i.windows), Value(L"Compilação", i.build) }, L"Sistema"));
+    // Experimental > "Ocultar menções ao Windows" (issue #159): sem a linha do Windows e da compilação
+    if (Setting(L"ocultar_windows", L"0") != L"1")
+        p.groups.push_back(G({ Value(L"Windows", i.windows), Value(L"Compilação", i.build) }, L"Sistema"));
     auto mode = sys::CurrentResolution();
     p.groups.push_back(G({ Button(L"Tela", L"Ajustes de Telas…", [] { int k = SidebarIndexFor(L"telas"); if (k >= 0) { HWND w = Window(); COPYDATASTRUCT cd{ 0x414A5354, 10, (void*)L"telas" }; SendMessageW(w, WM_COPYDATA, 0, (LPARAM)&cd); } },
                                   Fmt(L"%d × %d", mode.w, mode.h)) }, L"Telas"));
@@ -427,7 +445,8 @@ static void UpdCheck() {
         std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + UpdScript() + L"\" -Verificar -Saida \"" + f + L"\" -Bin \"" + BinDir() + L"\"";
         STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
         if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 45000);
+            // rede parada: encerra o script (antes ele seguia rodando escondido depois de o Ajustes desistir)
+            if (WaitForSingleObject(pi.hProcess, 45000) == WAIT_TIMEOUT) TerminateProcess(pi.hProcess, 1);
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         }
         FILE* fp = nullptr;
@@ -482,7 +501,10 @@ Page Atualizacao() {
     p.groups.push_back(G(rows, L"WacOS"));
     p.groups.push_back(G({ Toggle(L"Avisar quando houver atualização", [] { return Setting(L"avisar_atualizacao", L"1") != L"0"; },
                                   [](bool v) { SetSetting(L"avisar_atualizacao", v ? L"1" : L"0"); },
-                                  L"O WacOS confere o GitHub ao entrar e a cada 6 horas e mostra uma notificação quando sai uma versão nova.") }));
+                                  L"O WacOS confere o GitHub ao entrar e a cada 6 horas e mostra uma notificação quando sai uma versão nova."),
+                           Toggle(L"Instalar atualizações automaticamente", [] { return Setting(L"atualizacao_automatica", L"0") != L"0"; },
+                                  [](bool v) { SetSetting(L"atualizacao_automatica", v ? L"1" : L"0"); },
+                                  L"Quando sai uma versão nova no GitHub, o WacOS baixa e instala sozinho, mantendo seus ajustes. Ele fecha e abre de novo para aplicar.") }));
     if (tem && !u.faltam.empty()) {
         std::vector<Row> ch;
         for (size_t k = 0; k < u.faltam.size() && k < 15; k++) ch.push_back(Note(L"• " + u.faltam[k]));
@@ -561,14 +583,66 @@ static void SetShellAutoStartAsync(bool on) {
 }
 static void SetShellAutoStart(bool on) {
     if (!on) { RunHidden(L"schtasks.exe /Delete /TN WacOS /F"); return; }
+    // texto entre aspas simples do PowerShell: a aspa simples dobra (pasta de um usuário como O'Brien)
+    auto lit = [](std::wstring s) { for (size_t i = 0; (i = s.find(L'\'', i)) != std::wstring::npos; i += 2) s.insert(i, 1, L'\''); return L"'" + s + L"'"; };
     std::wstring exe = BinDir() + L"\\WacOSShell.exe";
     // ao fazer logon, só para este usuário, sem administrador (o schtasks /SC ONLOGON pediria administrador)
-    std::wstring ps = L"$u=\"$env:USERDOMAIN\\$env:USERNAME\"; Register-ScheduledTask -TaskName WacOS -Force "
-                      L"-Action (New-ScheduledTaskAction -Execute '" + exe + L"' -WorkingDirectory '" + BinDir() + L"') "
+    std::wstring ps = L"$u = $env:USERDOMAIN + '\\' + $env:USERNAME; Register-ScheduledTask -TaskName WacOS -Force "
+                      L"-Action (New-ScheduledTaskAction -Execute " + lit(exe) + L" -WorkingDirectory " + lit(BinDir()) + L") "
                       L"-Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) "
                       L"-Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4 -MultipleInstances IgnoreNew) "
                       L"-Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) | Out-Null";
-    RunHidden(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"" + ps + L"\"", 30000);
+    // O comando vai codificado (-EncodedCommand: UTF-16 em base64), sem aspas na linha de comando. Antes ia em
+    // -Command "...", e as aspas duplas de dentro ($u="...") fechavam o argumento no meio: erro de sintaxe, a tarefa
+    // nunca era criada e "Abrir ao entrar no Windows" voltava a desligado sem aviso (PR #17 apontou, 21/11/2026).
+    static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string bytes;
+    for (wchar_t c : ps) { bytes += (char)(c & 0xFF); bytes += (char)((c >> 8) & 0xFF); }
+    std::wstring enc;
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        unsigned v = (unsigned char)bytes[i] << 16 | (i + 1 < bytes.size() ? (unsigned char)bytes[i + 1] << 8 : 0) | (i + 2 < bytes.size() ? (unsigned char)bytes[i + 2] : 0);
+        enc += (wchar_t)B64[(v >> 18) & 63]; enc += (wchar_t)B64[(v >> 12) & 63];
+        enc += i + 1 < bytes.size() ? (wchar_t)B64[(v >> 6) & 63] : L'=';
+        enc += i + 2 < bytes.size() ? (wchar_t)B64[v & 63] : L'=';
+    }
+    RunHidden(L"powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand " + enc, 30000);
+}
+// "Abrir no lugar da área de trabalho do Windows" (issue #39): o WacOSShell vira o shell do Windows deste usuário
+// (HKCU\...\Winlogon, valor Shell). Ele abre logo no login, no lugar em que o Explorador abriria, e o Shell põe o Explorador
+// no fundo sozinho (mesa.cpp, StartExplorer). Desligado, o valor é apagado e vale o do Windows (explorer.exe).
+static const wchar_t* WINLOGON_K = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+static bool ShellDoWindows() {
+    wchar_t b[1024]; DWORD cb = sizeof(b);
+    if (RegGetValueW(HKEY_CURRENT_USER, WINLOGON_K, L"Shell", RRF_RT_REG_SZ, nullptr, b, &cb) != ERROR_SUCCESS) return false;
+    std::wstring v = b; for (auto& c : v) c = (wchar_t)towlower(c);
+    return v.find(L"wacosshell.exe") != std::wstring::npos || v.find(L"sequoiashell.exe") != std::wstring::npos;
+}
+// O valor que já estava lá (outro shell personalizado do usuário) fica guardado em winlogon_shell_antes e volta ao
+// desligar; antes ele era sobrescrito e, ao desligar, apagado. Desligar só mexe no valor quando ele é o do WacOS.
+static void SetShellDoWindows(bool on) {
+    if (!on) {
+        if (!ShellDoWindows()) return;
+        std::wstring antes = Setting(L"winlogon_shell_antes", L"");
+        if (antes.empty()) RegDeleteKeyValueW(HKEY_CURRENT_USER, WINLOGON_K, L"Shell");
+        else RegSetKeyValueW(HKEY_CURRENT_USER, WINLOGON_K, L"Shell", REG_SZ, antes.c_str(), (DWORD)(antes.size() + 1) * 2);
+        SetSetting(L"winlogon_shell_antes", L"");
+        return;
+    }
+    std::wstring exe = BinDir() + L"\\WacOSShell.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    int r = MessageBoxW(GetActiveWindow(),
+        Tr(L"No próximo login, o WacOS abre no lugar da área de trabalho do Windows, antes do Explorador, sem a tela do Windows "
+           L"aparecer antes. O Explorador continua rodando no fundo.\n\nSe algo der errado, aperte Ctrl+Alt+Shift+F11 para voltar ao "
+           L"Explorador, ou desligue esta opção. Desinstalar o WacOS também desfaz isso."),
+        Tr(L"Abrir no lugar da área de trabalho do Windows?"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+    if (r != IDOK) return;
+    if (!ShellDoWindows()) {  // o que estava antes (vazio = o do Windows)
+        wchar_t b[1024] = {}; DWORD cb = sizeof(b);
+        bool tem = RegGetValueW(HKEY_CURRENT_USER, WINLOGON_K, L"Shell", RRF_RT_REG_SZ, nullptr, b, &cb) == ERROR_SUCCESS && b[0];
+        SetSetting(L"winlogon_shell_antes", tem ? std::wstring(b) : std::wstring());
+    }
+    std::wstring v = L"\"" + exe + L"\"";
+    RegSetKeyValueW(HKEY_CURRENT_USER, WINLOGON_K, L"Shell", REG_SZ, v.c_str(), (DWORD)(v.size() + 1) * 2);
 }
 static void TurnShellOff() {
     int r = MessageBoxW(GetActiveWindow(),
@@ -579,6 +653,7 @@ static void TurnShellOff() {
     if (r != IDOK) return;
     SetShellAutoStart(false);
     g_autoStart = 0;
+    SetShellDoWindows(false);  // o próximo login volta a abrir o Explorador
     if (HWND h = FindWindowW(L"ShellMensagens", nullptr)) PostMessageW(h, WM_HOTKEY, 1, 0);  // o mesmo do "sair do Shell"
 }
 
@@ -593,7 +668,7 @@ Page Geral() {
             Tile(c, D2D1::RectF(cx - 25, rr.top + 25, cx + 25, rr.top + 75), 0xE713, C_GRAY, L"gearshape.fill");
             static IDWriteTextFormat* tfBig = nullptr;
             if (!tfBig) { IDWriteFactory* dw = nullptr; DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw);
-                if (dw) { dw->CreateTextFormat(tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22, L"", &tfBig); dw->Release(); }
+                if (dw) { cjk::Format(dw, tahoe::Wac() ? L"Segoe UI Variable Display" : L"SF Pro Display", nullptr, tahoe::Wac() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 22, L"", &tfBig); dw->Release(); }
                 if (tfBig) { tfBig->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); tfBig->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); } }
             if (tfBig) Text(c, L"Geral", D2D1::RectF(rr.left, rr.top + 85, rr.right, rr.top + 113), tfBig, c.text);
             DWRITE_WORD_WRAPPING ww = c.noteCenter->GetWordWrapping();
@@ -840,7 +915,7 @@ Page Aparencia() {
     acc.clickAt = [](D2D1_POINT_2F pt, D2D1_RECT_F rr) {
         float x = rr.right - 10 - 9 * 22 + 8;
         for (int k = 0; k < 9; k++, x += 22)
-            if (std::fabs(pt.x - x) <= 10 && std::fabs(pt.y - (rr.top + 19)) <= 10) { SetSetting(L"destaque", k == 0 ? L"azul" : ACCENTS[k].first); Rebuild(); }
+            if (std::fabs(pt.x - x) <= 10 && std::fabs(pt.y - (rr.top + 19)) <= 10) { SetSetting(L"destaque", ACCENTS[k].first);  /* multicor fica multicor (issue #240); a cor é o azul */ Rebuild(); }
     };
     p.groups.push_back(G({ Toggle(L"Design do WacOS", [] { return Setting(L"wacos_ui", L"1") != L"0"; },
                                   [](bool v) { SetSetting(L"wacos_ui", v ? L"1" : L"0"); Rebuild(); },
@@ -863,7 +938,12 @@ Page Aparencia() {
             std::wstring v = Setting(L"estilo_icones", L"padrao");
             int cur = 0;
             for (int k = 0; k < 4; k++) if (v == ESTILOS[k]) cur = k;
-            float w = 52, h = 44, gap = 14, x = rr.right - 10 - 4 * w - 3 * gap;
+            float w = 52, h = 44, gap = 14;
+            float rot = 0;
+            for (int k = 0; k < 4; k++) rot = std::max(rot, LarguraRotulo(names[k], c.noteCenter));
+            gap = std::max(gap, rot + 6 - w);
+            g_estiloCelula = w + gap;
+            float x = rr.right - 10 - 4 * w - 3 * gap;
             for (int k = 0; k < 4; k++, x += w + gap) {
                 D2D1_RECT_F t = D2D1::RectF(x, rr.top + 12, x + w, rr.top + 12 + h);
                 c.br->SetColor(c.dark ? D2D1::ColorF(0.22f, 0.22f, 0.24f, 1) : D2D1::ColorF(0.88f, 0.89f, 0.92f, 1));
@@ -882,11 +962,11 @@ Page Aparencia() {
                 c.br->SetColor(fg);
                 c.dc->FillEllipse(D2D1::Ellipse({ cx, cy }, 7, 7), c.br);
                 if (k == cur) { c.br->SetColor(c.accent); c.dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(t.left - 3, t.top - 3, t.right + 3, t.bottom + 3), 8, 8), c.br, 2.5f); }
-                Text(c, names[k], D2D1::RectF(t.left - 12, t.bottom + 6, t.right + 12, t.bottom + 24), c.noteCenter, k == cur ? c.text : c.text2);
+                Text(c, names[k], D2D1::RectF(t.left - gap / 2, t.bottom + 6, t.right + gap / 2, t.bottom + 24), c.noteCenter, k == cur ? c.text : c.text2);
             }
         };
         icons.clickAt = [](D2D1_POINT_2F pt, D2D1_RECT_F rr) {
-            float w = 52, gap = 14, x = rr.right - 10 - 4 * w - 3 * gap;
+            float w = 52, gap = std::max(14.f, g_estiloCelula - w), x = rr.right - 10 - 4 * w - 3 * gap;
             for (int k = 0; k < 4; k++, x += w + gap)
                 if (pt.x >= x - 5 && pt.x <= x + w + 5) { SetSetting(L"estilo_icones", ESTILOS[k]); Rebuild(); }
         };
@@ -1040,7 +1120,16 @@ Page AparenciaGolden() {
     const bool liquidOn = Setting(L"liquid_glass", L"0") == L"1", goldenOn = liquidOn && Setting(L"golden_gate", L"0") == L"1";
     Row prev; prev.kind = Kind::Custom; prev.height = 196;
     prev.enabled = !reduce;
-    prev.draw = [](Ctx& c, D2D1_RECT_F rr) {
+    // issue #33 ("no Tahoe ou no Golden Gate, rolar a Aparência enlouquece"): a foto era procurada A CADA QUADRO, e
+    // onde a foto do Golden Gate não existe (no PC de quem baixou) isso perguntava o papel de parede ao Explorador por
+    // COM, entre processos, a cada quadro da rolagem. Agora é lido uma vez, ao montar a página.
+    std::wstring photo;
+    {
+        wchar_t prof[MAX_PATH];
+        if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) photo = std::wstring(prof) + L"\\Pictures\\Wallpapers macOS\\macOS 27\\macos-27-golden-4096x2160-27635.jpg";
+        if (photo.empty() || GetFileAttributesW(photo.c_str()) == INVALID_FILE_ATTRIBUTES) photo = sys::Wallpaper();
+    }
+    prev.draw = [photo](Ctx& c, D2D1_RECT_F rr) {
         Text(c, L"Liquid Glass", D2D1::RectF(rr.left + 10, rr.top + 9.5f, rr.left + 160, rr.top + 29.5f), c.body, c.text);
         float w = 267.5f, h = 179.5f;
         D2D1_RECT_F t = D2D1::RectF(rr.right - 10 - w, rr.top + 11, rr.right - 10, rr.top + 11 + h);
@@ -1050,10 +1139,6 @@ Page AparenciaGolden() {
         c.br->SetColor(D2D1::ColorF(0.45f, 0.62f, 0.80f, 1));
         c.dc->FillRectangle(t, c.br);
         D2D1_RECT_F card = D2D1::RectF(t.left, t.bottom - 34.5f, t.right, t.bottom);
-        std::wstring photo;
-        wchar_t prof[MAX_PATH];
-        if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) photo = std::wstring(prof) + L"\\Pictures\\Wallpapers macOS\\macOS 27\\macos-27-golden-4096x2160-27635.jpg";
-        if (photo.empty() || GetFileAttributesW(photo.c_str()) == INVALID_FILE_ATTRIBUTES) photo = sys::Wallpaper();
         if (ID2D1Bitmap* b = BitmapFromFile(photo, 640)) {  // a foto ocupa o que fica acima do cartão
             auto s2 = b->GetSize();
             float ph = card.top - t.top, k = std::max(w / s2.width, ph / s2.height);
@@ -1154,7 +1239,7 @@ Page AparenciaGolden() {
     color.clickAt = [](D2D1_POINT_2F pt, D2D1_RECT_F rr) {
         for (int k = 0; k < 10; k++) {
             float x = rr.right - 21.75f - (9 - k) * 36.f;
-            if (std::fabs(pt.x - x) <= 15 && std::fabs(pt.y - (rr.top + 21.25f)) <= 15) { SetSetting(L"destaque", k == 0 ? L"azul" : GG_KEYS[k]); Rebuild(); }
+            if (std::fabs(pt.x - x) <= 15 && std::fabs(pt.y - (rr.top + 21.25f)) <= 15) { SetSetting(L"destaque", GG_KEYS[k]);  /* multicor fica multicor (issue #240) */ Rebuild(); }
         }
     };
     Row hl = Popup(L"Cor do realce do texto", { L"Automática", L"Azul", L"Roxo", L"Rosa", L"Vermelho", L"Laranja", L"Amarelo", L"Verde", L"Grafite" },
@@ -1174,7 +1259,14 @@ Page AparenciaGolden() {
         std::wstring v = Setting(L"estilo_icones", L"padrao");
         int cur = 0;
         for (int k = 0; k < 4; k++) if (v == ESTILOS[k]) cur = k;
-        const float s = 29.5f, pitch = 51.5f;
+        const float s = 29.5f;
+        float pitch = 51.5f;
+        {
+            float rot = 0;
+            for (int k = 0; k < 4; k++) rot = std::max(rot, LarguraRotulo(names[k], k == cur && c.noteBoldCenter ? c.noteBoldCenter : c.noteCenter));
+            pitch = std::max(pitch, rot + 6);
+            g_estiloPasso = pitch;
+        }
         for (int k = 0; k < 4; k++) {
             float x = rr.right - 13 - s - (3 - k) * pitch;
             D2D1_RECT_F t = D2D1::RectF(x, rr.top + 13, x + s, rr.top + 13 + s);  // medido: 13 do alto da linha
@@ -1198,7 +1290,7 @@ Page AparenciaGolden() {
             c.dc->FillEllipse(D2D1::Ellipse({ cx + 1, cy }, 5.5f, 5.5f), c.br);
             c.dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 9, cy + 1.5f, cx + 9, cy + 7.5f), 3, 3), c.br);
             if (k == cur) { c.br->SetColor(c.accent); c.dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(t.left - 2.5f, t.top - 2.5f, t.right + 2.5f, t.bottom + 2.5f), 9, 9), c.br, 3); }
-            Text(c, names[k], D2D1::RectF(t.left - 22, rr.top + 46, t.right + 22, rr.top + 62), k == cur && c.noteBoldCenter ? c.noteBoldCenter : c.noteCenter, k == cur ? c.text : c.text2);
+            Text(c, names[k], D2D1::RectF((t.left + t.right) / 2 - pitch / 2, rr.top + 46, (t.left + t.right) / 2 + pitch / 2, rr.top + 62), k == cur && c.noteBoldCenter ? c.noteBoldCenter : c.noteCenter, k == cur ? c.text : c.text2);
         }
         if (cur == 1) {  // medido: bolinhas a 123,5 e 52,5 da borda, textos a 13 delas, centro a 85,5 do alto
             bool autoOn = Setting(L"estilo_escuro_auto", L"0") == L"1";
@@ -1219,7 +1311,7 @@ Page AparenciaGolden() {
         }
     };
     icons.clickAt = [](D2D1_POINT_2F pt, D2D1_RECT_F rr) {
-        const float s = 29.5f, pitch = 51.5f;
+        const float s = 29.5f, pitch = std::max(51.5f, g_estiloPasso);
         for (int k = 0; k < 4; k++) {
             float x = rr.right - 13 - s - (3 - k) * pitch;
             if (pt.x >= x - 10 && pt.x <= x + s + 10 && pt.y >= rr.top + 8 && pt.y <= rr.top + 64) { SetSetting(L"estilo_icones", ESTILOS[k]); Rebuild(); }
@@ -1301,6 +1393,18 @@ Page TransparenciaEfeitos() {
     auto on = [](const wchar_t* k, const wchar_t* d) { return Setting(k, d) == L"1"; };
     auto num = [](const wchar_t* k, const wchar_t* d) { return (float)_wtof(Setting(k, d).c_str()); };
     bool liquid = on(L"liquid_glass", L"0"), reduce = on(L"reduzir_transparencia", L"0");
+    // modo leve ligado (a mesma conta do src/shell/leve.cpp): o Shell não liga o vidro real e o vidro fica fosco
+    // mesmo com o botão ligado (issue #31: parecia quebrado, "Reiniciar o Liquid Glass" não fazia nada)
+    bool leveOn = [] {
+        auto m = Setting(L"modo_leve", L"auto");
+        if (m == L"1") return true;
+        if (m == L"0") return false;
+        MEMORYSTATUSEX ms{ sizeof(ms) }; GlobalMemoryStatusEx(&ms);
+        SYSTEM_INFO si{}; GetNativeSystemInfo(&si);
+        SYSTEM_POWER_STATUS ps{};
+        bool bat = GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0;
+        return bat || ms.ullTotalPhys / (1024.0 * 1024 * 1024) <= 10.0 || si.dwNumberOfProcessors <= 4;
+    }();
 
     // material: três miniaturas (papel de parede com um Dock de vidro em cima)
     Row mat; mat.kind = Kind::Custom; mat.height = 112;
@@ -1376,7 +1480,7 @@ Page TransparenciaEfeitos() {
     Row real = Toggle(L"Vidro real (refração)", [] { return Setting(L"vidro_real", L"1") == L"1"; },
                       [](bool v) { SetSetting(L"vidro_real", v ? L"1" : L"0"); Rebuild(); },
                       L"O fundo aparece através do vidro e dobra nas bordas, com o brilho da luz na borda, como no Tahoe. Desligado, o vidro fica fosco.");
-    real.enabled = liquid && !reduce;
+    real.enabled = liquid && !reduce && !leveOn;
     Row refr = Slider(L"Refração nas bordas", 0, 1, [num] { return num(L"liquid_refracao", L"0.6"); },
                       [](float v) { wchar_t b[16]; swprintf_s(b, L"%.2f", v); SetSetting(L"liquid_refracao", b); }, L"Nenhum", L"Forte");
     refr.enabled = liquid && !reduce;
@@ -1389,7 +1493,38 @@ Page TransparenciaEfeitos() {
         if (sh) PostMessageW(sh, msg, 0, 0);
     });
     redo.enabled = liquid && !reduce;
-    p.groups.push_back(G({ mat, lg, real, refr, redo }, L"Vidro", L"Vale para o Dock, a barra de menus, os menus, a Central de Controle, o Spotlight e os painéis do Shell."));
+    // issues #138 e #140: "Efeitos de transparência" do Windows desligado deixa o desfoque do Windows sólido, e com ele o
+    // vidro fosco do WacOS (Dock, barra, notificações, segundo monitor). Diz isso aqui e liga com um clique.
+    {
+        DWORD v = 1, n = sizeof(v);
+        bool semTransp = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                      L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS && v == 0;
+        if (semTransp && !reduce) {
+            Row liga = Button(L"\"Efeitos de transparência\" está desligado nas Configurações do Windows (Personalização > Cores). Com ele desligado, o vidro fosco fica sólido.",
+                              L"Ligar", [] {
+                DWORD um = 1;
+                RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                L"EnableTransparency", REG_DWORD, &um, sizeof(um));
+                DWORD_PTR r = 0;
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 500, &r);
+                Rebuild();
+            });
+            p.groups.push_back(G({ liga }, L"Transparência do Windows"));
+        }
+        // issue #174: a Economia de energia do Windows também desliga o desfoque do Windows (sem mexer no ajuste acima)
+        SYSTEM_POWER_STATUS ps{};
+        if (!semTransp && !reduce && GetSystemPowerStatus(&ps) && ps.SystemStatusFlag == 1)
+            p.groups.push_back(G({ Note(L"A Economia de energia do Windows está ligada e desliga a transparência do Windows: o vidro fosco fica sólido até ela desligar (Configurações do Windows > Sistema > Energia e bateria).") },
+                                 L"Transparência do Windows"));
+    }
+    if (liquid && !reduce && leveOn)
+        p.groups.push_back(G({ mat, lg, real, Note(L"O Modo leve está ligado e deixa o vidro fosco. Para usar o vidro real, mude o Modo leve para Desligado, em Desempenho, mais abaixo."), refr, redo },
+                             L"Vidro", L"Vale para o Dock, a barra de menus, os menus, a Central de Controle, o Spotlight e os painéis do Shell."));
+    else if (reduce)  // issue #140: as opções de vidro ficam cinza; aqui diz por quê
+        p.groups.push_back(G({ mat, lg, Note(L"\"Reduzir transparência\" está ligado, mais abaixo: ele deixa o vidro quase opaco e trava o Liquid Glass e o vidro real. Desligue para mudar estas opções."), real, refr, redo },
+                             L"Vidro", L"Vale para o Dock, a barra de menus, os menus, a Central de Controle, o Spotlight e os painéis do Shell."));
+    else
+        p.groups.push_back(G({ mat, lg, real, refr, redo }, L"Vidro", L"Vale para o Dock, a barra de menus, os menus, a Central de Controle, o Spotlight e os painéis do Shell."));
 
     Row red = Toggle(L"Reduzir transparência", [] { return Setting(L"reduzir_transparencia", L"0") == L"1"; },
                      [](bool v) { SetSetting(L"reduzir_transparencia", v ? L"1" : L"0"); Rebuild(); },
@@ -1402,6 +1537,16 @@ Page TransparenciaEfeitos() {
                      [](bool v) { SetSetting(L"barra_fundo", v ? L"1" : L"0"); },
                      L"Desligado, a barra fica sem fundo, só com o papel de parede atrás (como no Tahoe).");
     bar.enabled = !reduce && !liquid;  // no Tahoe a barra nunca tem fundo, como no macOS 26
+    // no Tahoe: a barra pode ter o vidro do Dock (barra_vidro; o Shell confere a cada segundo)
+    Row barGlass = Toggle(L"Barra de menus de vidro (Liquid Glass)", [] { return Setting(L"barra_vidro", L"0") == L"1"; },
+                          [](bool v) { SetSetting(L"barra_vidro", v ? L"1" : L"0"); },
+                          L"O vidro do Dock atrás da barra de menus: as letras ficam legíveis em qualquer papel de parede.");
+    barGlass.enabled = !reduce && liquid;
+    // menus (de contexto, da barra de menus e os do Windows) com o vidro do Dock em vez do vidro tingido (menu_vidro)
+    Row menuGlass = Toggle(L"Menus de vidro (Liquid Glass)", [] { return Setting(L"menu_vidro", L"0") == L"1"; },
+                           [](bool v) { SetSetting(L"menu_vidro", v ? L"1" : L"0"); },
+                           L"Os menus (clique direito, barra de menus e Dock) ficam com o vidro claro do Dock, com refração na borda.");
+    menuGlass.enabled = !reduce && liquid;
     // macOS 26: "Permitir tingir janelas com o papel de parede" (a barra lateral dos apps pega a cor dele)
     Row wtint = Toggle(L"Permitir tingir janelas com o papel de parede", [] { return Setting(L"tingir_janelas", L"1") != L"0"; },
                        [](bool v) { SetSetting(L"tingir_janelas", v ? L"1" : L"0"); },
@@ -1413,19 +1558,146 @@ Page TransparenciaEfeitos() {
     Row maxf = Slider(L"Intensidade do desfoque da barra", 0, 100, [] { return NumSetting(L"barra_desfoque_forca", 45); }, SetNum(L"barra_desfoque_forca"), L"Leve", L"Forte");
     maxf.hasDef = true; maxf.def = 45;
     maxf.enabled = Setting(L"barra_desfoque_max", L"1") != L"0";
-    p.groups.push_back(G({ red, tint, bar, wtint, maxb, maxf }, L"Transparência"));
+    p.groups.push_back(G({ red, tint, bar, barGlass, menuGlass, wtint, maxb, maxf }, L"Transparência"));
 
     Row genie = Toggle(L"Efeito gênio ao minimizar", [] { return Setting(L"genio", L"1") == L"1"; },
                        [](bool v) { SetSetting(L"genio", v ? L"1" : L"0"); });
     Row anim = Toggle(L"Animar aplicativos ao abrir", [] { return Setting(L"animar_abertura", L"1") == L"1"; },
                       [](bool v) { SetSetting(L"animar_abertura", v ? L"1" : L"0"); });
     p.groups.push_back(G({ genie, anim }, L"Efeitos"));
+
+    // Modo leve (src/shell/leve.cpp): PC fraco ou notebook na bateria
+    Row leve = Popup(L"Modo leve", { L"Automático", L"Ligado", L"Desligado" },
+                     [] { auto v = Setting(L"modo_leve", L"auto"); return v == L"1" ? 1 : v == L"0" ? 2 : 0; },
+                     [](int i) { SetSetting(L"modo_leve", i == 1 ? L"1" : i == 2 ? L"0" : L"auto"); Rebuild(); });
+    p.groups.push_back(G({ leve, Note(L"Menos vidro e animações a 60 quadros por segundo, para PCs com vídeo integrado ou pouca memória. "
+                                      L"No Automático, liga na bateria e em PCs com até 8 GB de memória ou 4 núcleos.") }, L"Desempenho"));
     return p;
 }
 
 // ================= Apple Intelligence e Siri → Copilot e Fala
+// Siri com a chave do próprio usuário (issue #39): src/comum/siri.h. O Ajustes não tem campo de texto, então a chave e um
+// modelo fora da lista entram pela área de transferência (copiar no site do provedor, "Colar").
+static std::wstring TextoCopiado() {
+    std::wstring t;
+    if (!OpenClipboard(nullptr)) return t;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) { if (auto* p = (const wchar_t*)GlobalLock(h)) { t = p; GlobalUnlock(h); } }
+    CloseClipboard();
+    while (!t.empty() && iswspace(t.back())) t.pop_back();
+    size_t i = 0; while (i < t.size() && iswspace(t[i])) i++;
+    return t.substr(i);
+}
+// a lista de modelos do serviço (siri::ListaModelos) numa thread: guarda em siri_modelos_<n> e, se o modelo escolhido não está
+// nela (saiu do ar), troca pelo preferido da lista
+static std::atomic<int> g_siriBuscando{ 0 };
+static std::wstring g_siriErro;
+static void SiriBuscaModelos(int prov) {
+    if (g_siriBuscando.exchange(prov)) return;
+    Rebuild();
+    std::thread([prov] {
+        std::wstring erro;
+        auto l = siri::ListaModelos(prov, erro);
+        // o resultado vale na thread da interface: Setting/SetSetting e o g_siriErro (lido ao desenhar a página) não são
+        // para duas threads ao mesmo tempo
+        aj::NaInterface([prov, l, erro] {
+            if (!l.empty()) {
+                std::wstring junta; for (auto& m : l) junta += (junta.empty() ? L"" : L"|") + m;
+                SetSetting((L"siri_modelos_" + std::to_wstring(prov)).c_str(), junta);
+                std::wstring atual = Setting(L"siri_modelo", L"");
+                if (_wtoi(Setting(L"siri_provedor", L"0").c_str()) == prov && std::find(l.begin(), l.end(), atual) == l.end()) SetSetting(L"siri_modelo", l[0]);
+                g_siriErro.clear();
+            } else g_siriErro = Tr(erro);  // "sem chave" / "sem conexão" (siri.h) no idioma do WacOS
+            g_siriBuscando = 0;
+            aj::Rebuild();
+        });
+    }).detach();
+}
 Page Inteligencia() {
     Page p;
+    p.groups.push_back(Plain(Hero(0xE720, C_PURPLE, L"Siri", L"Pergunte pelo Spotlight: digite a pergunta e escolha \"Perguntar à Siri\". A Siri usa um serviço de IA com a sua própria chave, um modelo no próprio PC ou um app de IA que já está instalado.")));
+    const auto& provs = siri::Provedores();
+    int prov = std::clamp(_wtoi(Setting(L"siri_provedor", L"0").c_str()), 0, (int)provs.size() - 1);
+    std::vector<std::wstring> nomes;
+    for (auto& pv : provs) nomes.push_back(pv.nome);
+    Row rp = Popup(L"Serviço", nomes, [prov] { return prov; }, [](int i) {
+        SetSetting(L"siri_provedor", std::to_wstring(i));
+        const auto& v = siri::Provedores();
+        if (i <= 0 || i >= (int)v.size()) { Rebuild(); return; }
+        // o modelo: o primeiro da última lista que o serviço deu, ou a sugestão
+        std::wstring lista = Setting((L"siri_modelos_" + std::to_wstring(i)).c_str(), L"");
+        std::wstring primeiro = lista.substr(0, lista.find(L'|'));
+        SetSetting(L"siri_modelo", !primeiro.empty() ? primeiro : !v[i].modelos.empty() ? std::wstring(v[i].modelos[0]) : L"");
+        // sem chave a pedir (local) ou com a chave já colada: busca a lista atual
+        if (*v[i].caminhoModelos && (!v[i].precisaChave || !siri::LeChave(i).empty())) SiriBuscaModelos(i);
+        Rebuild();
+    });
+    std::vector<Row> rows{ rp };
+    std::wstring nota;
+    if (prov > 0) {
+        const auto& pv = provs[prov];
+        if (pv.fmt == siri::F_CLI) {
+            nota = std::wstring(Tr(L"Usa o app instalado neste PC, com a conta que já está entrada nele (sem chave aqui). As respostas demoram um pouco mais.")) + L" " + pv.site;
+        } else {
+            // a lista do serviço (a última que veio) ou as sugestões
+            std::vector<std::wstring> ms;
+            std::wstring lista = Setting((L"siri_modelos_" + std::to_wstring(prov)).c_str(), L"");
+            for (size_t a = 0; a < lista.size();) {
+                size_t b = lista.find(L'|', a); if (b == std::wstring::npos) b = lista.size();
+                if (b > a) ms.push_back(lista.substr(a, b - a));
+                a = b + 1;
+            }
+            if (ms.empty()) for (auto m : pv.modelos) ms.push_back(m);
+            if (ms.size() > 60) ms.resize(60);  // o OpenRouter tem centenas: os 60 primeiros (o preferido vem antes)
+            std::wstring atual = Setting(L"siri_modelo", ms.empty() ? L"" : ms[0].c_str());
+            if (!atual.empty() && std::find(ms.begin(), ms.end(), atual) == ms.end()) ms.insert(ms.begin(), atual);
+            if (!ms.empty()) {
+                int sel = (int)(std::find(ms.begin(), ms.end(), atual) - ms.begin());
+                rows.push_back(Popup(L"Modelo", ms, [sel] { return sel; }, [ms](int i) { if (i >= 0 && i < (int)ms.size()) SetSetting(L"siri_modelo", ms[i]); Rebuild(); }));
+            }
+            std::wstring det = g_siriBuscando ? Tr(L"Buscando os modelos…")
+                             : !g_siriErro.empty() ? std::wstring(Tr(L"Não deu para buscar:")) + L" " + g_siriErro
+                             : Tr(L"Busca no serviço os modelos que a sua conta pode usar agora.");
+            rows.push_back(Button(L"Lista de modelos", L"Atualizar", [prov] { SiriBuscaModelos(prov); }, det));
+            if (pv.fmt == siri::F_GEMINI)  // issue #42: respostas com a pesquisa do Google (o Gemini deixa pela própria API)
+                rows.push_back(Toggle(L"Pesquisar na web", [] { return Setting(L"siri_web", L"1") != L"0"; }, [](bool v) { SetSetting(L"siri_web", v ? L"1" : L"0"); },
+                                      L"Para notícias, clima e o que aconteceu hoje, o Gemini pesquisa no Google antes de responder."));
+            rows.push_back(Button(L"Usar outro modelo", L"Colar nome", [] {
+                std::wstring t = TextoCopiado();
+                if (!t.empty() && t.size() < 120 && t.find_first_of(L" \r\n\t\"") == std::wstring::npos) SetSetting(L"siri_modelo", t);
+                Rebuild();
+            }, L"Copie o nome do modelo no site do serviço e cole aqui."));
+            if (pv.precisaChave) {
+                std::wstring k = siri::LeChave(prov);
+                rows.push_back(Button(L"Chave da API", L"Colar chave", [prov] {
+                    std::wstring t = TextoCopiado();
+                    if (!t.empty() && t.size() < 400 && t.find_first_of(L" \r\n\t") == std::wstring::npos && siri::GravaChave(prov, t)) SiriBuscaModelos(prov);
+                    Rebuild();
+                }, k.empty() ? Tr(L"Nenhuma chave. Copie a chave e clique em Colar chave.") : siri::ChaveMascarada(k)));
+                if (!k.empty()) rows.push_back(Button(L"Apagar a chave deste PC", L"Apagar", [prov] { siri::GravaChave(prov, L""); Rebuild(); }));
+                nota = std::wstring(Tr(L"Pegue a chave no site do serviço e use \"Colar chave\". A chave fica cifrada nesta conta do Windows, e as perguntas vão direto do PC para o serviço.")) + L" " + pv.site;
+            } else nota = std::wstring(Tr(L"Roda no próprio PC: as perguntas não saem dele. Abra o app antes de perguntar.")) + L" " + pv.site;
+        }
+    }
+    p.groups.push_back(G(rows, L"Siri", nota));
+    {   // issue #38: instruções personalizadas (o que a Siri sabe sobre você e como responder), num .txt editável
+        std::wstring ins = siri::Instrucoes();
+        std::wstring det = ins.empty() ? std::wstring(Tr(L"Nenhuma. Escreva o que a Siri deve saber sobre você e como ela deve responder."))
+                                       : (ins.size() > 90 ? ins.substr(0, 90) + L"…" : ins);
+        for (auto& c : det) if (c == L'\r' || c == L'\n') c = L' ';
+        p.groups.push_back(G({ Button(L"Instruções personalizadas", L"Editar…", [] {
+            std::wstring f = siri::ArquivoInstrucoes();
+            if (f.empty()) return;
+            if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                FILE* fp = nullptr;
+                if (!_wfopen_s(&fp, f.c_str(), L"w, ccs=UTF-8") && fp) {
+                    fwprintf(fp, L"%ls\n%ls\n\n", Tr(L"# Instruções personalizadas da Siri: escreva abaixo o que ela deve saber sobre você e como deve responder."),
+                             Tr(L"# Linhas que começam com # são ignoradas. Salve o arquivo; vale já na próxima pergunta."));
+                    fclose(fp);
+                }
+            }
+            ShellExecuteW(nullptr, L"open", f.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }, det) }, L"", Tr(L"Vão junto com cada pergunta, em qualquer serviço (inclusive os modelos no PC).")));
+    }
     p.groups.push_back(Plain(Hero(0xE720, C_PURPLE, L"Assistente e Fala", L"No Windows, o assistente é o Copilot e o reconhecimento de fala fica nos ajustes de Fala.")));
     p.groups.push_back(G({ Uri(L"Copilot", L"ms-copilot:", 0xE99A, C_PURPLE), Uri(L"Fala", L"ms-settings:speech", 0xE720, C_GRAY) }));
     return p;
@@ -1446,17 +1718,58 @@ Page CentralControle() {
     auto som = showHide(L"barra_som", L"0"), bt = showHide(L"barra_bluetooth", L"0");
     Row so = Popup(L"Som", { L"Mostrar na Barra de Menus", L"Não Mostrar na Barra de Menus" }, som.first, som.second); so.icon = 0xE767; so.iconColor = C_PURPLE;
     Row b = Popup(L"Bluetooth", { L"Mostrar na Barra de Menus", L"Não Mostrar na Barra de Menus" }, bt.first, bt.second); b.icon = 0xE702; b.iconColor = C_BLUE;
-    p.groups.push_back(G({ w, b, so, s }, L"Módulos da Central de Controle", L"Estes módulos ficam na Central de Controle. Você pode escolher quando eles também aparecem na barra de menus."));
+    // a Siri no canto da barra (aparece com um serviço escolhido em Apple Intelligence e Siri)
+    auto siriB = showHide(L"barra_siri", L"1");
+    Row si = Popup(L"Siri", { L"Mostrar na Barra de Menus", L"Não Mostrar na Barra de Menus" }, siriB.first, siriB.second); si.icon = 0xE720; si.iconColor = C_PURPLE;
+    p.groups.push_back(G({ w, b, so, s, si }, L"Módulos da Central de Controle", L"Estes módulos ficam na Central de Controle. Você pode escolher quando eles também aparecem na barra de menus."));
     // ícones da bandeja: guardados (lista no botão direito da Central de Controle, como o Mac sem setinha),
     // na setinha » ou todos na barra
     Row tray = Popup(L"Ícones dos aplicativos", { L"Guardados (botão direito na Central de Controle)", L"Agrupados no menu »", L"Sempre na barra de menus" },
                      [] { return Setting(L"barra_icones_todos", L"0") == L"1" ? 2 : Setting(L"barra_seta", L"0") == L"1" ? 1 : 0; },
                      [](int i) { SetSetting(L"barra_icones_todos", i == 2 ? L"1" : L"0"); SetSetting(L"barra_seta", i == 1 ? L"1" : L"0"); });
     tray.icon = 0xE71D; tray.iconColor = C_GRAY;
-    p.groups.push_back(G({ tray }, L"Barra de Menus", L"Ícones que os aplicativos põem na área de notificação do Windows."));
+    Row trayStyle = Popup(L"Estilo dos ícones da barra de menus", { L"Original", L"Minimal" },
+                          [] { return Setting(L"barra_icone_estilo", L"minimal") == L"original" ? 0 : 1; },
+                          [](int i) { SetSetting(L"barra_icone_estilo", i == 0 ? L"original" : L"minimal"); });
+    trayStyle.icon = 0xE790; trayStyle.iconColor = C_GRAY;
+    Row trayGray = Toggle(L"Filtro em tons de cinza para ícones originais", [] { return Setting(L"barra_icone_cinza", L"1") != L"0"; },
+                          [](bool v) { SetSetting(L"barra_icone_cinza", v ? L"1" : L"0"); },
+                          L"Aplica um filtro monocromático aos ícones originais na barra de menus. O estilo Minimal usa ícones macOS integrados apenas para aplicativos compatíveis.");
+    trayGray.icon = 0xE771; trayGray.iconColor = C_GRAY;
+    // o vidro da barra também aqui, à vista (antes só em Aparência > Transparência e Efeitos); o mesmo barra_vidro
+    Row barGlass = Toggle(L"Barra de menus de vidro (Liquid Glass)", [] { return Setting(L"barra_vidro", L"0") == L"1"; },
+                          [](bool v) { SetSetting(L"barra_vidro", v ? L"1" : L"0"); },
+                          L"O vidro do Dock atrás da barra de menus: as letras ficam legíveis em qualquer papel de parede.");
+    barGlass.icon = 0xE790; barGlass.iconColor = C_BLUE;
+    barGlass.enabled = Setting(L"liquid_glass", L"0") == L"1" && Setting(L"reduzir_transparencia", L"0") != L"1" && Setting(L"leopard", L"0") != L"1";
+    p.groups.push_back(G({ tray, trayStyle, trayGray, barGlass }, L"Barra de Menus", L"Ícones que os aplicativos põem na área de notificação do Windows."));
+    // issue #44: uso do sistema na barra (como o Stats e o iStat Menus no Mac)
+    auto uso = [](const wchar_t* rotulo, const wchar_t* chave, wchar_t icone) {
+        std::wstring k = chave;
+        Row r = Toggle(rotulo, [k] { return Setting(k.c_str(), L"0") == L"1"; }, [k](bool v) { SetSetting(k.c_str(), v ? L"1" : L"0"); });
+        r.icon = icone; r.iconColor = C_GRAY;
+        return r;
+    };
+    p.groups.push_back(G({ uso(L"CPU", L"barra_cpu", 0xE950), uso(L"GPU", L"barra_gpu", 0xE7F4), uso(L"Memória", L"barra_memoria", 0xE964),
+                           uso(L"Disco", L"barra_disco", 0xEDA2) },
+                         L"Uso do Sistema", L"Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
     Row clock = Popup(L"Relógio", { L"Dia, data e hora", L"Só a hora" }, [] { return Setting(L"relogio_curto", L"0") == L"1" ? 1 : 0; },
                       [](int i) { SetSetting(L"relogio_curto", i == 1 ? L"1" : L"0"); });
     clock.icon = 0xE787; clock.iconColor = C_GRAY;
+    // issue #43: 24 horas ou 12 horas (AM/PM); Automático segue o formato de hora do Windows
+    Row formato = Popup(L"Formato da hora", { L"Automático", L"24 horas", L"12 horas (AM/PM)" },
+                        [] { auto v = Setting(L"relogio_formato", L"auto"); return v == L"24" ? 1 : v == L"12" ? 2 : 0; },
+                        [](int i) { SetSetting(L"relogio_formato", i == 1 ? L"24" : i == 2 ? L"12" : L"auto"); });
+    formato.icon = 0xE916; formato.iconColor = C_GRAY;
+    // issues #247 e #264: Celsius ou Fahrenheit (widgets, app Tempo); Automático segue a região do Windows
+    Row temp = Popup(L"Temperatura", { L"Automático", L"Celsius (°C)", L"Fahrenheit (°F)" },
+                     [] { auto v = Setting(L"temperatura", L"auto"); return v == L"c" ? 1 : v == L"f" ? 2 : 0; },
+                     [](int i) { SetSetting(L"temperatura", i == 1 ? L"c" : i == 2 ? L"f" : L"auto"); });
+    temp.icon = 0xE9CA; temp.iconColor = C_GRAY;
+    // issue #38: os segundos no relógio da barra
+    Row segundos = Toggle(L"Mostrar os segundos", [] { return Setting(L"relogio_segundos", L"0") == L"1"; },
+                          [](bool v) { SetSetting(L"relogio_segundos", v ? L"1" : L"0"); });
+    segundos.icon = 0xE916; segundos.iconColor = C_GRAY;
     // Reddit (dougnite, 20/11/2026): sem barra nos monitores secundários (o topo deles volta para as janelas)
     Row todos = Toggle(L"Mostrar a barra de menus em todos os monitores", [] { return Setting(L"barra_todos_monitores", L"1") != L"0"; },
                        [](bool v) { SetSetting(L"barra_todos_monitores", v ? L"1" : L"0"); },
@@ -1467,9 +1780,40 @@ Page CentralControle() {
                       [](bool v) { SetSetting(L"barra_privacidade", v ? L"1" : L"0"); },
                       L"Uma bolinha laranja (microfone) ou verde (câmera) aparece ao lado da data enquanto um app usa um deles.");
     priv.icon = 0xE720; priv.iconColor = C_ORANGE;
-    p.groups.push_back(G({ clock, todos, priv }));
+    // issue #29: sem barra em cima, junto do Dock
+    Row baixo = Toggle(L"Barra de menus embaixo, junto do Dock", [] { return Setting(L"barra_embaixo", L"0") == L"1"; },
+                       [](bool v) { SetSetting(L"barra_embaixo", v ? L"1" : L"0"); },
+                       L"Os menus ficam à esquerda do Dock e os ícones e o relógio à direita. Precisa do Dock embaixo, no monitor principal; não vale no tema Leopard.");
+    baixo.icon = 0xE90E; baixo.iconColor = C_GRAY;
+    // issue #40: como no Mac, a barra some e as janelas usam o topo da tela; aparece com o ponteiro no topo
+    Row ocultar = Toggle(L"Ocultar e mostrar a barra de menus automaticamente", [] { return Setting(L"barra_ocultar", L"0") == L"1"; },
+                         [](bool v) { SetSetting(L"barra_ocultar", v ? L"1" : L"0"); },
+                         L"As janelas usam a tela inteira. Leve o ponteiro até o topo da tela para a barra aparecer.");
+    ocultar.icon = 0xE8A7; ocultar.iconColor = C_GRAY;
+    // issue #179: tira a barra de menus de vez (para usar outra, como a YASB); volta desligando aqui
+    Row desligar = Toggle(L"Desligar a barra de menus", [] { return Setting(L"barra_desligada", L"0") == L"1"; },
+                          [](bool v) { SetSetting(L"barra_desligada", v ? L"1" : L"0"); },
+                          L"A barra de menus não aparece e as janelas usam o topo da tela. Para ela voltar, desligue esta opção aqui (abra o Ajustes pelo Spotlight ou por Win+I).");
+    desligar.icon = 0xE8A7; desligar.iconColor = C_GRAY;
+    // issue #53: em tela cheia (fora de jogos) a barra aparece com o ponteiro no topo, como no Mac
+    Row telaCheia = Toggle(L"Mostrar a barra de menus em tela cheia", [] { return Setting(L"barra_tela_cheia", L"1") == L"1"; },
+                           [](bool v) { SetSetting(L"barra_tela_cheia", v ? L"1" : L"0"); },
+                           L"Com um app em tela cheia, leve o ponteiro até o topo da tela para a barra aparecer. Nunca em jogos.");
+    telaCheia.icon = 0xE740; telaCheia.iconColor = C_GRAY;
+    // issue #68: a altura da barra (a do tema, menos 3 ou mais 6 pt)
+    Row altura = Popup(L"Altura da barra de menus", { L"Menor", L"Padrão", L"Maior" },
+                       [] { std::wstring a = Setting(L"barra_altura", L"padrao"); return a == L"menor" ? 0 : a == L"maior" ? 2 : 1; },
+                       [](int i) { SetSetting(L"barra_altura", i == 0 ? L"menor" : i == 2 ? L"maior" : L"padrao"); });
+    altura.icon = 0xE8A7; altura.iconColor = C_GRAY;
+    // issue #150: o logo do Windows no lugar da maçã, no canto da barra
+    Row logo = Popup(L"Logo da barra de menus", { L"Maçã", L"Windows" },
+                     [] { return Setting(L"logo_barra", L"apple") == L"windows" ? 1 : 0; },
+                     [](int i) { SetSetting(L"logo_barra", i == 1 ? L"windows" : L"apple"); });
+    logo.icon = 0xE782; logo.iconColor = C_GRAY;
+    p.groups.push_back(G({ clock, formato, segundos, temp, desligar, ocultar, telaCheia, altura, logo, baixo, todos, priv }));
     return p;
 }
+
 
 // ================= Ilha Dinâmica (issue #8: página própria; antes ficava no fim da Central de Controle)
 Page IlhaDinamica() {
@@ -1501,9 +1845,29 @@ Page IlhaDinamica() {
         ilha.push_back(Toggle(L"Avisar “Copiado” ao copiar", on(L"ilha_copiado", L"1"), set(L"ilha_copiado"),
                               L"Um aviso rápido na ilha quando você copia um texto, uma imagem ou arquivos."));
     }
+    // issue #40: com a ilha desligada (ou no estilo "Só quando houver algo"), aparece na Estante ao arrastar um arquivo até o topo
+    if (Setting(L"ilha", L"0") != L"1" || Setting(L"ilha_estilo", L"notch") == L"notificacao")
+        ilha.push_back(Toggle(L"Mostrar ao arrastar arquivos", on(L"ilha_arrastar", L"1"), set(L"ilha_arrastar"),
+                              L"Arraste um arquivo até o topo da tela e a ilha aparece aberta na Estante, mesmo quando ela não fica à mostra."));
     p.groups.push_back(G(ilha, L"Ilha Dinâmica"));
-    if (Setting(L"ilha", L"0") == L"1")
+    if (Setting(L"ilha", L"0") == L"1") {
+        bool tahoe = Setting(L"liquid_glass", L"0") == L"1";
+        std::vector<Row> fundo = { Toggle(L"Fundo de vidro", on(L"ilha_vidro", L"0"), set(L"ilha_vidro"),
+                                          L"Deixa a ilha com transparência em vidro (Liquid Glass ou fosco), como o Dock e os outros módulos.") };
+        if (Setting(L"ilha_vidro", L"0") == L"1") {
+            static const wchar_t* cores[] = { L"auto", L"clara", L"escura", L"destaque" };
+            Row cor = Popup(L"Cor do vidro", { L"Automática", L"Clara", L"Escura", L"Cor de destaque" },
+                            [] { std::wstring v = Setting(L"ilha_cor", L"auto"); for (int i = 0; i < 4; i++) if (v == cores[i]) return i; return 0; },
+                            [](int i) { SetSetting(L"ilha_cor", cores[std::clamp(i, 0, 3)]); });
+            float opacDef = tahoe ? 39.f : 45.f;
+            Row opac = Slider(L"Opacidade do vidro", 0, 100, [opacDef] { return NumSetting(L"ilha_opacidade", opacDef); }, SetNum(L"ilha_opacidade"), L"Transparente", L"Sólido");
+            opac.hasDef = true; opac.def = opacDef;
+            fundo.push_back(cor);
+            fundo.push_back(opac);
+        }
+        p.groups.push_back(G(fundo, L"Fundo"));
         p.groups.push_back(G({ Note(L"Na ilha também ficam a bolinha laranja (microfone) ou verde (câmera) em uso, o timer (aba Timer: pausar, parar, ±1 minuto) e o histórico do que você copiou (aba Transferência).") }));
+    }
     return p;
 }
 
@@ -1544,7 +1908,13 @@ Page PersonalizarDock() {
     p.groups.push_back(G({ raio, cor, opac }, L"Fundo"));
     Row ind = Popup(L"Indicador de app aberto", { L"Ponto", L"Traço" }, [] { return Setting(L"dock_indicador", L"ponto") == L"traco" ? 1 : 0; },
                     [](int i) { SetSetting(L"dock_indicador", i == 1 ? L"traco" : L"ponto"); });
-    p.groups.push_back(G({ Flag(L"Mostrar o Launchpad", L"dock_launchpad", L"1"), Flag(L"Mostrar a divisória", L"dock_separador", L"1"),
+    // issue #40: ícones do Launchpad menores (a grade continua a mesma)
+    Row lpIcones = Popup(L"Tamanho dos ícones do Launchpad", { L"Grande", L"Médio", L"Pequeno" },
+                         [] { double v = _wtof(Setting(L"launchpad_icones", L"1").c_str()); return v < 0.78 ? 2 : v < 0.93 ? 1 : 0; },
+                         [](int i) { SetSetting(L"launchpad_icones", i == 2 ? L"0.7" : i == 1 ? L"0.85" : L"1"); });
+    p.groups.push_back(G({ Flag(L"Mostrar o Launchpad", L"dock_launchpad", L"1"), lpIcones, Flag(L"Mostrar a divisória", L"dock_separador", L"1"),
+                           Flag(L"Separar os apps abertos que não estão no Dock", L"dock_separar_abertos", L"1"),
+                           Flag(L"Pôr os ícones fora do formato num quadrado cinza (Tahoe e Golden Gate)", L"dock_icones_cinza", L"1"),
                            Flag(L"Mostrar o nome ao passar o ponteiro", L"dock_rotulos", L"1"),
                            Flag(L"Prévia das janelas ao passar o ponteiro", L"dock_previa", L"1"), ind,
                            Flag(L"Mostrar indicadores de aplicativos abertos", L"indicadores", L"1"),
@@ -1559,7 +1929,7 @@ Page PersonalizarDock() {
     p.groups.push_back(Plain(Buttons({ { L"Restaurar o Padrão", [] {
         for (auto k : { L"dock_espaco", L"dock_margem", L"dock_folga", L"dock_raio", L"dock_opacidade" }) SetSetting(k, L"");
         SetSetting(L"dock_cor", L"auto"); SetSetting(L"dock_indicador", L"ponto");
-        for (auto k : { L"dock_launchpad", L"dock_separador", L"dock_rotulos" }) SetSetting(k, L"1");
+        for (auto k : { L"dock_launchpad", L"dock_separador", L"dock_separar_abertos", L"dock_rotulos" }) SetSetting(k, L"1");
         Rebuild();
     } } })));
     return p;
@@ -1606,7 +1976,7 @@ Page MesaDock() {
     }, [](int i) { SetSetting(L"dock_posicao", i == 0 ? L"esquerda" : i == 2 ? L"direita" : L"baixo"); });
     // Monitor do Dock (dock_monitor = nome do monitor, ex. \\.\DISPLAY2; vazio = o principal). A barra de
     // menus fica em todos; o Dock só neste.
-    std::vector<std::wstring> monDev{ L"" }, monName{ L"Tela principal" };
+    std::vector<std::wstring> monDev{ L"", L"todos" }, monName{ L"Tela principal", L"Todos os monitores" };  // PR #355: "todos" é opção, o padrão segue o principal
     {
         struct Ctx { std::vector<std::wstring>*dev, *name; } ctx{ &monDev, &monName };
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM p) -> BOOL {
@@ -1625,11 +1995,12 @@ Page MesaDock() {
     Row monRow = Popup(L"Monitor do Dock", monName,
                        [monDev] { std::wstring v = Setting(L"dock_monitor", L""); for (int i = 0; i < (int)monDev.size(); i++) if (!_wcsicmp(v.c_str(), monDev[i].c_str())) return i; return 0; },
                        [monDev](int i) { SetSetting(L"dock_monitor", monDev[std::clamp(i, 0, (int)monDev.size() - 1)]); });
-    monRow.enabled = monDev.size() > 1;
+    monRow.enabled = monDev.size() > 2;
     // Inteligente: só esconde quando uma janela encosta no Dock (pedido de um usuário no Reddit)
-    Row hide = Popup(L"Ocultar o Dock", { L"Nunca", L"Automaticamente", L"Quando uma janela encostar nele" },
-                     [] { std::wstring v = Setting(L"ocultar", L"0"); return v == L"1" ? 1 : v == L"inteligente" ? 2 : 0; },
-                     [](int i) { SetSetting(L"ocultar", i == 1 ? L"1" : i == 2 ? L"inteligente" : L"0"); });
+    // issue #179: "Desligado" tira o Dock de vez (para usar outro, como o MyDockFinder), sem reservar espaço
+    Row hide = Popup(L"Ocultar o Dock", { L"Nunca", L"Automaticamente", L"Quando uma janela encostar nele", L"Desligado (nunca aparece)" },
+                     [] { std::wstring v = Setting(L"ocultar", L"0"); return v == L"1" ? 1 : v == L"inteligente" ? 2 : v == L"desligado" ? 3 : 0; },
+                     [](int i) { SetSetting(L"ocultar", i == 1 ? L"1" : i == 2 ? L"inteligente" : i == 3 ? L"desligado" : L"0"); });
     // issue #8 (macOS: "Minimizar janelas no ícone do aplicativo"): a janela minimizada vai para o ícone do app, sem a
     // miniatura entre Downloads e a Lixeira; clicar no ícone traz de volta
     Row minIcon = Toggle(L"Minimizar janelas no ícone do aplicativo", flag(L"dock_minimizar_no_icone", L"0"), setFlag(L"dock_minimizar_no_icone"));
@@ -1645,8 +2016,16 @@ Page MesaDock() {
     p.groups.push_back(G({ icons, persMesa, Popup(L"Clicar no papel de parede para mostrar a mesa", { L"Sempre", L"Só no Organizador Visual", L"Nunca" },
                                  [] { std::wstring v = Setting(L"clique_mostra_mesa", L"palco"); return v == L"1" ? 0 : v == L"0" ? 2 : 1; },
                                  [](int i) { SetSetting(L"clique_mostra_mesa", i == 0 ? L"1" : i == 2 ? L"0" : L"palco"); }) }, L"Área de Trabalho"));
-    p.groups.push_back(G({ Toggle(L"Arrastar janelas para as bordas da tela para organizar", [] { return sys::SnapEnabled(); }, [](bool on) { sys::SetSnapEnabled(on); }),
-                           // "Botões do Mac nos apps com barra própria" (barra_mac_propria) sai daqui enquanto está em testes (build-25)
+    p.groups.push_back(G({ Toggle(L"Arrastar janelas para as bordas da tela para organizar", [] { return sys::SnapEnabled(); },
+                                  [](bool on) { sys::SetSnapEnabled(on); if (on && Setting(L"encaixe_windows", L"0") == L"1") SystemParametersInfoW(0x0083, TRUE, nullptr, 0); }),
+                           // o Snap do Windows no lugar do nosso: arrastar um app maximizado (Chrome, Discord) o desmaximiza (PR #14)
+                           Toggle(L"Usar o encaixe do Windows (Snap)", [] { return Setting(L"encaixe_windows", L"0") == L"1"; },
+                                  [](bool v) {
+                                      SetSetting(L"encaixe_windows", v ? L"1" : L"0");
+                                      // na hora, sem reiniciar o Shell (0x0083 = SPI_SETWINARRANGING, só nesta sessão)
+                                      if (v && sys::SnapEnabled()) SystemParametersInfoW(0x0083, TRUE, nullptr, 0);
+                                      else if (!v && FindWindowW(L"ShellMensagens", nullptr)) SystemParametersInfoW(0x0083, FALSE, nullptr, 0);
+                                  }),
                            Uri(L"Navegador padrão", L"ms-settings:defaultapps") }, L"Janelas"));
     // Organizador Visual (Stage Manager): só o app da frente na tela, os outros numa faixa à esquerda
     p.groups.push_back(G({ Toggle(L"Organizador Visual", flag(L"organizador", L"0"), setFlag(L"organizador")) }, L"",
@@ -1757,7 +2136,7 @@ Page Telas() {
     if (rates.size() > 1) {
         std::vector<std::wstring> ol;
         int cr = sys::RefreshRate(), ci = 0;
-        for (int k = 0; k < (int)rates.size(); k++) { ol.push_back(std::to_wstring(rates[k]) + L" Hertz"); if (rates[k] == cr) ci = k; }
+        for (int k = 0; k < (int)rates.size(); k++) { ol.push_back(std::to_wstring(rates[k]) + Tr(L" Hertz")); if (rates[k] == cr) ci = k; }
         p.groups.push_back(G({ Popup(L"Taxa de atualização", ol, [ci] { return ci; }, [rates](int k) { sys::SetRefreshRate(rates[k]); }) }));
     }
     p.groups.push_back(G({ Link(L"Escala", [] { OpenUri(L"ms-settings:display"); }, 0, 0, [] { return Fmt(L"%d%%", (int)std::lround(sys::ScaleFactor() * 100)); }) }));
@@ -1809,6 +2188,11 @@ Page Spotlight() {
                                   L"Desligado, o atalho fica livre para outro lançador (Raycast, PowerToys Run)."),
                            Toggle(L"Abrir o Launchpad com a tecla Windows", [] { return Setting(L"launchpad_win", L"1") != L"0"; },
                                   [](bool v) { SetSetting(L"launchpad_win", v ? L"1" : L"0"); }) }));
+    // issue #50: o atalho que abre o Spotlight (o Shell lê atalho_spotlight; Win+Espaço é o do Mac, Cmd+Espaço)
+    Row atalho = Popup(L"Atalho do Spotlight", { L"Win+Espaço", L"Alt+Espaço", L"Ctrl+Espaço" },
+                       [] { std::wstring v = Setting(L"atalho_spotlight", L"win"); return v == L"alt" ? 1 : v == L"ctrl" ? 2 : 0; },
+                       [](int i) { SetSetting(L"atalho_spotlight", i == 1 ? L"alt" : i == 2 ? L"ctrl" : L"win"); });
+    p.groups.push_back(G({ atalho }, L"Teclado", L"Com Alt+Espaço ou Ctrl+Espaço, o Win+Espaço volta a trocar o idioma do teclado no Windows."));
     p.groups.push_back(G({ Uri(L"Permissões de Pesquisa", L"ms-settings:search-permissions", 0xE721, C_GRAY),
                            Uri(L"Pesquisa no Windows (Indexação)", L"ms-settings:cortana-windowssearch", 0xE8B7, C_BLUE) },
                          L"Resultados da Pesquisa", L"O Spotlight usa o índice de pesquisa do Windows para achar arquivos."));
@@ -1823,7 +2207,7 @@ static bool g_allPhotos;  // Imagem de Fundo: "Mostrar Todas"
 void AddPhoto() {
     IFileOpenDialog* d = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&d)))) return;
-    COMDLG_FILTERSPEC spec[] = { { L"Imagens", L"*.jpg;*.jpeg;*.png;*.bmp" } };
+    COMDLG_FILTERSPEC spec[] = { { Tr(L"Imagens"), L"*.jpg;*.jpeg;*.png;*.bmp" } };
     d->SetFileTypes(1, spec);
     if (SUCCEEDED(d->Show(Window()))) {
         IShellItem* it = nullptr;
@@ -2124,203 +2508,9 @@ Page TempoUso() {
 }
 
 // ================= Tela Bloqueada
-// ---- Fundo da tela de bloqueio: imagem ou vídeo escolhido aqui.
-// Guardado em %APPDATA%\Shell\bloqueio\fundo.jpg (+ fundo.mp4 no vídeo; o .jpg é o 1º quadro, usado no vidro do
-// relógio e enquanto o vídeo carrega). Ajustes bloqueio_fundo / bloqueio_video. Quando a tela de logon do Windows
-// é a do projeto (AuthUX, pasta C:\Windows\Web\Screen\macOS), os dois vão também para lá como
-// personalizado.jpg / personalizado.mp4: a pasta é só de administradores, então o Windows pede a confirmação.
-namespace lockbg {
-const wchar_t* AUTHUX = L"C:\\Windows\\Web\\Screen\\macOS";
-std::wstring Dir() {
-    PWSTR p = nullptr; std::wstring d;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) { d = std::wstring(p) + L"\\Shell\\bloqueio"; CoTaskMemFree(p); }
-    SHCreateDirectoryExW(nullptr, d.c_str(), nullptr);
-    return d;
-}
-bool Exists(const std::wstring& f) { return !f.empty() && GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES; }
-
-// grava um HBITMAP ou um arquivo de imagem como JPEG (WIC)
-bool SaveJpeg(IWICImagingFactory* wic, IWICBitmapSource* src, const std::wstring& out) {
-    IWICStream* st = nullptr; IWICBitmapEncoder* enc = nullptr; IWICBitmapFrameEncode* fr = nullptr; IPropertyBag2* bag = nullptr;
-    IWICFormatConverter* cv = nullptr;
-    bool ok = false;
-    if (SUCCEEDED(wic->CreateStream(&st)) && SUCCEEDED(st->InitializeFromFilename(out.c_str(), GENERIC_WRITE)) &&
-        SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc)) && SUCCEEDED(enc->Initialize(st, WICBitmapEncoderNoCache)) &&
-        SUCCEEDED(enc->CreateNewFrame(&fr, &bag))) {
-        PROPBAG2 opt{}; wchar_t nome[] = L"ImageQuality"; opt.pstrName = nome;
-        VARIANT v; VariantInit(&v); v.vt = VT_R4; v.fltVal = 0.92f;
-        bag->Write(1, &opt, &v);
-        if (SUCCEEDED(fr->Initialize(bag)) && SUCCEEDED(wic->CreateFormatConverter(&cv)) &&
-            SUCCEEDED(cv->Initialize(src, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
-            UINT w = 0, h = 0; cv->GetSize(&w, &h);
-            WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
-            ok = SUCCEEDED(fr->SetSize(w, h)) && SUCCEEDED(fr->SetPixelFormat(&pf)) && SUCCEEDED(fr->WriteSource(cv, nullptr)) &&
-                 SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
-        }
-    }
-    for (IUnknown* u : { (IUnknown*)cv, (IUnknown*)bag, (IUnknown*)fr, (IUnknown*)enc, (IUnknown*)st }) if (u) u->Release();
-    if (!ok) DeleteFileW(out.c_str());
-    return ok;
-}
-bool ImageToJpeg(const std::wstring& in, const std::wstring& out) {
-    IWICImagingFactory* wic = nullptr; IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr;
-    bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
-              SUCCEEDED(wic->CreateDecoderFromFilename(in.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
-              SUCCEEDED(dec->GetFrame(0, &fr)) && SaveJpeg(wic, fr, out);
-    for (IUnknown* u : { (IUnknown*)fr, (IUnknown*)dec, (IUnknown*)wic }) if (u) u->Release();
-    return ok;
-}
-// Um quadro do vídeo (a 1 s do começo), decodificado do MESMO jeito que a tela de logon toca o vídeo
-// (Media Foundation, SourceReader convertendo para RGB32). Se aqui não decodifica (HEVC sem a extensão, AV1, arquivo
-// quebrado...), lá a tela ficaria preta: o vídeo é recusado. A miniatura do Windows não serve para isso (ela existe
-// mesmo quando o vídeo não toca, e o primeiro quadro costuma ser preto).
-bool VideoFrameToJpeg(const std::wstring& in, const std::wstring& out) {
-    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return false;
-    IMFAttributes* at = nullptr; IMFSourceReader* rd = nullptr; IMFMediaType* mt = nullptr; IMFMediaType* cur = nullptr;
-    IMFSample* smp = nullptr; IMFMediaBuffer* buf = nullptr; IMF2DBuffer* b2 = nullptr;
-    IWICImagingFactory* wic = nullptr; IWICBitmap* bmp = nullptr;
-    bool ok = false;
-    const DWORD V = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
-    do {
-        if (FAILED(MFCreateAttributes(&at, 1)) || FAILED(at->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE))) break;
-        if (FAILED(MFCreateSourceReaderFromURL(in.c_str(), at, &rd))) break;
-        if (FAILED(MFCreateMediaType(&mt)) || FAILED(mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) || FAILED(mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32))) break;
-        if (FAILED(rd->SetCurrentMediaType(V, nullptr, mt))) break;  // sem decodificador para este vídeo
-        UINT32 w = 0, h = 0;
-        if (FAILED(rd->GetCurrentMediaType(V, &cur)) || FAILED(MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h)) || !w || !h) break;
-        PROPVARIANT pos; PropVariantInit(&pos); pos.vt = VT_I8; pos.hVal.QuadPart = 10000000;  // 1 s
-        rd->SetCurrentPosition(GUID_NULL, pos);
-        for (int n = 0; n < 60 && !smp; n++) {
-            DWORD flags = 0; LONGLONG ts = 0;
-            if (FAILED(rd->ReadSample(V, 0, nullptr, &flags, &ts, &smp))) break;
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {  // vídeo com menos de 1 s: do começo
-                if (smp) break;
-                pos.hVal.QuadPart = 0; rd->SetCurrentPosition(GUID_NULL, pos);
-            }
-        }
-        if (!smp || FAILED(smp->ConvertToContiguousBuffer(&buf))) break;
-        std::vector<BYTE> px((size_t)w * h * 4);
-        BYTE* scan = nullptr; LONG pitch = 0;
-        if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(&b2))) && SUCCEEDED(b2->Lock2D(&scan, &pitch))) {
-            for (UINT32 y = 0; y < h; y++) memcpy(&px[(size_t)y * w * 4], scan + (LONG_PTR)y * pitch, (size_t)w * 4);
-            b2->Unlock2D();
-        } else {
-            BYTE* d = nullptr; DWORD len = 0;
-            if (FAILED(buf->Lock(&d, nullptr, &len)) || len < px.size()) break;
-            memcpy(px.data(), d, px.size());
-            buf->Unlock();
-        }
-        bool algo = false;  // quadro todo preto = não decodificou de verdade
-        for (size_t k = 0; k < px.size() && !algo; k += 4 * 97) algo = px[k] > 12 || px[k + 1] > 12 || px[k + 2] > 12;
-        if (!algo) break;
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) break;
-        if (FAILED(wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGR, w * 4, (UINT)px.size(), px.data(), &bmp))) break;
-        ok = SaveJpeg(wic, bmp, out);
-    } while (false);
-    for (IUnknown* u : { (IUnknown*)bmp, (IUnknown*)wic, (IUnknown*)b2, (IUnknown*)buf, (IUnknown*)smp, (IUnknown*)cur, (IUnknown*)mt, (IUnknown*)rd, (IUnknown*)at }) if (u) u->Release();
-    MFShutdown();
-    return ok;
-}
-// leva (ou tira) o fundo personalizado da pasta da tela de logon do projeto; pede administrador (UAC)
-void Publish(const std::wstring& jpg, const std::wstring& mp4) {
-    if (!Exists(AUTHUX)) return;
-    std::wstring d = AUTHUX, cmd = L"/c ";
-    if (jpg.empty()) cmd += L"del /q \"" + d + L"\\personalizado.jpg\" \"" + d + L"\\personalizado.mp4\"";
-    else {
-        cmd += L"copy /y \"" + jpg + L"\" \"" + d + L"\\personalizado.jpg\"";
-        if (mp4.empty()) cmd += L" & del /q \"" + d + L"\\personalizado.mp4\"";
-        else cmd += L" & copy /y \"" + mp4 + L"\" \"" + d + L"\\personalizado.mp4\"";
-    }
-    ShellExecuteW(Window(), L"runas", L"cmd.exe", cmd.c_str(), nullptr, SW_HIDE);
-}
-void Default() {
-    SetSetting(L"bloqueio_fundo", L"");
-    SetSetting(L"bloqueio_video", L"");
-    Publish(L"", L"");
-    Rebuild();
-}
-void Pick(bool video) {
-    IFileOpenDialog* d = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&d)))) return;
-    COMDLG_FILTERSPEC img[] = { { L"Imagens", L"*.jpg;*.jpeg;*.png;*.bmp;*.heic;*.webp" } };
-    COMDLG_FILTERSPEC vid[] = { { L"Vídeos", L"*.mp4;*.mov;*.m4v" } };
-    d->SetFileTypes(1, video ? vid : img);
-    std::wstring in;
-    if (SUCCEEDED(d->Show(Window()))) {
-        IShellItem* it = nullptr;
-        if (SUCCEEDED(d->GetResult(&it))) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &path))) { in = path; CoTaskMemFree(path); }
-            it->Release();
-        }
-    }
-    d->Release();
-    if (in.empty()) return;
-    // nome novo a cada escolha (a miniatura da página é guardada pelo caminho); as antigas saem
-    std::wstring dir = Dir(), jpg = dir + L"\\fundo-" + std::to_wstring(GetTickCount64()) + L".jpg", mp4 = dir + L"\\fundo.mp4";
-
-    bool ok;
-    // o vídeo só é aceito se decodifica aqui (senão a tela de bloqueio ficaria preta); nada é trocado em caso de erro
-    if (video) ok = VideoFrameToJpeg(in, jpg) && CopyFileW(in.c_str(), mp4.c_str(), FALSE);
-    else { ok = ImageToJpeg(in, jpg); if (ok) DeleteFileW(mp4.c_str()); }
-    if (!ok) {
-        DeleteFileW(jpg.c_str());
-        MessageBoxW(Window(), video ? Tr(L"Este vídeo não pode ser usado: o Windows não consegue reproduzir o formato dele. Use um vídeo MP4 em H.264.") : Tr(L"Não foi possível usar esta imagem."), Tr(L"Tela Bloqueada"), MB_ICONWARNING);
-        return;
-    }
-    {   // as imagens antigas saem (menos a nova)
-        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\fundo-*.jpg").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) { do { std::wstring f = dir + L"\\" + fd.cFileName; if (_wcsicmp(f.c_str(), jpg.c_str())) DeleteFileW(f.c_str()); } while (FindNextFileW(h, &fd)); FindClose(h); }
-    }
-    SetSetting(L"bloqueio_fundo", jpg);
-    SetSetting(L"bloqueio_video", video ? mp4 : L"");
-    SetSetting(L"bloqueio_fundo_nome", PathFindFileNameW(in.c_str()));
-    Publish(jpg, video ? mp4 : L"");
-    Rebuild();
-}
-}  // namespace lockbg
-
 Page TelaBloqueada() {
     Page p;
-    {   // a imagem atual à esquerda; à direita o nome e o tipo; embaixo os botões
-        std::wstring jpg = Setting(L"bloqueio_fundo", L""), mp4 = Setting(L"bloqueio_video", L"");
-        bool custom = lockbg::Exists(jpg);
-        bool video = custom && lockbg::Exists(mp4);
-        std::wstring shown = custom ? jpg : sys::Wallpaper();
-        std::wstring name = custom ? Setting(L"bloqueio_fundo_nome", L"") : Tr(L"Padrão (a imagem de fundo da mesa)");
-        std::wstring kind = !custom ? L"" : video ? Tr(L"Vídeo") : Tr(L"Imagem");
-        Row head; head.kind = Kind::Custom; head.height = 124;
-        head.draw = [shown, name, kind](Ctx& c, D2D1_RECT_F rr) {
-            D2D1_RECT_F t = D2D1::RectF(rr.left, rr.top + 6, rr.left + 190, rr.top + 6 + 112);
-            c.br->SetColor(c.dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0, 0, 0, 0.06f));
-            c.dc->FillRoundedRectangle(D2D1::RoundedRect(t, 8, 8), c.br);
-            if (ID2D1Bitmap* b = BitmapFromFile(shown, 400)) {
-                auto s2 = b->GetSize();
-                float k = std::max((t.right - t.left) / s2.width, (t.bottom - t.top) / s2.height);
-                float w = s2.width * k, h = s2.height * k, cx = (t.left + t.right) / 2, cy = (t.top + t.bottom) / 2;
-                ID2D1Factory* f = nullptr; c.dc->GetFactory(&f);
-                ID2D1RoundedRectangleGeometry* rg = nullptr; f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(t, 8, 8), &rg);
-                if (rg) {
-                    c.dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), rg), nullptr);
-                    c.dc->DrawBitmap(b, D2D1::RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-                    c.dc->PopLayer();
-                    rg->Release();
-                }
-                if (f) f->Release();
-            }
-            c.br->SetColor(c.dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.86f));
-            c.dc->DrawTextW(name.c_str(), (UINT32)name.size(), c.body, D2D1::RectF(t.right + 16, rr.top + 40, rr.right, rr.top + 60), c.br);
-            if (!kind.empty()) {
-                c.br->SetColor(c.dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.5f));
-                c.dc->DrawTextW(kind.c_str(), (UINT32)kind.size(), c.note, D2D1::RectF(t.right + 16, rr.top + 62, rr.right, rr.top + 80), c.br);
-            }
-        };
-        p.groups.push_back(G({ head }, L"Imagem de Fundo da Tela Bloqueada"));
-        std::vector<std::pair<std::wstring, std::function<void()>>> bs = {
-            { L"Escolher Imagem…", [] { lockbg::Pick(false); } }, { L"Escolher Vídeo…", [] { lockbg::Pick(true); } } };
-        if (custom) bs.insert(bs.begin(), { L"Usar o Padrão", [] { lockbg::Default(); } });
-        p.groups.push_back(Plain(Buttons(bs)));
-    }
+    // a imagem de fundo da tela de bloqueio do WacOS saiu junto com ela (21/11/2026); fica o que é do Windows
     p.groups.push_back(G({
         Popup(L"Desligar a tela quando inativo", MinuteLabels(L"Após "), [] { return MinuteIndex(sys::DisplayOffMinutes()); }, [](int i) { sys::SetDisplayOffMinutes(MINUTES[i]); }),
         Toggle(L"Exigir senha ao sair do protetor de tela",
@@ -2483,8 +2673,23 @@ Page Teclado() {
                            Uri(L"Digitação", L"ms-settings:typing", 0xE765, C_GRAY) }, L"Entrada de Texto"));
     p.groups.push_back(G({ Toggle(L"Atalhos do Mac para apps", [] { return Setting(L"atalhos_mac", L"1") == L"1"; },
                                   [](bool on) { SetSetting(L"atalhos_mac", on ? L"1" : L"0"); }),
+                           Toggle(L"Alt+Tab: seletor de apps do Mac", [] { return Setting(L"seletor_mac", L"1") != L"0"; },
+                                  [](bool on) { SetSetting(L"seletor_mac", on ? L"1" : L"0"); }),
+                           Popup(L"Win+H", { L"Ocultar o app", L"Digitação por voz do Windows" },
+                                 [] { return Setting(L"atalho_win_h", L"ocultar") == L"voz" ? 1 : 0; },
+                                 [](int i) { SetSetting(L"atalho_win_h", i == 1 ? L"voz" : L"ocultar"); }),
                            Note(L"Win+Q encerra o app, Win+H oculta o app e Win+W fecha a janela, como Command no Mac. Desligado, esses atalhos voltam ao Windows.") },
                          L"Atalhos"));
+    p.groups.push_back(G({
+        Toggle(L"Trocar Alt e Ctrl esquerdos", [] { return Setting(L"trocar_alt_ctrl_esquerdos", L"0") == L"1"; },
+               [](bool on) { SetSetting(L"trocar_alt_ctrl_esquerdos", on ? L"1" : L"0"); }),
+        Toggle(L"Atalhos de Espaço do Mac", [] { return Setting(L"atalhos_espaco_mac", L"0") == L"1"; },
+               [](bool on) { SetSetting(L"atalhos_espaco_mac", on ? L"1" : L"0"); }),
+        Note(L"Alt esquerdo + Espaço abre o Spotlight. Ctrl esquerdo + Espaço alterna o idioma de entrada."),
+        Toggle(L"Evitar conflitos com outros mapeadores", [] { return Setting(L"parar_mapeamentos_externos", L"0") == L"1"; },
+               [](bool on) { SetSetting(L"parar_mapeamentos_externos", on ? L"1" : L"0"); }),
+        Note(L"Encerra o Keyboard Manager do PowerToys enquanto o mapeamento do WacOS está ativo. Para reativá-lo, desligue esta opção e reative o módulo no PowerToys. Saia dos scripts do AutoHotkey antes de usar o mapeamento do WacOS.") },
+        L"Mapeamento do Teclado"));
     return p;
 }
 Page Mouse() {
@@ -2519,6 +2724,79 @@ Page Impressoras() {
 }
 
 }  // namespace
+
+// ================= Experimental: o que ainda está em teste, num lugar só (pedido do usuário, 23/11/2026)
+static void ReiniciaShell() {
+    static UINT msg = RegisterWindowMessageW(L"ShellReiniciar");
+    HWND sh = FindWindowExW(HWND_MESSAGE, nullptr, L"ShellMensagens", nullptr);
+    if (!sh) sh = FindWindowW(L"ShellMensagens", nullptr);
+    if (sh) PostMessageW(sh, msg, 0, 0);
+}
+Page Experimental() {
+    Page p;
+    p.groups.push_back(Plain(Hero(0xE945, C_ORANGE, L"Experimental", L"Recursos que ainda estão em teste. Podem mudar ou ter falhas: ligue para experimentar e conte o que achou no GitHub do WacOS.")));
+    // a barra de título do Mac nos programas do Windows (WacOSWindow.dll): ligada por padrão; desligar reinicia o Shell
+    Row tit = Toggle(L"Barra de título do Mac em todos os apps", [] { return Setting(L"janelas_mac", L"1") != L"0"; },
+                     [](bool v) { SetSetting(L"janelas_mac", v ? L"1" : L"0"); ReiniciaShell(); },
+                     L"Os programas do Windows ganham a barra de título e os três botões do Mac. Ao mudar, o WacOS reinicia (os apps continuam abertos).");
+    // Edge, Chrome, Figma, Discord, VS Code...: os três botões do Mac na barra deles; desligado por padrão (22/11/2026)
+    Row propria = Toggle(L"Botões do Mac nos apps com barra própria", [] { return Setting(L"barra_mac_propria", L"0") == L"1"; },
+                         [](bool v) { SetSetting(L"barra_mac_propria", v ? L"1" : L"0"); },
+                         L"Edge, Chrome, Figma, Discord, VS Code e outros apps que desenham a própria barra ganham os botões do Mac no lugar dos do Windows. Vale para as janelas abertas depois de mudar.");
+    p.groups.push_back(G({ tit, propria }, L"Janelas"));
+    Row shellWin = Toggle(L"Abrir no lugar da área de trabalho do Windows", [] { return ShellDoWindows(); }, [](bool on) { SetShellDoWindows(on); Rebuild(); },
+                          L"O WacOS abre já no login, sem a área de trabalho do Windows piscar antes. Vale no próximo login.");
+    // Issue #159: esconde o nome do Windows no Sobre deste Mac (Ajustes e a janela "Sobre Este Mac")
+    Row semWin = Toggle(L"Ocultar menções ao Windows", [] { return Setting(L"ocultar_windows", L"0") == L"1"; },
+                        [](bool v) { SetSetting(L"ocultar_windows", v ? L"1" : L"0"); Rebuild(); },
+                        L"Tira a versão e a compilação do Windows do Sobre. Reabra a janela \"Sobre Este Mac\" para ver a mudança.");
+    p.groups.push_back(G({ shellWin, semWin }, L"Sistema"));
+    // BETA-TEST (27/11/2026): trocar para a edição em Rust pelo WacOSTroca (feito na edição Rust: --para-rust troca a
+    // tarefa do login, reaponta o Abrir/Salvar e abre o Shell em Rust; sem ele subir bem em 90 s, ou com duas quedas em
+    // 10 min, volta sozinho). Aqui o estado é sempre "desligado": com o beta ligado, quem roda é o Ajustes do Rust.
+    {
+        Row beta = Toggle(L"Usar a edição em Rust", [] { return false; }, [](bool on) {
+            if (!on) return;
+            int r = MessageBoxW(GetActiveWindow(),
+                Tr(L"O WacOS vai fechar e a versão nova, em Rust, abre no lugar dele, com os mesmos ajustes. Ela também passa a abrir no login. Para voltar, desligue esta opção nos Ajustes dela."),
+                Tr(L"Trocar para o WacOS em Rust?"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+            if (r != IDOK) { Rebuild(); return; }
+            wchar_t loc[MAX_PATH] = {};
+            GetEnvironmentVariableW(L"LOCALAPPDATA", loc, MAX_PATH);
+            std::wstring rust = std::wstring(loc) + L"\\Programs\\WacOS-Rust\\bin\\WacOSTroca.exe";
+            std::wstring cmd = GetFileAttributesW(rust.c_str()) != INVALID_FILE_ATTRIBUTES
+                ? L"\"" + rust + L"\" --para-rust"
+                : L"\"" + BinDir() + L"\\WacOSTroca.exe\" --instalar --para-rust";  // ainda não instalada: baixa da release
+            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);  // solto: o Ajustes pode fechar
+            }
+            Rebuild();
+        }, L"Versão nova do WacOS, reescrita em Rust: mais leve e em teste. Se ela não abrir direito, ou fechar sozinha duas vezes em 10 minutos, o WacOS de sempre volta sozinho.");
+        std::vector<Row> linhas{ beta };
+        // por que voltou sozinho da última vez (WacOSTroca grava ultima_volta= no %APPDATA%\Shell\beta.txt)
+        PWSTR ad = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ad))) {
+            std::wstring f = std::wstring(ad) + L"\\Shell\\beta.txt";
+            CoTaskMemFree(ad);
+            FILE* fp = nullptr;
+            if (!_wfopen_s(&fp, f.c_str(), L"r, ccs=UTF-8") && fp) {
+                wchar_t line[512];
+                while (fgetws(line, 512, fp)) {
+                    std::wstring s = line;
+                    while (!s.empty() && iswspace(s.back())) s.pop_back();
+                    if (s.rfind(L"ultima_volta=", 0) != 0) continue;
+                    std::wstring m = s.substr(13);
+                    if (!m.empty() && m != L"pedido do usuário")
+                        linhas.push_back(Note(std::wstring(Tr(L"Da última vez, o WacOS voltou sozinho para a versão de sempre:")) + L" " + Tr(m.c_str()) + L"."));
+                }
+                fclose(fp);
+            }
+        }
+        p.groups.push_back(G(linhas, L"BETA-TEST"));
+    }
+    return p;
+}
 
 std::vector<SideItem>& SidebarItems() {
     static std::vector<SideItem> items;
@@ -2555,6 +2833,7 @@ std::vector<SideItem>& SidebarItems() {
         { L"Mouse", 0xE962, C_GRAY, Mouse, 5, L"rastreamento clique rolagem", L"mouse" },
         { L"Trackpad", 0xEFA5, C_GRAY, Trackpad, 5, L"touchpad gestos", L"trackpad" },
         { L"Impressoras e Scanners", 0xE749, C_GRAY, Impressoras, 5, L"imprimir scanner", L"impressoras" },
+        { L"Experimental", 0xE945, C_ORANGE, Experimental, 6, L"experimental teste beta barra de título botões shell login", L"experimental" },
         { L"Conta", 0xE77B, C_GRAY, Conta, 9, L"conta usuário perfil", L"conta" },
     };
     return items;
@@ -2564,8 +2843,8 @@ std::vector<SideItem>& SidebarItems() {
 std::wstring SymbolFor(const std::wstring& label) {
     static const std::map<std::wstring, std::wstring> m = {
         { L"Wi‑Fi", L"wifi" }, { L"Rede", L"globe" }, { L"Energia", L"bolt.fill" }, { L"Bateria", L"battery.100percent" },
-        { L"Geral", L"gearshape.fill" }, { L"Acessibilidade", L"accessibility" }, { L"Aparência", L"circle.lefthalf.filled" },
-        { L"Apple Intelligence e Siri", L"apple.intelligence" }, { L"Assistente e Fala", L"apple.intelligence" }, { L"Central de Controle", L"switch.2" },
+        { L"Geral", L"gearshape.fill" }, { L"Experimental", L"sparkles" }, { L"Acessibilidade", L"accessibility" }, { L"Aparência", L"circle.lefthalf.filled" },
+        { L"Apple Intelligence e Siri", L"apple.intelligence" }, { L"Siri", L"apple.intelligence" }, { L"Assistente e Fala", L"apple.intelligence" }, { L"Central de Controle", L"switch.2" },
         { L"Ilha Dinâmica", L"menubar.dock.rectangle" }, { L"Mostrar o uso do microfone e da câmera", L"microphone.fill" },
         { L"Mesa e Dock", L"dock.rectangle" }, { L"Telas", L"sun.max.fill" }, { L"Protetor de Tela", L"photo.on.rectangle.angled" },
         { L"Spotlight", L"magnifyingglass" }, { L"Imagem de Fundo", L"camera.macro" }, { L"Notificações", L"bell.badge.fill" },

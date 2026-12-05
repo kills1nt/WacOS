@@ -100,7 +100,7 @@ void Paint() {
     if (!g_icon) g_icon = LoadIcon();
     if (g_icon) rt->DrawBitmap(g_icon, D2D1::RectF(36, 40, 196, 200), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     float X = 230, W = sz.width - 30;
-    Text(L"Time Machine", g_tfTitle, D2D1::RectF(X, 34, W, 70), text);
+    Text(TrPick(L"Time Machine", L"Time Machine"), g_tfTitle, D2D1::RectF(X, 34, W, 70), text);
     if (!g_cfg) { Text(Tr(L"O Histórico de Arquivos do Windows não está disponível neste computador."), g_tfRow, D2D1::RectF(X, 80, W, 110), gray); EndPaint(); return; }
     if (!g_hasConfig) {
         Text(Tr(L"Os backups ainda não foram configurados."), g_tfRow, D2D1::RectF(X, 80, W, 110), gray);
@@ -261,7 +261,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     g_tfLabel = Fmt(13);
     g_tfBtn = Fmt(13, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER);
     g_tfSmall = Fmt(12);
-    if (!CreateMain(hi, L"TimeMachineJanela", L"Time Machine", Proc, 780, 470)) return 1;
+    if (!CreateMain(hi, L"TimeMachineJanela", TrPick(L"Time Machine", L"Time Machine"), Proc, 780, 470)) return 1;
     SetTimer(wnd, 1, 10000, nullptr);
     ShowWindow(wnd, show);
     return Run();

@@ -237,7 +237,19 @@ public:
         // o original fica coerente, para quem perguntar a ele (ex.: controles extras)
         inner->SetFileTypeIndex(typeIndex);
         std::wstring first = results[0];
-        inner->SetFileName(PathFindFileNameW(first.c_str()));
+        // issue #387: quem abre pelo GetOpenFileName (webmail no navegador, WhatsApp) recebe o resultado lido do diálogo
+        // de dentro: ele ficava só com o nome do 1º arquivo. Agora a pasta e, com vários, os nomes entre aspas na caixa
+        // de nome ("a.png" "b.png"), como no diálogo do Windows
+        if (!(opts & FOS_PICKFOLDERS)) {
+            std::wstring pasta = first.substr(0, first.find_last_of(L'\\'));
+            if (pasta.size() == 2) pasta += L"\\";
+            if (IShellItem* it = ItemFromPath(pasta)) { inner->SetFolder(it); it->Release(); }
+        }
+        if (results.size() > 1) {
+            std::wstring nomes;
+            for (auto& r : results) { if (!nomes.empty()) nomes += L" "; nomes += L"\"" + std::wstring(PathFindFileNameW(r.c_str())) + L"\""; }
+            inner->SetFileName(nomes.c_str());
+        } else inner->SetFileName(PathFindFileNameW(first.c_str()));
         if (events) events->OnFileOk(Self());
         return S_OK;
     }

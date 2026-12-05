@@ -28,11 +28,7 @@ RECT Visible(HWND h, RECT& wr) {
 }
 
 void Place(HWND h, RECT want) {
-    if (IsZoomed(h)) ShowWindow(h, SW_RESTORE);
-    RECT wr, vis = Visible(h, wr);
-    // a borda invisível volta em volta do retângulo pedido
-    RECT r{ want.left - (vis.left - wr.left), want.top - (vis.top - wr.top), want.right + (wr.right - vis.right), want.bottom + (wr.bottom - vis.bottom) };
-    SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    encaixe::Tile(h, want);
     SetForegroundWindow(h);
 }
 
@@ -309,18 +305,13 @@ void Executar(HWND target, int id) {
     if (!id || !IsWindow(target)) return;
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT a = mi.rcWork;
-    LONG cx = (a.left + a.right) / 2, cy = (a.top + a.bottom) / 2;
+    RECT a = shell::WorkAreaFor(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST));
+    if (IsRectEmpty(&a)) a = mi.rcWork;
+    LONG cx = a.left + (a.right - a.left) / 2, cy = a.top + (a.bottom - a.top) / 2;
     const LONG G = 0;  // sem vão (o Windows também encaixa colado)
     Log(L"menu verde: opção %d", id);
     switch (id) {
-    case 1:
-        if (GetPropW(target, L"MacJanela")) {  // a nossa barra: o "ampliar" animado da DLL
-            static UINT zoom = RegisterWindowMessageW(L"MacJanelaAmpliar");
-            if (!GetPropW(target, L"MacJanelaAmpliada")) PostMessageW(target, zoom, 0, 0);
-            SetForegroundWindow(target);
-        } else Place(target, a);
-        break;
+    case 1: Place(target, a); break;
     case 2: {
         RECT wr, v = Visible(target, wr);
         LONG w = std::min(v.right - v.left, a.right - a.left), hh = std::min(v.bottom - v.top, a.bottom - a.top);
@@ -362,7 +353,7 @@ void Executar(HWND target, int id) {
         SetForegroundWindow(target);
         break;
     }
-    case 40: ShowWindow(target, SW_MAXIMIZE); SetForegroundWindow(target); break;  // Tela Inteira
+    case 40: ShowWindowAsync(target, SW_MAXIMIZE); SetForegroundWindow(target); break;
     case 41: Place(target, { mi.rcMonitor.left, a.top, cx, a.bottom }); break;      // Esquerda da Tela
     case 42: Place(target, { cx, a.top, mi.rcMonitor.right, a.bottom }); break;     // Direita da Tela
     }

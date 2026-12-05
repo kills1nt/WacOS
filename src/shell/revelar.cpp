@@ -68,6 +68,7 @@ void Worker() {
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);  // cria a fila antes de o gancho postar
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         POINT pt{ (short)LOWORD(msg.lParam), (short)HIWORD(msg.lParam) };
+        if (msg.message == WM_RV_DOWN || msg.message == WM_RV_UP) ilha::BotaoMouse(msg.message == WM_RV_DOWN, pt);
         if (msg.message == WM_RV_DOWN) {
             if (notificacoes::IsOpen()) {  // diagnóstico: onde o clique cai com a Central aberta (clique que "não chegava")
                 HWND at = WindowFromPoint(pt); wchar_t c[64] = {}; if (at) GetClassNameW(GetAncestor(at, GA_ROOT), c, 64);
@@ -75,6 +76,7 @@ void Worker() {
             }
             g_down = pt;
             g_downOnDesk = IsDesktopWindow(WindowFromPoint(pt));
+            if (g_downOnDesk && spotlight::IsOpen()) spotlight::ClickedDesktop();
         } else if (msg.message == WM_RV_UP && g_downOnDesk) {
             g_downOnDesk = false;
             if (std::abs(pt.x - g_down.x) <= 4 && std::abs(pt.y - g_down.y) <= 4)  // clique, não arrasto de seleção
@@ -255,6 +257,8 @@ void PlaceThumbs(float k) {
 
 // mostra a camada com a mesa e as janelas na posição k
 void ShowOverlay(float k) {
+    auto alheias = shell::AlheiasNoTopo();  // a camada, o Dock e a barra sobem: as "sempre por cima" de outros apps voltam por cima (issue #33)
+    struct Fim { std::vector<HWND>& a; ~Fim() { shell::DevolveAlheias(a); } } fim{ alheias };
     ClearThumbs();
     FreePhotos();
     SetWindowPos(g_ov, HWND_TOPMOST, g_ovRect.left, g_ovRect.top, g_ovRect.right - g_ovRect.left, g_ovRect.bottom - g_ovRect.top, SWP_NOACTIVATE);
@@ -356,7 +360,7 @@ void Step() {
         if (back) {
             g_revealed = false;
             if (!g_moved.empty() && IsWindow(g_moved.front().h)) {  // a que estava na frente volta a ter o foco
-                keybd_event(VK_MENU, 0, 0, 0); SetForegroundWindow(g_moved.front().h); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+                shell::TrazPraFrente(g_moved.front().h);
             }
             g_moved.clear();
         }
@@ -488,7 +492,8 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 void HookThread() {
-    g_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseHook, GetModuleHandleW(nullptr), 0);
+    shell::ThreadDeGancho();
+    g_hook =SetWindowsHookExW(WH_MOUSE_LL, MouseHook, GetModuleHandleW(nullptr), 0);
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {}
     if (g_hook) UnhookWindowsHookEx(g_hook);
@@ -498,6 +503,7 @@ void HookThread() {
 }  // namespace
 
 void revelar::Start() {
+    if (g_wnd) return;  // já ligado (o main.cpp chama de novo quando o ajuste sai de "Nunca")
     if (shell::Setting(L"clique_mostra_mesa", L"palco") == L"0") return;  // "Nunca": nem o gancho do mouse
     WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = shell::inst; wc.lpszClassName = L"ShellRevelar";
     RegisterClassW(&wc);

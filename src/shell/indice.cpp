@@ -4,6 +4,7 @@
 // varredura nova roda em segundo plano; depois, mudanças nas pastas refazem o índice (no máximo a
 // cada 2 minutos). A busca é uma passada na memória: milissegundos mesmo com centenas de milhares de itens.
 #include "shell.h"
+#include "../comum/nuvem.h"
 #include <shlobj.h>
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,8 @@ Index g_idx;
 std::atomic<bool> g_ready{ false };
 size_t g_dead;  // itens apagados (nome vazio) desde a última varredura completa
 std::wstring g_file;
+ULONGLONG AgoraFt() { FILETIME f; GetSystemTimeAsFileTime(&f); return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
+std::atomic<ULONGLONG> g_ultimaCompleta{ 0 };
 
 // tabela caractere → minúscula sem acento (a busca compara por ela, sem guardar uma cópia dos nomes)
 const wchar_t* FoldTable() {
@@ -98,7 +101,7 @@ template <class F> void List(const std::wstring& path, bool top, bool profile, F
         if ((n[0] == L'.' && !n[1]) || (n[0] == L'.' && n[1] == L'.' && !n[2])) continue;
         bool dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM && dir) continue;
-        if (dir && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;  // junções (evita voltas)
+        if (dir && nuvem::ReparseDeDesvio(fd)) continue;  // junções e links (evita voltas; pastas da nuvem entram)
         if (dir && SkipDir(n, top, profile)) continue;
         size_t len = wcslen(n);
         if (len > 0xFFFF) continue;
@@ -187,6 +190,7 @@ void Rebuild() {
     ix.nodes.shrink_to_fit();   // sem a folga do crescimento (o texto dobrava de capacidade: dezenas de MB a mais)
     ix.names.shrink_to_fit();
     Save(ix);
+    g_ultimaCompleta = AgoraFt();
     { std::unique_lock<std::shared_mutex> l(g_mx); g_idx = std::move(ix); g_dead = 0; }
     g_ready = true;
     Log(L"índice: %zu itens em %lu ms (%ls)", n, GetTickCount() - t0, perRoot.c_str());
@@ -318,6 +322,12 @@ bool Incremental(const std::vector<std::wstring>& dirs) {
         }
         for (auto& [id, mt] : touch) if (id < N) ix.nodes[id].mtime = mt;
         uint32_t base = N, nameBase = (uint32_t)ix.names.size();
+        // depois do shrink_to_fit da carga, o primeiro acréscimo dobrava a capacidade (achado no teste do Rust: 74 → 147
+        // MB): cresce só o que falta, com ~1,5% de folga para as próximas atualizações
+        if (ix.names.size() + add.names.size() > ix.names.capacity())
+            ix.names.reserve(ix.names.size() + add.names.size() + (ix.names.size() + add.names.size()) / 64);
+        if (ix.nodes.size() + add.nodes.size() > ix.nodes.capacity())
+            ix.nodes.reserve(ix.nodes.size() + add.nodes.size() + (ix.nodes.size() + add.nodes.size()) / 64);
         for (auto n : add.nodes) {
             if (n.parent != UINT32_MAX && (n.parent & LOCAL)) n.parent = (n.parent & ~LOCAL) + base;
             n.name += nameBase;
@@ -366,7 +376,7 @@ std::vector<Watch*> MakeWatches() {
         HANDLE f = FindFirstFileExW((root + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
         if (f == INVALID_HANDLE_VALUE) continue;
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SYSTEM))) continue;
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) || nuvem::ReparseDeDesvio(fd)) continue;
             if ((fd.cFileName[0] == L'.' && (!fd.cFileName[1] || fd.cFileName[1] == L'.')) || SkipDir(fd.cFileName, true, profile)) continue;
             add(root + L"\\" + fd.cFileName, root, profile, true);
         } while (FindNextFileW(f, &fd));
@@ -380,13 +390,36 @@ void FreeWatches(std::vector<Watch*>& ws) {
     ws.clear();
 }
 
+// Marca de "o Shell estava rodando com o índice em dia" (indice.db.vivo): o horário da última volta do vigia e o da
+// última varredura completa (FILETIMEs). O indice.db só é gravado quando muda (no máximo a cada 10 min), então a data
+// dele não dizia se o Shell acabou de fechar: cada reinício depois de 15 min sem gravar varria os ~940 mil itens de
+// todos os discos (3,6 min de disco, 22/11/2026, com dezenas de reinícios no dia).
+void GravaVivo() {
+    ULONGLONG v[2] = { AgoraFt(), g_ultimaCompleta.load() };
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (g_file + L".vivo").c_str(), L"wb") || !f) return;
+    fwrite(v, sizeof(v), 1, f);
+    fclose(f);
+}
+bool LeVivo(ULONGLONG& vivo, ULONGLONG& completa) {
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (g_file + L".vivo").c_str(), L"rb") || !f) return false;
+    ULONGLONG v[2] = {};
+    bool ok = fread(v, sizeof(v), 1, f) == 1;
+    fclose(f);
+    vivo = v[0]; completa = v[1];
+    return ok;
+}
+
 void Watcher() {
     std::vector<Watch*> ws = MakeWatches();
     DWORD drives = GetLogicalDrives();
     DWORD lastChange = 0, lastBuild = GetTickCount(), lastSave = GetTickCount();
     std::set<std::wstring> pending;  // pastas que mudaram (caminho completo)
     bool full = false, unsaved = false;
+    DWORD vivoAt = 0;
     for (;;) {
+        if (!vivoAt || GetTickCount() - vivoAt > 60000) { vivoAt = GetTickCount() | 1; GravaVivo(); }
         std::vector<HANDLE> evs;
         for (auto* w : ws) evs.push_back(w->ev);
         DWORD r = WAIT_TIMEOUT;
@@ -469,10 +502,33 @@ void indice::Start() {
             // junto com o boot por ~3 minutos, disputando disco com o Windows e os apps)
             Sleep(GetTickCount64() < 10 * 60 * 1000 ? 4 * 60 * 1000 : 30 * 1000);
         }
-        while (jogo::Ativo()) Sleep(5000);  // a varredura da abertura (disco inteiro) espera o jogo fechar
-        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
-        Rebuild();  // atualiza o que mudou enquanto o Shell estava fechado
-        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        // O Shell só reiniciou (o índice foi gravado há pouco pelo vigia das pastas): quase nada mudou com ele fechado,
+        // e a varredura do disco inteiro sai cara (milhões de itens, segundos de CPU, o dobro da memória do índice
+        // enquanto monta, e o arquivo todo gravado de novo). Vai direto para o vigia. Fechado por mais tempo, ou sem
+        // o arquivo, a varredura roda como antes (PR #22 apontou, 21/11/2026).
+        bool recente = false;
+        ULONGLONG vivo = 0, completa = 0;
+        if (loaded && LeVivo(vivo, completa)) {
+            const ULONGLONG agora = AgoraFt(), min = 60ULL * 10000000;
+            g_ultimaCompleta = completa;
+            // o vigia estava rodando há menos de 15 min e a última varredura completa tem menos de 24 h
+            recente = agora > vivo && agora - vivo < 15 * min && completa && agora - completa < 24 * 60 * min;
+        } else if (loaded) {
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            if (GetFileAttributesExW(g_file.c_str(), GetFileExInfoStandard, &fa)) {
+                FILETIME agora; GetSystemTimeAsFileTime(&agora);
+                ULONGLONG a = ((ULONGLONG)agora.dwHighDateTime << 32) | agora.dwLowDateTime;
+                ULONGLONG f = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                recente = a > f && a - f < 15ULL * 60 * 10000000;  // gravado há menos de 15 min (antes da espera acima)
+            }
+        }
+        if (recente) Log(L"índice: gravado há pouco (o Shell só reiniciou): sem a varredura completa");
+        else {
+            while (jogo::Ativo()) Sleep(5000);  // a varredura da abertura (disco inteiro) espera o jogo fechar
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+            Rebuild();  // atualiza o que mudou enquanto o Shell estava fechado
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        }
         Watcher();
     }).detach();
 }

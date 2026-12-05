@@ -14,7 +14,7 @@
 
 namespace {
 
-const UINT WM_PL_ICON = WM_APP + 81, WM_PL_FRAME = WM_APP + 82;
+const UINT WM_PL_ICON = WM_APP + 81, WM_PL_FRAME = WM_APP + 82, WM_PL_REFOCO = WM_APP + 83;
 const int COLS = 6;
 int MAXN = 18;      // Downloads: 18; a pilha Aplicativos do Leopard mostra mais (g_apps)
 bool g_apps;        // Leopard: a pasta Aplicativos da Dock como Pilha em Grade (os atalhos do Menu Iniciar)
@@ -379,7 +379,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::wstring p;
             { std::lock_guard<std::mutex> lk(g_mx); if (hv < (int)g_files.size()) p = g_files[hv].path; }
             Hide();
-            if (!p.empty() && !AbrirNoAppMac(p)) ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (!p.empty() && !AbrirNoAppMac(p)) shell::Abrir(L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         return 0;
     }
@@ -392,7 +392,21 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             quicklook::Toggle(p);
         }
         return 0;
-    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) Hide(); return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) {
+            // issue #314: logo depois de abrir, o clique no Dock (que soltou depois) às vezes ativava o Dock e a pilha
+            // fechava na hora. Perdeu o foco para uma janela nossa sem clique novo: pega de volta em vez de fechar
+            HWND to = (HWND)l; if (!to) to = GetForegroundWindow();
+            bool clicou = GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0;
+            if (g_open && !g_closing && to && shell::Nossa(to) && !clicou && anim::Now() - g_openAt < 700) {
+                Log(L"pilha: o foco foi para outra janela do Shell logo depois de abrir; pegando de volta");
+                PostMessageW(h, WM_PL_REFOCO, 0, 0);
+                return 0;
+            }
+            Hide();
+        }
+        return 0;
+    case WM_PL_REFOCO: if (g_open && !g_closing) { SetForegroundWindow(h); SetFocus(h); } return 0;
     case WM_CLOSE: Hide(true); return 0;  // nunca destruir: a janela é reaproveitada (destruída, os cliques no Dock paravam)
     }
     return DefWindowProcW(h, m, w, l);
@@ -526,7 +540,7 @@ void ShowList(POINT anchor) {
     POINT pt = MenuPt(anchor, (int)std::lround((m.size() * 22 + 14) * Sc()));
     int id = ctxmenu::ShowItems(g_wnd, pt, m);
     if (id == 30) OpenDownloadsInFinder();
-    else if (id >= 5000 && id - 5000 < (int)files.size() && !AbrirNoAppMac(files[id - 5000])) ShellExecuteW(nullptr, L"open", files[id - 5000].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    else if (id >= 5000 && id - 5000 < (int)files.size() && !AbrirNoAppMac(files[id - 5000])) shell::Abrir(L"open", files[id - 5000].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 }  // namespace

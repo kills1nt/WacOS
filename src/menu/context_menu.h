@@ -59,6 +59,8 @@ struct Result {
 // full = todas as opções na ordem do Windows (Shift+clique direito).
 Result Show(HWND owner, POINT screenPt, const std::wstring& folder,
             const std::vector<std::wstring>& paths, bool full);
+Result Show(HWND owner, POINT screenPt, const std::wstring& folder,
+            const std::vector<std::wstring>& paths, bool full, bool interceptUninstall);
 
 // Menu com itens do próprio app (Agrupar por, Ações...), no mesmo visual. Devolve o id
 // escolhido ou 0. Submenus de um nível.
@@ -75,6 +77,9 @@ struct Item {
     // amostra de cor à esquerda do nome (seletor de cor do TextEdit): 0xFFRRGGBB = a cor; SWATCH_AUTO = "Automática"
     // (metade preta, metade branca); 0 = nenhuma
     UINT32 swatch = 0;
+    // imagem na coluna do ícone (lista da bandeja): img x img pixels BGRA pré-multiplicados, desenhada em 16 pt
+    std::vector<BYTE> imgPx;
+    UINT img = 0;
 };
 const UINT32 SWATCH_AUTO = 0xFE000000;
 int ShowItems(HWND owner, POINT screenPt, const std::vector<Item>& items);

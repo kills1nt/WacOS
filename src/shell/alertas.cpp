@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include "../comum/idioma.h"
+#include "../comum/simbolos.h"
 
 namespace {
 
@@ -39,6 +40,7 @@ IUIAutomation* g_uia;
 
 struct State {
     HWND target = nullptr;                 // a janela do Explorer
+    HWND owner = nullptr;                  // parent of an in-shell modal alert
     std::function<void()> onYes;           // pergunta do próprio Shell (sem janela original)
     std::wstring title, info, yes, no;
     float titleH = 0, infoH = 0;
@@ -60,6 +62,7 @@ void SetIcon(const std::wstring& exe) {
     if (g.icon) { g.icon->Release(); g.icon = nullptr; }
     g.px.clear(); g.iw = g.ih = 0;
     g.iconOf = exe;
+    if (exe == L"sym:pc") return;  // desenhado na hora (DrawIcone)
     if (exe.rfind(L"pack:", 0) == 0) {  // ícone do pacote (ex.: o computador no alerta de desligar)
         std::wstring png = ui::PackIcon(exe.substr(5));
         if (png.empty() || !ui::LoadPng(png, g.iw, g.ih, g.px)) ui::ShellImage(L"shell:MyComputerFolder", 128, g.iw, g.ih, g.px, true);
@@ -100,6 +103,24 @@ float TextH(const std::wstring& s, float size, DWRITE_FONT_WEIGHT w, float width
     if (tf && SUCCEEDED(ui::dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, width, 4000, &lay))) { DWRITE_TEXT_METRICS m; lay->GetMetrics(&m); h = m.height; lay->Release(); }
     if (tf) tf->Release();
     return h;
+}
+
+// O ícone no lugar r. "sym:pc": o computador em alumínio do Sobre Este Mac no modo "este PC" (o padrão), o mesmo dos
+// Ajustes; antes o alerta de desligar/reiniciar mostrava sempre a foto do Mac Studio (issue #8, carlosjrrr, 22/11/2026)
+void DrawIcone(ID2D1DeviceContext* dc, D2D1_RECT_F r) {
+    if (g.iconOf == L"sym:pc") {
+        bool dark = ui::Dark();
+        D2D1_GRADIENT_STOP st[2] = { { 0, dark ? D2D1::ColorF(0.86f, 0.86f, 0.88f, 1) : D2D1::ColorF(0.62f, 0.62f, 0.65f, 1) },
+                                     { 1, dark ? D2D1::ColorF(0.58f, 0.58f, 0.61f, 1) : D2D1::ColorF(0.36f, 0.36f, 0.39f, 1) } };
+        ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
+        if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
+            SUCCEEDED(dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.bottom }), gs, &lb)))
+            simbolo::Draw(dc, L"desktopcomputer", r, lb);
+        if (lb) lb->Release();
+        if (gs) gs->Release();
+        return;
+    }
+    if (g.icon) dc->DrawBitmap(g.icon, r, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
 }
 
 // Alerta do macOS 26 (Tahoe), medido na referência do usuário (alerta de 260 pt de largura): ícone de 52 pt no canto
@@ -193,7 +214,7 @@ void Paint() {
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, AW, H), R, R), br);
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.40f));
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, AW - 0.5f, H - 0.5f), R - 0.5f, R - 0.5f), br, 1);
-        if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(24, L_TOP, 24 + 64, L_TOP + 64), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        DrawIcone(dc, D2D1::RectF(24, L_TOP, 24 + 64, L_TOP + 64));
         IDWriteTextFormat* tb = ui::FormatFace(L"Lucida Sans Unicode", 13, DWRITE_FONT_WEIGHT_BOLD);
         IDWriteTextFormat* ti = ui::FormatFace(L"Lucida Sans Unicode", 11, DWRITE_FONT_WEIGHT_NORMAL);
         for (auto* f : { tb, ti }) if (f) { f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR); }
@@ -262,7 +283,7 @@ void Paint() {
             dc->FillEllipse(D2D1::Ellipse(c, 7, 7), br);
             semaforo::Gloss(dc, c, 7, br);
         }
-        if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(20, 36, 52, 68), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        DrawIcone(dc, D2D1::RectF(20, 36, 52, 68));
         IDWriteTextFormat* ti = ui::Format(13, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
         if (ti) ti->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         br->SetColor(text);
@@ -301,7 +322,7 @@ void Paint() {
     }
     if (GoldenAlert()) {
         D2D1_COLOR_F text = ui::ArkeUI() ? ui::K().ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
-        if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(G_IX, G_IY, G_IX + G_ICON, G_IY + G_ICON), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        DrawIcone(dc, D2D1::RectF(G_IX, G_IY, G_IX + G_ICON, G_IY + G_ICON));
         float y = G_IY + G_ICON + 19;
         IDWriteTextFormat* tb = ui::Format(13, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
         IDWriteTextFormat* ti = ui::Format(13, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -351,7 +372,7 @@ void Paint() {
     }
     if (TahoeAlert()) {
         D2D1_COLOR_F text = ui::ArkeUI() ? ui::K().ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
-        if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(AW / 2 - T_ICON / 2, T_TOP, AW / 2 + T_ICON / 2, T_TOP + T_ICON), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        DrawIcone(dc, D2D1::RectF(AW / 2 - T_ICON / 2, T_TOP, AW / 2 + T_ICON / 2, T_TOP + T_ICON));
         float y = T_TOP + T_ICON + 12;
         IDWriteTextFormat* tb = ui::Format(13, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
         IDWriteTextFormat* ti = ui::Format(11, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -398,7 +419,7 @@ void Paint() {
         return;
     }
     float cx = AW / 2;
-    if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(cx - AICON / 2, APAD, cx + AICON / 2, APAD + AICON), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+    DrawIcone(dc, D2D1::RectF(cx - AICON / 2, APAD, cx + AICON / 2, APAD + AICON));
     D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.86f);
     float y = APAD + AICON + 12;
     IDWriteTextFormat* tb = ui::Format(13, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -456,6 +477,11 @@ void Close() {
     ShowWindow(g_back, SW_HIDE);
     KillTimer(g_wnd, 1);
     g.target = nullptr;
+    if (g.owner && IsWindow(g.owner)) {
+        EnableWindow(g.owner, TRUE);
+        SetForegroundWindow(g.owner);
+    }
+    g.owner = nullptr;
     g.onYes = nullptr;
     g.idYes = g.idNo = g.idThird = 0;
     g.taskDlg = false;
@@ -475,12 +501,15 @@ void Answer(bool yes, bool third = false) {
     RECT back{}; GetWindowRect(g_wnd, &back);
     Close();
     if (onYes) { if (yes) onYes(); return; }
+    // Rede de segurança para todos os jeitos de responder: se a original não fechar logo depois da resposta (botão não
+    // achado, programa ocupado), ela volta para a tela no lugar do alerta. Antes só o TaskDialog tinha isso, e uma
+    // confirmação do Explorador num Windows em outro idioma ("Sí"/"Ja") ficava escondida em -32000 com a cópia parada.
+    if (t && IsWindow(t)) { g_pendente = t; g_pendentePos = back; SetTimer(g_wnd, 3, 1500, nullptr); }
     if (idYes) {  // caixa de mensagem comum: o clique no botão original
         int id = (third && idThird) ? idThird : (yes || !idNo) ? idYes : idNo;
         if (t && IsWindow(t)) {
             if (taskDlg) {  // TaskDialog: o "clique" documentado; se ela não fechar, volta para a tela (ninguém fica preso)
                 PostMessageW(t, WM_USER + 102 /*TDM_CLICK_BUTTON*/, id, 0);
-                g_pendente = t; g_pendentePos = back;
                 SetTimer(g_wnd, 3, 800, nullptr);
             } else PostMessageW(t, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), (LPARAM)GetDlgItem(t, id));
         }
@@ -503,7 +532,9 @@ void Answer(bool yes, bool third = false) {
             if (name) SysFreeString(name);
             s.erase(std::remove(s.begin(), s.end(), L'&'), s.end());
             for (auto& c : s) c = towlower(c);
-            bool isYes = s == L"yes" || s == L"sim", isNo = s == L"no" || s == L"não" || s == L"nao";
+            // os nomes dos botões no idioma do Windows (os outros caem na rede de segurança acima: a original volta)
+            bool isYes = s == L"yes" || s == L"sim" || s == L"sí" || s == L"si" || s == L"oui" || s == L"ja" || s == L"tak" || s == L"evet" || s == L"да",
+                 isNo = s == L"no" || s == L"não" || s == L"nao" || s == L"non" || s == L"nein" || s == L"nie" || s == L"hayır" || s == L"нет";
             if ((yes && isYes) || (!yes && isNo)) {
                 IUIAutomationInvokePattern* inv = nullptr;
                 if (SUCCEEDED(e->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&inv))) && inv) { inv->Invoke(); inv->Release(); }
@@ -531,9 +562,68 @@ bool HasDirectUI(HWND dlg) {
     return f;
 }
 
+// Os textos dessas confirmações no idioma do Windows, lidos do shell32/comdlg32: antes só reconhecia inglês e
+// português, e no Windows em espanhol a caixa ficava a do Windows com a barra do Mac por cima (#441, #451).
+std::wstring TextoSis(const wchar_t* dll, UINT id) {
+    HMODULE m = GetModuleHandleW(dll);
+    if (!m) m = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const wchar_t* t = nullptr;
+    int n = m ? LoadStringW(m, id, (LPWSTR)&t, 0) : 0;
+    return n > 0 && t ? std::wstring(t, n) : std::wstring();
+}
+std::wstring Minusc(std::wstring s) { for (auto& c : s) c = towlower(c); return s; }
+std::wstring Comeco(const std::wstring& s) { return Minusc(s.substr(0, s.find_first_of(L"%\n\r"))); }  // até o 1º %n
+struct TextosSis {
+    std::vector<std::wstring> titulos, apagar, lixeira;
+    std::wstring salvar, existeAntes, existeDepois;  // "%1 already exists." → "" e " already exists."
+};
+const TextosSis& Sis() {
+    static const TextosSis t = [] {
+        TextosSis r;
+        for (UINT id : { 16792u, 16793u, 16877u, 16884u, 16934u, 16979u }) {  // Delete File/Folder/Multiple Items/Shortcut/Item
+            std::wstring s = TextoSis(L"shell32.dll", id);
+            if (!s.empty()) r.titulos.push_back(s);
+        }
+        r.salvar = TextoSis(L"comdlg32.dll", 435);  // Confirm Save As
+        if (!r.salvar.empty()) r.titulos.push_back(r.salvar);
+        for (UINT id : { 16724u, 16725u, 16731u, 16800u, 16855u, 16977u, 16983u, 16984u }) {  // "...permanently delete..."
+            std::wstring s = Comeco(TextoSis(L"shell32.dll", id));
+            if (s.size() > 8) r.apagar.push_back(s);
+        }
+        for (UINT id : { 16722u, 16723u, 16730u, 16798u }) {  // "...move ... to the Recycle Bin?"
+            std::wstring s = Comeco(TextoSis(L"shell32.dll", id));
+            if (s.size() > 8) r.lixeira.push_back(s);
+        }
+        std::wstring e = TextoSis(L"comdlg32.dll", 257);  // "%1 already exists.\nDo you want to replace it?"
+        size_t a = e.find(L"%1");
+        if (a != std::wstring::npos) {
+            size_t f = e.find_first_of(L"\n\r", a);
+            r.existeAntes = Minusc(e.substr(0, a));
+            r.existeDepois = Minusc(e.substr(a + 2, f == std::wstring::npos ? std::wstring::npos : f - a - 2));
+            while (!r.existeDepois.empty() && (r.existeDepois.back() == L'.' || r.existeDepois.back() == L' ')) r.existeDepois.pop_back();
+            if (r.existeDepois.size() < 4) r.existeDepois.clear();
+        }
+        return r;
+    }();
+    return t;
+}
+bool ComecaCom(const std::wstring& l, const std::vector<std::wstring>& v) {
+    for (auto& p : v) if (l.compare(0, p.size(), p) == 0) return true;
+    return false;
+}
+
+// A posição original fica numa propriedade da própria janela (de outro programa). O vigia encerra o Shell travado
+// sem passar pelo Stop: a caixa ficava em -32000 para sempre e o programa, esperando a resposta, parecia travado.
+// O Shell novo (alertas::Create) devolve à tela as que ficaram assim.
+void GuardaLugar(HWND dlg, const RECT& wr) {
+    if (wr.left <= -30000) return;
+    SetPropW(dlg, L"ShellAlertaX", (HANDLE)(INT_PTR)(wr.left + 40000));
+    SetPropW(dlg, L"ShellAlertaY", (HANDLE)(INT_PTR)(wr.top + 40000));
+}
+
 // textos da janela original (pergunta, nome do arquivo) e o alerta do Mac no lugar
 void Take(HWND dlg) {
-    if (g.target) return;
+    if (Aberto()) return;
     // Os textos direto dos Static da janela (caixas de mensagem como a "Confirm Save As" do Ableton). A UI
     // Automation voltava vazia nelas e a caixa ficava a do Windows (16/11/2026); ela segue para as do Explorer.
     std::vector<std::wstring> texts;
@@ -573,7 +663,8 @@ void Take(HWND dlg) {
     std::wstring q, file;
     // substituir: "x.wav already exists." / "x.wav já existe." + "Do you want to replace it?"
     wchar_t cap[128] = {}; GetWindowTextW(dlg, cap, 128);
-    bool saveAs = !_wcsicmp(cap, L"Confirm Save As") || !_wcsicmp(cap, L"Confirmar Salvar como");
+    bool saveAs = !_wcsicmp(cap, L"Confirm Save As") || !_wcsicmp(cap, L"Confirmar Salvar como") ||
+                  (!Sis().salvar.empty() && !_wcsicmp(cap, Sis().salvar.c_str()));
     bool achou = false;
     std::wstring name;
     for (auto& t : texts) {
@@ -581,8 +672,13 @@ void Take(HWND dlg) {
         for (auto& c : l) c = towlower(c);
         size_t at = l.find(L" already exists");
         if (at == std::wstring::npos) at = l.find(L" já existe");
-        if (at == std::wstring::npos || at == 0) continue;
-        name = t.substr(0, at); achou = true;
+        if (at != std::wstring::npos && at > 0) { name = t.substr(0, at); achou = true; break; }
+        // no idioma do Windows: "<antes>nome<depois>" ("x.png ya existe.")
+        const auto& S = Sis();
+        if (S.existeDepois.empty() || l.compare(0, S.existeAntes.size(), S.existeAntes)) continue;
+        at = l.find(S.existeDepois, S.existeAntes.size());
+        if (at == std::wstring::npos || at <= S.existeAntes.size()) continue;
+        name = t.substr(S.existeAntes.size(), at - S.existeAntes.size()); achou = true;
         break;
     }
     // A do Abrir/Salvar novo (a do Ableton) é um TaskDialog: nem o texto nem a UI Automation leem por fora
@@ -612,6 +708,7 @@ void Take(HWND dlg) {
         SetIcon(ExeOf(dlg));
         RECT wr; GetWindowRect(dlg, &wr);
         // ASYNC: a janela é de outro programa; sem isto o Shell esperava a thread dela (e travava se ela estivesse ocupada)
+        GuardaLugar(dlg, wr);
         SetWindowPos(dlg, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         Show((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
         Log(L"alertas: confirmação de substituir no alerta do Mac (%ls%ls)", name.c_str(), g.taskDlg ? L", TaskDialog" : L"");
@@ -620,7 +717,8 @@ void Take(HWND dlg) {
     for (size_t i = 0; i < texts.size(); i++) {
         std::wstring l = texts[i];
         for (auto& c : l) c = towlower(c);
-        if (q.empty() && (l.find(L"are you sure") != std::wstring::npos || l.find(L"tem certeza") != std::wstring::npos)) {
+        if (q.empty() && (l.find(L"are you sure") != std::wstring::npos || l.find(L"tem certeza") != std::wstring::npos ||
+                          ComecaCom(l, Sis().apagar) || ComecaCom(l, Sis().lixeira))) {
             q = texts[i];
             if (i + 1 < texts.size() && texts[i + 1].find(L':') == std::wstring::npos) file = texts[i + 1];
         }
@@ -631,8 +729,9 @@ void Take(HWND dlg) {
     }
     std::wstring lq = q;
     for (auto& c : lq) c = towlower(c);
-    bool permanent = lq.find(L"permanent") != std::wstring::npos;
-    bool toBin = lq.find(L"recycle bin") != std::wstring::npos || lq.find(L"lixeira") != std::wstring::npos;
+    bool permanent = lq.find(L"permanent") != std::wstring::npos || ComecaCom(lq, Sis().apagar);
+    bool toBin = !permanent && (lq.find(L"recycle bin") != std::wstring::npos || lq.find(L"lixeira") != std::wstring::npos ||
+                                ComecaCom(lq, Sis().lixeira));
     int count = 0;
     for (size_t i = 0; i < lq.size(); i++) if (iswdigit(lq[i])) { count = _wtoi(lq.c_str() + i); break; }
     std::wstring what = !file.empty() && count == 0 ? L"“" + file + L"”" : count > 1 ? Tr(L"estes ") + std::to_wstring(count) + Tr(L" itens") : Tr(L"este item");
@@ -655,6 +754,7 @@ void Take(HWND dlg) {
     SetIcon(L"");
     // a janela original sai da tela (continua viva, esperando a resposta); sem esperar a thread dela
     RECT wr; GetWindowRect(dlg, &wr);
+    GuardaLugar(dlg, wr);
     SetWindowPos(dlg, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     Show((wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2);
     Log(L"alertas: confirmação do Explorer no alerta do Mac (%ls)", g.title.c_str());
@@ -678,7 +778,7 @@ std::wstring Rotulo(const std::wstring& s) {  // botões do Windows em inglês �
     return s;
 }
 void TakeMessage(HWND dlg) {
-    if (g.target || !IsWindowVisible(dlg)) return;
+    if (Aberto() || !IsWindowVisible(dlg)) return;
     struct F { HWND text = nullptr; HWND btn[4]{}; int ids[4]{}; int n = 0; bool outro = false; } f;
     EnumChildWindows(dlg, [](HWND c, LPARAM l) -> BOOL {
         auto* f = (F*)l;
@@ -727,6 +827,7 @@ void TakeMessage(HWND dlg) {
     RECT wr; GetWindowRect(dlg, &wr);
     // sem esperar a thread do programa: o Ableton ocupado (escaneando plugins) com a caixa do Kontakt aberta
     // deixava o Shell parado até o vigia derrubá-lo (12/11/2026)
+    GuardaLugar(dlg, wr);
     if (!SetWindowPos(dlg, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)) {  // não deixou mexer (elevado)
         g.target = nullptr; g.idYes = g.idNo = 0; g.single = false;
         return;
@@ -740,7 +841,7 @@ void Show(int cx, int cy) {
     g.titleH = TextH(g.title, 13, GoldenWide() ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_BOLD, inner);
     g.infoH = TextH(g.info, GoldenAlert() ? 13.f : 11.f, DWRITE_FONT_WEIGHT_NORMAL, inner);
     g.hover = g.press = -1;
-    g.focus = 1;
+    g.focus = g.owner && !g.single ? 0 : 1;
     if (g.px.empty()) SetIcon(g.iconOf);
     float sc = Sc();
     int wpx = (int)std::lround(AW * sc), hpx = (int)std::lround(PanelH() * sc);
@@ -777,9 +878,9 @@ void Show(int cx, int cy) {
 }  // namespace
 
 // pergunta do próprio Shell (Esvaziar Lixeira do Dock): o mesmo alerta, no meio da tela
-void alertas::Confirm(const std::wstring& title, const std::wstring& info, const std::wstring& yes, std::function<void()> onYes, const std::wstring& icon) {
-    if (g.target) return;  // já tem um alerta aberto
-    g.title = title; g.info = info; g.yes = yes; g.no = Tr(L"Cancelar");
+bool alertas::Confirm(const std::wstring& title, const std::wstring& info, const std::wstring& yes, std::function<void()> onYes, const std::wstring& icon, const std::wstring& no) {
+    if (g.target || g.onYes) return false;  // já tem um alerta aberto
+    g.title = title; g.info = info; g.yes = yes; g.no = no.empty() ? std::wstring(Tr(L"Cancelar")) : no;
     g.onYes = std::move(onYes);
     SetIcon(icon);
     MONITORINFO mi{ sizeof(mi) };
@@ -787,6 +888,26 @@ void alertas::Confirm(const std::wstring& title, const std::wstring& info, const
     GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mi);
     Show((mi.rcWork.left + mi.rcWork.right) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 3);
     g.target = nullptr;
+    return true;
+}
+
+bool alertas::Prompt(HWND owner, const std::wstring& title, const std::wstring& info, const std::wstring& yes,
+                     std::function<void()> onYes, const std::wstring& icon, const std::wstring& cancel) {
+    if (!g_wnd || !owner || Aberto()) return false;
+    RECT bounds{};
+    if (!GetWindowRect(owner, &bounds)) return false;
+    g.owner = owner;
+    g.title = title;
+    g.info = info;
+    g.yes = yes;
+    g.no = cancel;
+    g.single = cancel.empty();
+    g.onYes = std::move(onYes);
+    SetIcon(icon);
+    EnableWindow(owner, FALSE);
+    Show((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2);
+    SetTimer(g_wnd, 1, 300, nullptr);
+    return true;
 }
 
 namespace {
@@ -799,6 +920,7 @@ bool IsDeleteDialog(HWND h) {
                     L"Excluir Arquivo", L"Excluir Pasta", L"Excluir Vários Itens", L"Excluir Atalho",
                     L"Confirm Save As", L"Confirmar Salvar como", L"Confirmar Salvar Como" })
         if (!_wcsicmp(t, s)) return true;
+    for (auto& s : Sis().titulos) if (!_wcsicmp(t, s.c_str())) return true;  // no idioma do Windows
     return false;
 }
 
@@ -828,11 +950,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_pendente = nullptr;
             return 0;
         }
-        if (g.target && !IsWindow(g.target)) Close();
+        if ((g.target && !IsWindow(g.target)) || (g.owner && !IsWindow(g.owner))) Close();
         return 0;
+    case WM_CLOSE: Answer(false); return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE) Answer(false);
-        else if (w == VK_RETURN) Answer(true);
+        else if (w == VK_RETURN) Answer(!g.owner || g.focus == 1);
         else if (w == VK_SPACE) { if (g.focus == 2) Answer(false, true); else Answer(g.focus == 1); }
         else if ((w == VK_TAB || w == VK_LEFT || w == VK_RIGHT || w == VK_DOWN || w == VK_UP) && !g.single) {
             if (g.idThird) g.focus = g.focus == 1 ? 2 : g.focus == 2 ? 0 : 1;
@@ -880,6 +1003,16 @@ bool alertas::Create(HINSTANCE hi) {
     g_wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Alerta", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     g_back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, bc.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     if (!g_wnd || !g_back) return false;
+    // caixas que um Shell encerrado à força deixou fora da tela (GuardaLugar) voltam para onde estavam
+    EnumWindows([](HWND h, LPARAM) -> BOOL {
+        HANDLE x = GetPropW(h, L"ShellAlertaX"), y = GetPropW(h, L"ShellAlertaY");
+        RECT r;
+        if (x && y && IsWindowVisible(h) && !IsIconic(h) && GetWindowRect(h, &r) && r.left <= -30000) {
+            SetWindowPos(h, HWND_TOP, (int)(INT_PTR)x - 40000, (int)(INT_PTR)y - 40000, 0, 0, SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+            Log(L"alertas: caixa deixada fora da tela por um Shell anterior voltou");
+        }
+        return TRUE;
+    }, 0);
     g_glass = backdrop::Attach(g_back);
     if (!g_glass) {
         DestroyWindow(g_back);

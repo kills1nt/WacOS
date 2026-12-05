@@ -88,6 +88,7 @@ inline bool MarcasDeJogo(const std::wstring& pasta) {
         L"BEClient.dll", L"EasyAntiCheat", L"BattlEye", L"EasyAntiCheat_EOS_Setup.exe", L"start_protected_game.exe",
         L"discord_game_sdk.dll", L"bink2w64.dll", L"PhysX3_x64.dll", L"PhysX_64.dll", L"fmodstudio.dll", L"fmod.dll",
         L"amd_ags_x64.dll", L"nvngx_dlss.dll", L"sl.interposer.dll", L"xess.dll", L"libxess.dll",
+        L"SDL2.dll", L"SDL3.dll",  // jogos, portes e emuladores feitos com o SDL (issue #378: o issn_pc não ia à tela cheia)
     };
     for (auto f : F) if (Existe(pasta + L"\\" + f)) return true;
     return false;

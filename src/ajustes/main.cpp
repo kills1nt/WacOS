@@ -1,6 +1,7 @@
 ﻿// Ajustes do Sistema: janela, barra lateral, barra de ferramentas, grupos e controles no visual do
 // macOS Sequoia. As medidas vêm de capturas do Ajustes do Sequoia (janela de 715 pt de largura).
 #include "ajustes.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include "../menu/context_menu.h"
 #include "../comum/simbolos.h"
 #include "../comum/vsync.h"  // animation timers in step with the display (144/165 Hz)
@@ -12,12 +13,24 @@
 #include <wincodec.h>
 #include <set>
 #include <thread>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <cstdarg>
 #include "../comum/ampliacao.h"  // botão verde com a animação do ampliar do Shell
 #include "../comum/semaforo.h"
+#include "../comum/ajustes_arquivo.h"
 #include "../comum/leopard.h"  // tema Mac OS X Leopard: barra metálica de ponta a ponta
+
+// Libera o SetForegroundWindow (a última entrada foi nossa). Alt com uma tecla sem função (vkE8) no meio: Alt sozinho,
+// ao soltar, ligava a barra de menus do app da frente (Firefox, issue #8).
+static void LiberaFrente() {
+    keybd_event(VK_MENU, 0, 0, 0); keybd_event(0xE8, 0, 0, 0); keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+}
+
+// a folha com campo de texto (mais abaixo, fora do namespace)
+void AskText(const std::wstring& title, const std::wstring& message, const std::wstring& okLabel, bool password,
+             std::function<void(const std::wstring&)> ok, const std::wstring& prefill);
 
 namespace {
 
@@ -34,8 +47,18 @@ float SEARCH_Y = 52, ACCOUNT_Y = 90;
 const float SEARCH_H = 28, ACCOUNT_H = 50;
 const float PAD = 20, GROUP_R = 8, GROUP_GAP = 11;
 float ROW_H = 38;
-const UINT WM_APP_REBUILD = WM_APP + 1, WM_APP_BITMAP = WM_APP + 2;
-const UINT_PTR T_REFRESH = 1, T_ANIM = 2, T_CARET = 3, T_FRENTE = 4;  // T_FRENTE: vem para a frente depois de aparecer
+const UINT WM_APP_REBUILD = WM_APP + 1, WM_APP_BITMAP = WM_APP + 2, WM_APP_NA_INTERFACE = WM_APP + 3;
+const UINT_PTR T_REFRESH = 1, T_ANIM = 2, T_CARET = 3, T_FRENTE = 4, T_BARRA = 5;  // T_FRENTE: vem para a frente depois de aparecer
+// Indicador de rolagem do Mac (issue #29: "a barra de rolagem nem sempre aparece"; não havia nenhuma): aparece ao rolar
+// e some 0,9 s depois da última rolagem
+DWORD g_barraAte = 0;
+float MaxScroll();
+// issue #61 (sem roda do mouse não havia como rolar): como no Mac, o indicador também aparece com o ponteiro na borda
+// direita do conteúdo, fica mais largo e dá para arrastar; clicar no trilho pula uma tela. PgUp/PgDn/Home/End/Espaço rolam.
+bool g_barraHover = false;
+float g_barraPega = -1;  // arrastando: distância do clique ao topo do indicador (DIP); < 0 sem arrasto
+void BarraGeo(float maxS, float& top, float& h, float& by, float& bh);
+void LigaRelogio(HWND h);
 
 HWND g_hwnd;
 HINSTANCE g_inst;
@@ -135,8 +158,14 @@ std::map<std::wstring, std::wstring> g_settings;
 void Invalidate() { if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE); }
 double Qpf() { static LARGE_INTEGER f{}; if (!f.QuadPart) QueryPerformanceFrequency(&f); return (double)f.QuadPart; }
 // medida da rolagem (log "rolagem: ..."): quadros, tempo e quanto custa desenhar um quadro
-struct Rolagem { bool on = false; int n = 0; double soma = 0, pior = 0; LARGE_INTEGER ini{}, ult{}; } g_rol;
+struct Rolagem { bool on = false; int n = 0; double soma = 0, pior = 0, parte[6]{}; LARGE_INTEGER ini{}, ult{}; } g_rol;
+// partes do quadro (diagnóstico da rolagem, issue #29): 0 conteúdo, 1 cena desfocada, 2 barra lateral e resto, 3 EndDraw, 4 Present
+static LARGE_INTEGER g_marca;
+static void Marca(int k) { LARGE_INTEGER t; QueryPerformanceCounter(&t); if (g_rol.on && k >= 0) g_rol.parte[k] += (t.QuadPart - g_marca.QuadPart) * 1000.0 / Qpf(); g_marca = t; }
 D2D1_POINT_2F ToDip(int x, int y) { return { x / g_scale, y / g_scale }; }
+// A rolagem desenhada em pixel inteiro da tela. Com o passo a cada quadro do monitor (build-30), o deslocamento caía
+// em frações de pixel diferentes a cada quadro e o texto e as miniaturas da Aparência tremiam (issue #8, 22/11/2026).
+float RoloPx() { return std::round(g_scroll * g_scale) / g_scale; }
 bool In(const D2D1_RECT_F& r, D2D1_POINT_2F p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 D2D1_SIZE_F ClientDip() { RECT rc; GetClientRect(g_hwnd, &rc); return { rc.right / g_scale, rc.bottom / g_scale }; }
 D2D1_COLOR_F Rgb(UINT32 c, float a = 1) { return D2D1::ColorF(((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, a); }
@@ -153,17 +182,11 @@ bool ReadDark() {
 }
 
 void LoadSettings() {
-    g_settings.clear();
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, g_settingsPath.c_str(), L"r, ccs=UTF-8") || !fp) return;
-    wchar_t line[512];
-    while (fgetws(line, 512, fp)) {
-        std::wstring s = line;
-        while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L' ')) s.pop_back();
-        size_t eq = s.find(L'=');
-        if (eq != std::wstring::npos && !s.empty() && s[0] != L'#') g_settings[s.substr(0, eq)] = s.substr(eq + 1);
-    }
-    fclose(fp);
+    // linhas de qualquer tamanho: com fgetws(512) a apps_ordem do Launchpad era cortada e a próxima gravação salvava
+    // a lista cortada. Sem conseguir abrir (arquivo trocado naquele instante), fica o que já estava lido: zerar aqui
+    // fazia o SetSetting regravar o arquivo só com a chave nova.
+    std::map<std::wstring, std::wstring> novo;
+    if (ajarq::Ler(g_settingsPath, novo)) g_settings.swap(novo);
 }
 
 }  // namespace
@@ -211,11 +234,7 @@ void aj::SetSetting(const wchar_t* key, const std::wstring& v) {
     if (g_pendKey == key) { g_pendKey.clear(); if (g_hwnd) KillTimer(g_hwnd, T_SLIDE); }
     LoadSettings();  // o Shell também grava aqui: parte do arquivo atual
     g_settings[key] = v;
-    FILE* fp = nullptr;
-    if (!_wfopen_s(&fp, g_settingsPath.c_str(), L"w, ccs=UTF-8") && fp) {
-        for (auto& [k, val] : g_settings) fwprintf(fp, L"%ls=%ls\n", k.c_str(), val.c_str());
-        fclose(fp);
-    }
+    ajarq::Gravar(g_settingsPath, g_settings);  // atômico: o Shell nunca lê o arquivo pela metade
     // avisa o Shell (Dock, barra de menus) para reler os ajustes
     static UINT msg = RegisterWindowMessageW(L"ShellAjustesMudaram");
     HWND sh = FindWindowExW(HWND_MESSAGE, nullptr, L"ShellMensagens", nullptr);
@@ -233,6 +252,10 @@ void aj::SetSetting(const wchar_t* key, const std::wstring& v) {
     if (wcscmp(key, L"tema") == 0 || wcscmp(key, L"destaque") == 0) { g_dark = ReadDark(); }
 }
 
+void aj::NaInterface(std::function<void()> f) {
+    auto* p = new std::function<void()>(std::move(f));
+    if (!g_hwnd || !PostMessageW(g_hwnd, WM_APP_NA_INTERFACE, 0, (LPARAM)p)) delete p;
+}
 void aj::Rebuild() { if (g_hwnd) PostMessageW(g_hwnd, WM_APP_REBUILD, 0, 0); }
 void aj::Redraw() { Invalidate(); }
 HWND aj::Window() { return g_hwnd; }
@@ -370,9 +393,14 @@ void aj::Tile(Ctx& c, D2D1_RECT_F r, wchar_t glyph, UINT32 color, const std::wst
     D2D1_COLOR_F top = Rgb(color), bot = Rgb(color);
     top.r = std::min(1.f, top.r * 1.08f + 0.05f); top.g = std::min(1.f, top.g * 1.08f + 0.05f); top.b = std::min(1.f, top.b * 1.08f + 0.05f);
     D2D1_GRADIENT_STOP gs[2] = { { 0, top }, { 1, bot } };
-    c.dc->CreateGradientStopCollection(gs, 2, &stops);
+    // o ícone do Apple Intelligence e da Siri: o degradê dele (amarelo, laranja, rosa, roxo e azul), na diagonal
+    D2D1_GRADIENT_STOP ai[5] = { { 0, D2D1::ColorF(1.f, 0.78f, 0.25f) }, { 0.3f, D2D1::ColorF(1.f, 0.50f, 0.20f) }, { 0.55f, D2D1::ColorF(1.f, 0.30f, 0.50f) },
+                                 { 0.78f, D2D1::ColorF(0.70f, 0.38f, 1.f) }, { 1, D2D1::ColorF(0.22f, 0.52f, 1.f) } };
+    bool appleAI = symbol == L"apple.intelligence";
+    c.dc->CreateGradientStopCollection(appleAI ? ai : gs, appleAI ? 5 : 2, &stops);
     ID2D1LinearGradientBrush* lg = nullptr;
-    if (stops) c.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.bottom }), stops, &lg);
+    if (stops) c.dc->CreateLinearGradientBrush(appleAI ? D2D1::LinearGradientBrushProperties({ r.left, r.top }, { r.right, r.bottom })
+                                                       : D2D1::LinearGradientBrushProperties({ 0, r.top }, { 0, r.bottom }), stops, &lg);
     auto rr = D2D1::RoundedRect(r, w * 0.24f, w * 0.24f);
     if (lg) c.dc->FillRoundedRectangle(rr, lg); else { c.br->SetColor(Rgb(color)); c.dc->FillRoundedRectangle(rr, c.br); }
     if (lg) lg->Release();
@@ -474,7 +502,7 @@ namespace {
 // ================= Fontes
 IDWriteTextFormat* Format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT a, bool wrap = false) {
     IDWriteTextFormat* tf = nullptr;
-    gfx::dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
+    cjk::Format(gfx::dw, family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
     if (!tf) return nullptr;
     tf->SetTextAlignment(a);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -635,6 +663,30 @@ void Go(int delta) {
     Invalidate();
 }
 
+// Issue #292: a busca só olhava o nome do painel e umas palavras-chave; "gênio" não achava a opção do efeito. Agora
+// cada painel é montado uma vez (na primeira busca) e entram no texto procurado os títulos dos grupos, os rótulos, as
+// descrições e as opções de cada linha, no português do código e na língua do WacOS.
+std::vector<std::wstring> g_sideTexto;  // por item da barra lateral
+std::vector<bool> g_sideFeito;
+const std::wstring& TextoDoPainel(int i) {
+    auto& items = SidebarItems();
+    if (g_sideTexto.size() != items.size()) { g_sideTexto.assign(items.size(), std::wstring()); g_sideFeito.assign(items.size(), false); }
+    std::wstring& t = g_sideTexto[i];
+    if (!g_sideFeito[i]) { g_sideFeito[i] = true;
+        t.clear();
+        auto add = [&t](const std::wstring& s) { if (s.empty()) return; t += L' '; t += s; const wchar_t* tr = Tr(s.c_str()); if (s != tr) { t += L' '; t += tr; } };
+        try {
+            aj::Page pg = items[i].build();
+            for (auto& g : pg.groups) {
+                add(g.title); add(g.subtitle);
+                for (auto& r : g.rows) { add(r.label); add(r.detail); add(r.button); for (auto& o : r.options) add(o); }
+            }
+        } catch (...) {}
+        for (auto& ch : t) ch = towlower(ch);
+    }
+    return t;
+}
+
 void UpdateSideVisible() {
     g_sideVisible.clear();
     auto& items = SidebarItems();
@@ -643,7 +695,7 @@ void UpdateSideVisible() {
     for (int i = 0; i < (int)items.size(); i++) {
         if (items[i].id == L"conta") continue;  // é o cabeçalho da conta, no topo
         if (!q.empty()) {
-            std::wstring hay = items[i].name + L" " + Tr(items[i].name) + L" " + items[i].keywords;
+            std::wstring hay = items[i].name + L" " + Tr(items[i].name) + L" " + items[i].keywords + TextoDoPainel(i);
             for (auto& ch : hay) ch = towlower(ch);
             if (hay.find(q) == std::wstring::npos) continue;
         }
@@ -1217,7 +1269,8 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
             aj::Text(c, std::wstring(1, (wchar_t)0xE77B), D2D1::RectF(m.x - 17, m.y - 17, m.x + 17, m.y + 17), g_tfGlyph, D2D1::ColorF(1, 1, 1, 1));
         }
         aj::Text(c, inf.fullName, D2D1::RectF(54, y + 8, SIDE_W - 12, y + 26), g_tfBold, pal.text);
-        aj::Text(c, L"Conta do Windows", D2D1::RectF(54, y + 25, SIDE_W - 12, y + 41), g_tfBody, pal.text2);
+        // issue #193: com "Ocultar menções ao Windows" (ocultar_windows=1), só "Conta"
+        aj::Text(c, aj::Setting(L"ocultar_windows", L"0") == L"1" ? std::wstring(L"Conta") : std::wstring(L"Conta do Windows"), D2D1::RectF(54, y + 25, SIDE_W - 12, y + 41), g_tfBody, pal.text2);
         g_hits.push_back({ H_ACCOUNT, ar });
         y += ACCOUNT_H + 10;
     } else y = SEARCH_Y + SEARCH_H + 14 - g_sideScroll;
@@ -1241,7 +1294,10 @@ void DrawSidebar(aj::Ctx& c, const Pal& pal, float H) {
         if (sel) { c.br->SetColor(pal.sideSel); c.dc->FillRoundedRectangle(D2D1::RoundedRect(rr, selR, selR), c.br); }
 
         g_tileBare = true;
-        aj::Tile(c, D2D1::RectF(14, y + 4, 34, y + 24), it.glyph, it.color, SymbolFor(it.name));
+        {   // centrado na linha (28 no Sequoia, 32 no Tahoe: o ícone ficava 2 px acima do nome, issue #259)
+            float ty = y + (SIDE_ROW - 20) / 2;
+            aj::Tile(c, D2D1::RectF(14, ty, 34, ty + 20), it.glyph, it.color, SymbolFor(it.name));
+        }
         g_tileBare = false;
         aj::Text(c, it.name, D2D1::RectF(42, y, SIDE_W - 14, y + SIDE_ROW), g_tfSide, sel ? pal.sideSelText : pal.text);
         g_hits.push_back({ H_SIDE, rr, i });
@@ -1324,7 +1380,7 @@ const std::vector<LeoCat>& LeoCats() {
         { L"Pessoal", { L"aparencia", L"fundo", L"protetor", L"dock", L"central", L"ilha", L"geral", L"spotlight" } },
         { L"Hardware", { L"telas", L"som", L"energia", L"teclado", L"mouse", L"trackpad", L"impressoras", L"bluetooth" } },
         { L"Internet e Rede", { L"rede", L"wifi", L"contas", L"nuvem", L"jogos" } },
-        { L"Sistema", { L"usuarios", L"privacidade", L"senha", L"bloqueio", L"acessibilidade", L"inteligencia", L"notificacoes", L"foco", L"tempo" } },
+        { L"Sistema", { L"usuarios", L"privacidade", L"senha", L"bloqueio", L"acessibilidade", L"inteligencia", L"notificacoes", L"foco", L"tempo", L"experimental" } },
     };
     return cats;
 }
@@ -1502,7 +1558,7 @@ void LeoRow(aj::Ctx& c, const aj::Row& r, D2D1_RECT_F rr, float x0, float colX, 
 void LeoShowAll(aj::Ctx& c, D2D1_SIZE_F s, float top) {
     auto& items = SidebarItems();
     std::wstring q = g_search.text;
-    float y = top - g_scroll;
+    float y = top - RoloPx();
     int band = 0;
     for (auto& cat : LeoCats()) {
         std::vector<int> idx;
@@ -1534,13 +1590,13 @@ void LeoShowAll(aj::Ctx& c, D2D1_SIZE_F s, float top) {
         y += h;
         band++;
     }
-    g_contentH = y + g_scroll - top + 8;
+    g_contentH = y + RoloPx() - top + 8;
 }
 
 void LeoPage(aj::Ctx& c, D2D1_SIZE_F s, float top) {
     float x0 = 20, x1 = s.width - 20, w = x1 - x0;
     float colX = x0 + std::max(170.f, w * 0.38f);
-    float y = top + 18 - g_scroll;
+    float y = top + 18 - RoloPx();
     for (int gi = 0; gi < (int)g_page.groups.size(); gi++) {
         auto& g = g_page.groups[gi];
         if (g.rows.empty() && g.title.empty()) continue;
@@ -1566,7 +1622,7 @@ void LeoPage(aj::Ctx& c, D2D1_SIZE_F s, float top) {
             y += rh;
         }
     }
-    g_contentH = y + g_scroll - top + 20;
+    g_contentH = y + RoloPx() - top + 20;
 }
 
 void RenderLeopard() {
@@ -1743,11 +1799,12 @@ void Render() {
     float x0 = SIDE_W + (Golden() ? 21.f : PAD), x1 = s.width - (Golden() ? 20.5f : PAD), w = x1 - x0;
     // Tahoe: o conteúdo rola por baixo de Voltar/Avançar e do título (borda de rolagem desfocada), sem faixa opaca
     ID2D1DeviceContext* mainDc = dc;
+    Marca(-1);
     ID2D1DeviceContext* cdc = g_tahoe && !Wac() ? tahoe::SceneBegin(mainDc, 0, s, g_dpi) : nullptr;
     if (cdc) { dc = cdc; c.dc = cdc; }
     const float clipTop = cdc ? 0.f : TOOL_H;
     dc->PushAxisAlignedClip(D2D1::RectF(SIDE_W + 0.5f, clipTop, s.width, s.height), D2D1_ANTIALIAS_MODE_ALIASED);
-    float y = (Wac() ? TOOL_H + 18 : Golden() ? 64.5f : TOOL_H + 6) - g_scroll;
+    float y = (Wac() ? TOOL_H + 18 : Golden() ? 64.5f : TOOL_H + 6) - RoloPx();
     for (int gi = 0; gi < (int)g_page.groups.size(); gi++) {
         auto& g = g_page.groups[gi];
         if (Golden() && !g.title.empty() && g.subtitle.empty()) {
@@ -1797,12 +1854,14 @@ void Render() {
         }
         y += gh;
     }
-    g_contentH = y + g_scroll + 20 - TOOL_H;
+    g_contentH = y + RoloPx() + 20 - TOOL_H;
     dc->PopAxisAlignedClip();
+    Marca(0);
     if (cdc) {
         tahoe::SceneEnd(0);
         dc = mainDc; c.dc = mainDc;
         tahoe::SceneDraw(dc, 0, D2D1::RectF(SIDE_W + 0.5f, 0, s.width, s.height), TOOL_H + 10, D2D1::ColorF(pal.content.r, pal.content.g, pal.content.b, 0.9f));
+        Marca(1);
     } else {
     // barra de ferramentas: setas e título; linha embaixo quando há rolagem
     br->SetColor(Wac() ? pal.side : pal.content);
@@ -1845,13 +1904,27 @@ void Render() {
         aj::Text(c, g_page.title, D2D1::RectF(SIDE_W + (g_tahoe ? 94 : 88), 0, s.width - 20, 50), g_tfTitle, pal.text);
 
     if (g_tahoe && !Golden()) tahoe::Panel(dc, br, PanelRect(s.height), PanelR(), g_dark);  // Golden Gate: sem painel flutuante
+    if (float maxS = MaxScroll(); maxS > 0 && (GetTickCount() < g_barraAte || g_barraHover || g_barraPega >= 0) && !g_sheet.open) {
+        float top, h, by, bh;
+        BarraGeo(maxS, top, h, by, bh);
+        bool largo = g_barraHover || g_barraPega >= 0;
+        if (largo) {  // o trilho do Mac ao passar o ponteiro
+            br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(0, 0, 0, 0.05f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(s.width - 13, top, s.width - 2, top + h), 5.5f, 5.5f), br);
+        }
+        br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, largo ? 0.5f : 0.38f) : D2D1::ColorF(0, 0, 0, largo ? 0.45f : 0.35f));
+        float x0 = largo ? s.width - 11 : s.width - 9, x1 = largo ? s.width - 4 : s.width - 4, rr = (x1 - x0) / 2;
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x0, by, x1, by + bh), rr, rr), br);
+    }
     DrawSidebar(c, pal, s.height);
     if (Wac()) DrawCaps(c);
     if (g_sheet.open) { g_hits.clear(); DrawSheet(c, pal); }
     if (winClip) { dc->PopLayer(); tahoe::WindowRim(dc, br, s, winR, g_dark); }
     br->Release();
-    gfx::End();
-    if (!g_toggleAnim.empty()) vsync::Set(g_hwnd, T_ANIM, 15);
+    Marca(2);
+    gfx::End(g_rol.on ? &g_rol.parte[3] : nullptr);
+    Marca(-1);
+    if (!g_toggleAnim.empty()) SetTimer(g_hwnd, T_ANIM, 15, nullptr);
 }
 
 const Hit* HitAt(D2D1_POINT_2F p) {
@@ -1963,6 +2036,12 @@ void ApplyWindowTheme() {
     shadow::SetRadius(0);
     COLORREF border = g_dark ? RGB(88, 88, 92) : RGB(196, 196, 200);
     DwmSetWindowAttribute(g_hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+    // issue #235: sem a cor de destaque do Windows no topo da barra lateral (ver o mesmo trecho no Finder)
+    COLORREF semBarra = 0xFFFFFFFE;  // DWMWA_COLOR_NONE
+    if (FAILED(DwmSetWindowAttribute(g_hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &semBarra, sizeof(semBarra)))) {
+        COLORREF lateral = g_dark ? RGB(0x2D, 0x2D, 0x2F) : RGB(0xE9, 0xE9, 0xEA);
+        DwmSetWindowAttribute(g_hwnd, 35, &lateral, sizeof(lateral));
+    }
     int backdrop = 3;  // DWMSBT_TRANSIENTWINDOW: acrílico do sistema na barra lateral
     DwmSetWindowAttribute(g_hwnd, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdrop, sizeof(backdrop));
 }
@@ -2041,9 +2120,87 @@ void Click(D2D1_POINT_2F p, bool right) {
 }
 
 float MaxScroll() { return std::max(0.f, g_contentH - (ClientDip().height - TOOL_H)); }
+// o indicador de rolagem: trilho (top, h) e o pedaço (by, bh), em DIP
+void BarraGeo(float maxS, float& top, float& h, float& by, float& bh) {
+    top = TOOL_H + 4; h = ClientDip().height - 6 - top;
+    bh = std::max(28.f, h * h / (h + maxS)); by = top + (h - bh) * std::clamp(g_scroll / maxS, 0.f, 1.f);
+}
+bool NaBarra(D2D1_POINT_2F p) { return !g_sheet.open && MaxScroll() > 0 && p.x >= ClientDip().width - 14 && p.y > TOOL_H; }
+void RolaPara(float y, bool suave) {
+    g_scrollTarget = std::clamp(y, 0.f, MaxScroll());
+    if (!suave) g_scroll = g_scrollTarget;
+    g_barraAte = GetTickCount() + 900; SetTimer(g_hwnd, T_BARRA, 950, nullptr);
+    if (suave) LigaRelogio(g_hwnd);
+    Invalidate();
+}
 float SideMaxScroll() { return std::max(0.f, g_sideH - (ClientDip().height - ACCOUNT_Y)); }
 
+// Rolagem no ritmo da tela (issue #29: "rolar engasga, principalmente nos Ajustes"). O passo vinha do SetTimer, que
+// o Windows só entrega a cada ~15,6 ms: 64 passos por segundo fora do compasso da tela (60, 120, 144 Hz), e a rolagem
+// dava trancos (medido: 67-74 quadros/s com o desenho em ~5 ms). Agora uma thread espera cada quadro do compositor
+// (DwmFlush) e pede um passo; o passo desenha na hora. Ela para quando a rolagem chega ao destino.
+const UINT WM_QUADRO = WM_APP + 77;
+std::atomic<bool> g_relogio{ false }, g_quadroPendente{ false };
+void LigaRelogio(HWND h) {
+    if (g_relogio.exchange(true)) return;
+    std::thread([h] {
+        while (g_relogio) {
+            DwmFlush();
+            if (!g_relogio || !IsWindow(h)) break;
+            if (!g_quadroPendente.exchange(true)) PostMessageW(h, WM_QUADRO, 0, 0);
+        }
+        g_relogio = false;
+    }).detach();
+}
+
+bool PedidoRenomear(const std::wstring& id);  // Renomear… do Dock e do Launchpad (mais abaixo)
+// Posição e tamanho da janela entre uma abertura e outra (issue #236): %APPDATA%\Shell\ajustes-janela.txt com
+// "x y largura altura" em px. Fora do ajustes.txt de propósito: o Shell relê tudo a cada gravação dele.
+static std::wstring JanelaArq() {
+    wchar_t ad[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) return L"";
+    return std::wstring(ad) + L"\\Shell\\ajustes-janela.txt";
+}
+static void GuardaJanela(HWND h) {
+    if (!h || IsZoomed(h) || IsIconic(h) || !IsWindowVisible(h)) return;
+    RECT r; if (!GetWindowRect(h, &r)) return;
+    std::wstring f = JanelaArq(); if (f.empty()) return;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, f.c_str(), L"w") || !fp) return;
+    fwprintf(fp, L"%ld %ld %ld %ld\n", r.left, r.top, r.right - r.left, r.bottom - r.top);
+    fclose(fp);
+}
+// a guardada, se ainda cabe num monitor (o monitor pode ter saído) e não é menor que o mínimo
+static bool LeJanela(int& x, int& y, int& w, int& hh, float scale) {
+    std::wstring f = JanelaArq(); if (f.empty()) return false;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, f.c_str(), L"r") || !fp) return false;
+    int a = 0, b = 0, c = 0, d = 0;
+    int n = fwscanf_s(fp, L"%d %d %d %d", &a, &b, &c, &d);
+    fclose(fp);
+    if (n != 4 || c < (int)(680 * scale) || d < (int)(420 * scale)) return false;
+    RECT r{ a, b, a + c, b + d }, inter;
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{ sizeof(mi) };
+    if (!mon || !GetMonitorInfoW(mon, &mi) || !IntersectRect(&inter, &r, &mi.rcWork)) return false;
+    if (inter.right - inter.left < 200 || inter.bottom - inter.top < 100) return false;  // quase toda fora da tela
+    x = a; y = std::max<int>(b, mi.rcWork.top); w = std::min<int>(c, mi.rcWork.right - mi.rcWork.left); hh = std::min<int>(d, mi.rcWork.bottom - mi.rcWork.top);
+    return true;
+}
+
 LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_QUADRO) {
+        g_quadroPendente = false;
+        if (!g_relogio) return 0;
+        WndProc(h, WM_TIMER, T_ANIM, 0);  // o mesmo passo do temporizador
+        if (GetUpdateRect(h, nullptr, FALSE)) {  // desenha já, neste quadro
+            LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
+            Render(); ValidateRect(h, nullptr);
+            QueryPerformanceCounter(&b);
+            if (g_rol.on) { double ms = (b.QuadPart - a.QuadPart) * 1000.0 / Qpf(); g_rol.n++; g_rol.soma += ms; g_rol.pior = std::max(g_rol.pior, ms); }
+        }
+        return 0;
+    }
     switch (m) {
     case WM_INITMENUPOPUP: case WM_DRAWITEM: case WM_MEASUREITEM: case WM_MENUCHAR: {
         LRESULT r = 0;
@@ -2102,6 +2259,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         D2D1_POINT_2F p = ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l));
         if (g_drag.g >= 0 && (w & MK_LBUTTON)) { SliderTo({ H_SLIDER, g_drag.track, g_drag.g, g_drag.r }, p.x); return 0; }
+        if (g_barraPega >= 0) {
+            if (!(w & MK_LBUTTON)) { g_barraPega = -1; ReleaseCapture(); Invalidate(); return 0; }
+            float maxS = MaxScroll(), top, hh, by, bh;
+            BarraGeo(maxS, top, hh, by, bh);
+            if (hh > bh) RolaPara((p.y - g_barraPega - top) / (hh - bh) * maxS, false);
+            return 0;
+        }
+        if (bool nb = NaBarra(p); nb != g_barraHover) { g_barraHover = nb; Invalidate(); }
         bool hl = p.x >= 10 && p.x < 84 && p.y < 40;
         if (Wac()) {
             int hc = -1; for (int k = 0; k < 3; k++) if (In(CapRect(k, ClientDip().width), p)) hc = k;
@@ -2118,10 +2283,26 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetCursor(LoadCursorW(nullptr, ht && ht->kind == H_SEARCH ? IDC_IBEAM : IDC_ARROW));
         return 0;
     }
-    case WM_MOUSELEAVE: ampliacao::Verde(h, false); if (g_hoverLights) { g_hoverLights = false; Invalidate(); } return 0;
+    case WM_MOUSELEAVE:
+        ampliacao::Verde(h, false);
+        if (g_hoverLights || g_barraHover) { g_hoverLights = g_barraHover = false; Invalidate(); }
+        return 0;
     case WM_SETCURSOR: if (LOWORD(l) == HTCLIENT) return TRUE; break;
-    case WM_LBUTTONDOWN: SetFocus(h); Click(ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l)), false); return 0;
+    case WM_LBUTTONDOWN: {
+        SetFocus(h);
+        D2D1_POINT_2F p = ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (NaBarra(p)) {
+            float maxS = MaxScroll(), top, hh, by, bh;
+            BarraGeo(maxS, top, hh, by, bh);
+            if (p.y >= by && p.y <= by + bh) { g_barraPega = p.y - by; SetCapture(h); Invalidate(); }
+            else RolaPara(g_scrollTarget + (p.y < by ? -1 : 1) * (ClientDip().height - TOOL_H - 40), true);  // o trilho: uma tela
+            return 0;
+        }
+        Click(p, false);
+        return 0;
+    }
     case WM_LBUTTONUP:
+        if (g_barraPega >= 0) { g_barraPega = -1; ReleaseCapture(); Invalidate(); return 0; }
         if (g_drag.g >= 0) { g_drag.g = g_drag.r = -1; g_sliding = false; FlushSlide(); ReleaseCapture(); ShowPage(); Invalidate(); }
         return 0;
     case WM_MOUSEWHEEL: {
@@ -2131,17 +2312,19 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (pt.x / g_scale < SIDE_W) g_sideScroll = std::clamp(g_sideScroll + d, 0.f, SideMaxScroll());
         else {
             g_scrollTarget = std::clamp(g_scrollTarget + d, 0.f, MaxScroll());
+            g_barraAte = GetTickCount() + 900; SetTimer(h, T_BARRA, 950, nullptr);
             if (!g_rol.on) { g_rol = {}; g_rol.on = true; QueryPerformanceCounter(&g_rol.ini); g_rol.ult = g_rol.ini; }
-            vsync::Set(h, T_ANIM, 4);
+            LigaRelogio(h);
         }
         Invalidate();
         return 0;
     }
     case WM_TIMER:
         if (w == T_SLIDE) { FlushSlide(); return 0; }
+        if (w == T_BARRA) { KillTimer(h, T_BARRA); Invalidate(); return 0; }  // o indicador de rolagem some
         if (w == T_FRENTE) {  // já à mostra (o Shell terminou a animação de abrir): para a frente de verdade
             KillTimer(h, T_FRENTE);
-            if (GetForegroundWindow() != h) { keybd_event(VK_MENU, 0, 0, 0); SetForegroundWindow(h); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0); }
+            if (GetForegroundWindow() != h) { LiberaFrente(); SetForegroundWindow(h); }
             BringWindowToTop(h);
             return 0;
         }
@@ -2160,14 +2343,19 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             double dt = g_rol.on ? (now.QuadPart - g_rol.ult.QuadPart) * 1000.0 / Qpf() : 15.0;
             if (g_rol.on) g_rol.ult = now;
             float diff = g_scrollTarget - g_scroll;
-            if (std::fabs(diff) < 0.5f) g_scroll = g_scrollTarget; else g_scroll += diff * (float)(1.0 - std::pow(0.7, std::clamp(dt, 1.0, 60.0) / 15.0));
+            // issue #176: 30% do que falta a cada 15 ms levava ~200 ms para assentar e parecia atrasado; 45% assenta em
+            // ~70 ms (95%), ainda suave, mais perto da rolagem do Mac, que segue a roda quase na hora
+            if (std::fabs(diff) < 0.5f) g_scroll = g_scrollTarget; else g_scroll += diff * (float)(1.0 - std::pow(0.55, std::clamp(dt, 1.0, 60.0) / 15.0));
             if (g_scroll == g_scrollTarget && g_rol.on) {
                 double tot = (now.QuadPart - g_rol.ini.QuadPart) * 1000.0 / Qpf();
-                Log(L"rolagem: %d quadros em %.0f ms (%.0f quadros/s; desenho médio %.2f ms, pior %.2f ms)", g_rol.n, tot,
-                    tot > 0 ? g_rol.n * 1000.0 / tot : 0.0, g_rol.n ? g_rol.soma / g_rol.n : 0.0, g_rol.pior);
+                double q = g_rol.n ? g_rol.n : 1;
+                Log(L"rolagem: %d quadros em %.0f ms (%.0f quadros/s; desenho médio %.2f ms, pior %.2f ms; por quadro: conteúdo %.2f, cena desfocada %.2f, lateral %.2f, EndDraw %.2f, Present %.2f)", g_rol.n, tot,
+                    tot > 0 ? g_rol.n * 1000.0 / tot : 0.0, g_rol.n ? g_rol.soma / g_rol.n : 0.0, g_rol.pior,
+                    g_rol.parte[0] / q, g_rol.parte[1] / q, g_rol.parte[2] / q, g_rol.parte[3] / q, g_rol.parte[4] / q);
                 g_rol.on = false;
             }
-            if (g_scroll == g_scrollTarget && g_toggleAnim.empty()) vsync::Kill(h, T_ANIM);
+            if (g_scroll == g_scrollTarget) g_relogio = false;  // chegou: a thread do ritmo para
+            if (g_scroll == g_scrollTarget && g_toggleAnim.empty()) KillTimer(h, T_ANIM);
             Invalidate();
         } else if (w == T_CARET) {
             if (!g_searchFocus && !g_sheet.open) KillTimer(h, T_CARET);
@@ -2190,6 +2378,12 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (w == VK_ESCAPE) { g_search.SetText(L"", false); g_searchFocus = false; UpdateSideVisible(); Invalidate(); return 0; }
             if (w == VK_RETURN && !g_sideVisible.empty()) { SelectSide(g_sideVisible[0]); return 0; }
             if (g_search.OnKey((UINT)w, shift, ctrl)) { g_caretAt = GetTickCount(); UpdateSideVisible(); Invalidate(); }
+            return 0;
+        }
+        if (w == VK_NEXT || w == VK_PRIOR || w == VK_HOME || w == VK_END || w == VK_SPACE) {  // rola o conteúdo
+            float tela = ClientDip().height - TOOL_H - 40;
+            float y = w == VK_HOME ? 0 : w == VK_END ? MaxScroll() : g_scrollTarget + ((w == VK_PRIOR || (w == VK_SPACE && shift)) ? -tela : tela);
+            RolaPara(y, true);
             return 0;
         }
         if (w == VK_UP || w == VK_DOWN) {  // anda pela barra lateral
@@ -2218,11 +2412,12 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (cd->dwData == 0x414A5354 && cd->cbData) {
             std::wstring id((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
             int i = SidebarIndexFor(id);
-            if (i >= 0) SelectSide(i);
+            if (PedidoRenomear(id)) {}
+            else if (i >= 0) SelectSide(i);
             else if (id == L"atualizacao") { int g = SidebarIndexFor(L"geral"); if (g >= 0) SelectSide(g); OpenUpdatePage(); }
         }
         if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
-        keybd_event(VK_MENU, 0, 0, 0); SetForegroundWindow(h); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);  // já aberta: para a frente mesmo atrás de outro app
+        LiberaFrente(); SetForegroundWindow(h);  // já aberta: para a frente mesmo atrás de outro app
         BringWindowToTop(h);
         return TRUE;
     }
@@ -2231,6 +2426,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_drag.g < 0 && !ctxmenu::IsOpen()) ShowPage();
         Invalidate();
         return 0;
+    case WM_APP_NA_INTERFACE: { auto* f = (std::function<void()>*)l; if (f) { (*f)(); delete f; } return 0; }
     case WM_APP_BITMAP: {
         auto* res = (BmpResult*)l;
         ID2D1Bitmap* b = res->px.empty() ? nullptr : gfx::CreateBitmapBGRA(res->w, res->h, res->px.data(), res->w * 4);
@@ -2243,10 +2439,58 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Invalidate();
         return 0;
     }
-    case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_EXITSIZEMOVE: GuardaJanela(h); break;
+    case WM_CLOSE: GuardaJanela(h); DestroyWindow(h); return 0;
     case WM_DESTROY: shadow::Destroy(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
+}
+
+// Renomear um app (pedido no Discord, 24/11/2026): o Dock e o Launchpad abrem os Ajustes com
+// --pagina="renomear:<nome atual>|<chave>|<chave>..." (as chaves do ícone próprio: o .exe e o nome original). A folha
+// de texto vem preenchida; o nome novo vai para %APPDATA%\Shell\nomes-apps.txt ("chave<TAB>nome"), que o Shell relê
+// sozinho. Vazio = volta ao nome original.
+bool PedidoRenomear(const std::wstring& id) {
+    if (id.rfind(L"renomear:", 0) != 0) return false;
+    std::vector<std::wstring> p;
+    for (size_t a = 9;;) { size_t b = id.find(L'|', a); p.push_back(id.substr(a, b == std::wstring::npos ? b : b - a)); if (b == std::wstring::npos) break; a = b + 1; }
+    if (p.size() < 2) return true;
+    std::wstring atual = p[0];
+    std::vector<std::wstring> chaves(p.begin() + 1, p.end());
+    if (int d = SidebarIndexFor(L"dock"); d >= 0) SelectSide(d);
+    ::AskText(std::wstring(Tr(L"Renomear")) + L" “" + atual + L"”", Tr(L"O nome novo aparece no Dock, no Launchpad e na barra de menus. Deixe vazio para voltar ao nome original."),
+            L"Renomear", false, [chaves](const std::wstring& novo0) {
+        std::wstring novo = novo0;
+        for (auto& c : novo) if (c == L'\t' || c == L'\r' || c == L'\n') c = L' ';
+        while (!novo.empty() && novo.back() == L' ') novo.pop_back();
+        while (!novo.empty() && novo.front() == L' ') novo.erase(0, 1);
+        std::wstring f = g_settingsPath.substr(0, g_settingsPath.find_last_of(L'\\')) + L"\\nomes-apps.txt";
+        std::vector<std::wstring> linhas;
+        FILE* fp = nullptr;
+        if (!_wfopen_s(&fp, f.c_str(), L"r, ccs=UTF-8") && fp) {
+            wchar_t line[1024];
+            while (fgetws(line, 1024, fp)) {
+                std::wstring s = line;
+                while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r')) s.pop_back();
+                size_t tab = s.find(L'\t');
+                if (tab == std::wstring::npos) continue;
+                bool minha = false;
+                for (auto& k : chaves) if (!_wcsicmp(s.substr(0, tab).c_str(), k.c_str())) minha = true;
+                if (!minha) linhas.push_back(s);
+            }
+            fclose(fp);
+        }
+        if (!novo.empty()) for (auto& k : chaves) linhas.push_back(k + L"\t" + novo);
+        if (!_wfopen_s(&fp, f.c_str(), L"w, ccs=UTF-8") && fp) {
+            for (auto& l : linhas) fwprintf(fp, L"%ls\n", l.c_str());
+            fclose(fp);
+        }
+        if (HWND sh = FindWindowW(L"ShellMensagens", nullptr)) {  // o Dock e o Launchpad redesenham já
+            static UINT m = RegisterWindowMessageW(L"ShellIconeMudou");
+            PostMessageW(sh, m, 0, 0);
+        }
+    }, atual);
+    return true;
 }
 
 std::wstring PageArg(int argc, wchar_t** argv) {
@@ -2282,10 +2526,11 @@ void aj::ButtonFace(Ctx& c, D2D1_RECT_F b, const std::wstring& label) { DrawButt
 
 // Pedido de senha (Wi-Fi) e parecidos: folha por cima do conteúdo, como no Mac.
 void AskText(const std::wstring& title, const std::wstring& message, const std::wstring& okLabel, bool password,
-             std::function<void(const std::wstring&)> ok) {
+             std::function<void(const std::wstring&)> ok, const std::wstring& prefill) {
     g_sheet.open = true;
     g_sheet.title = title; g_sheet.message = message; g_sheet.okLabel = okLabel; g_sheet.password = password;
-    g_sheet.field.SetText(L"", false);
+    g_sheet.field.SetText(prefill, false);
+    if (!prefill.empty()) g_sheet.field.Select(0, (int)prefill.size());
     g_sheet.ok = ok;
     g_caretAt = GetTickCount();
     SetTimer(g_hwnd, T_CARET, 530, nullptr);
@@ -2303,7 +2548,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     if (HWND other = FindWindowW(L"AjustesJanela", nullptr)) {
         COPYDATASTRUCT cd{ 0x414A5354, (DWORD)(page.size() * sizeof(wchar_t)), (void*)page.c_str() };
         AllowSetForegroundWindow(ASFW_ANY);
-        SendMessageW(other, WM_COPYDATA, 0, (LPARAM)&cd);
+        // com tempo-limite: o Ajustes aberto e travado deixava este segundo processo parado para sempre
+        DWORD_PTR r = 0;
+        SendMessageTimeoutW(other, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 3000, &r);
         return 0;
     }
 
@@ -2340,6 +2587,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     const bool th0 = tahoe::On(), gg0 = th0 && tahoe::Golden();  // Tahoe: 801 × 625 (guia, seção 43); macOS 27: 740 × 690 (captura)
     int ww = (int)((gg0 ? 740 : th0 ? 801 : 715) * g_scale), wh = (int)(std::min(gg0 ? 690.f : th0 ? 625.f : 640.f, (wa.bottom - wa.top) / g_scale - 60) * g_scale);
     int wx = wa.left + (wa.right - wa.left - ww) / 2, wy = wa.top + (wa.bottom - wa.top - wh) / 2 - (int)(20 * g_scale);
+    if (LeJanela(wx, wy, ww, wh, g_scale)) wa.top = std::min<LONG>(wa.top, wy);  // como estava ao fechar (issue #236)
     g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, TrPick(L"Ajustes do Sistema", L"System Settings"), WS_OVERLAPPEDWINDOW,
                              wx, std::max<int>(wy, wa.top), ww, wh, nullptr, nullptr, hi, nullptr);
     ampliacao::Janela(g_hwnd);  // abrir e fechar animados (o Shell anima)
@@ -2349,7 +2597,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     g_tahoe = tahoe::On();
     ApplyWindowTheme();
     SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    if (!gfx::Init(g_hwnd)) { MessageBoxW(nullptr, L"Não foi possível iniciar o Direct2D.", L"Ajustes do Sistema", MB_ICONERROR); return 1; }
+    if (!gfx::Init(g_hwnd)) { MessageBoxW(nullptr, Tr(L"Não foi possível iniciar o Direct2D."), Tr(L"Ajustes do Sistema"), MB_ICONERROR); return 1; }
     CreateFormats();
     shadow::Create(g_hwnd);
 
@@ -2361,6 +2609,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     ShowPage();
     g_leoAll = page.empty();  // Leopard: abre no Mostrar Todos, a não ser que tenham pedido um painel
     if (page == L"atualizacao") OpenUpdatePage();
+    PedidoRenomear(page);
 
     // escondida (cloak) até o primeiro quadro estar pronto: sem isso a janela aparecia com a área da
     // direita ainda vazia e transparente (o que estava atrás aparecia através dela por alguns quadros)

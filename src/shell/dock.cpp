@@ -2,7 +2,9 @@
 // janela com alfa por pixel onde ficam os ícones (podem crescer para fora do fundo na ampliação;
 // onde não há nada desenhado, o clique passa). Ver docs/dock-e-barra-de-menus.md.
 #include "shell.h"
+#include <wrl/client.h>
 #include "../menu/context_menu.h"
+#include "../comum/ajustes_arquivo.h"  // ajarq::GravarTexto (dock-pastas.txt)
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dwmapi.h>
@@ -10,16 +12,17 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <memory>
+#include <shellscalingapi.h>
 #include <mutex>
 #include <thread>
 #include "../comum/idioma.h"
 
 namespace {
 
-enum ItemKind { I_APP, I_SEP, I_DOWNLOADS, I_TRASH, I_LAUNCHPAD, I_MINWIN, I_GHOST };
-struct Item { ItemKind kind; int app; float cx = 0, size = 0; HWND win = nullptr; bool leaving = false; int ghost = -1; };  // ghost: app saindo (índice em g_ghosts)  // win: janela minimizada (I_MINWIN); leaving: saindo do Dock
+enum ItemKind { I_APP, I_SEP, I_DOWNLOADS, I_TRASH, I_LAUNCHPAD, I_MINWIN, I_GHOST, I_FOLDER };  // I_FOLDER: pasta do usuário (issue #108)
+struct Item { ItemKind kind; int app; float cx = 0, size = 0; HWND win = nullptr; bool leaving = false; int ghost = -1; int folder = -1; };  // ghost: app saindo (índice em View().ghosts)  // win: janela minimizada (I_MINWIN); leaving: saindo do Dock  // folder: índice em g_folders (I_FOLDER)
 
-float g_tile = 48;          // tamanho do ícone (pt)
 // Personalização (Ajustes > Mesa e Dock > Personalizar o Dock, pedido de 20/11/2026, "como o MyDockFinder"). Valor
 // negativo = o padrão medido do Mac (as medidas de cada tema logo abaixo continuam valendo).
 float g_espaco = 0;          // dock_espaco: espaço a mais entre os ícones (pt)
@@ -29,19 +32,19 @@ float g_raioPct = -1;        // dock_raio: arredondamento do fundo, 0 (reto) a 1
 float g_vidroOpac = -1;      // dock_opacidade: tinta do vidro, 0 (só o desfoque) a 1 (sólido)
 int g_vidroCor = 0;          // dock_cor: 0 automática, 1 clara, 2 escura, 3 cor de destaque
 bool g_mostraSep = true;     // dock_separador: a divisória antes de Downloads e da Lixeira
+bool g_separaAbertos = true; // dock_separar_abertos: a divisória entre os fixos e os abertos que não estão no Dock (issue #49)
 bool g_mostraLaunchpad = true;  // dock_launchpad: o Launchpad logo depois do Finder
+// issue #65 (quem usa outro gerenciador de arquivos): dock_finder=0 tira o Finder do Dock; ele só aparece com janela
+// aberta, como um app que não está no Dock. O Launchpad continua no começo.
+bool g_mostraFinder = true;
 int g_indicador = 0;         // dock_indicador: 0 ponto, 1 traço
 bool g_minNoIcone = false;   // dock_minimizar_no_icone (issue #8): minimizada vai para o ícone do app, sem miniatura no Dock
 bool g_rotulos = true;       // dock_rotulos: o nome do app ao passar o ponteiro
-bool g_sepHover, g_resizing;  // separador: arrastar para cima/baixo muda o tamanho (como no Mac)
-LONG g_resizeY;
-float g_resizeTile;
 float g_large = 128;        // tamanho máximo na ampliação
 bool g_magnify = false;
 bool g_autohide = false;
+bool g_desligado = false;      // ocultar=desligado (issue #179): o Dock nunca aparece e não reserva espaço
 bool g_smart = false;        // ocultação inteligente: só esconde quando uma janela encosta no Dock
-bool g_covered = false;      // alguma janela por cima da área do Dock agora
-DWORD g_coverAt = 0;
 // Proporções medidas no vídeo do Sequoia (ícone de 80 px): os ícones encostam uns nos outros
 // (o espaço é a margem do próprio desenho), o fundo é o ícone + ~9% embaixo (onde fica o ponto),
 // ~4% dos lados e fica a ~10% da borda da tela; o separador ocupa meio ícone.
@@ -57,92 +60,159 @@ const DWORD ACR_DARK = 0x401E1C1C, ACR_LIGHT = 0x40F6F6F6;  // AABBGGRR
 // Mac OS X Leopard: a Dock é uma prateleira de vidro em perspectiva encostada no pé da tela; os ícones ficam em pé
 // sobre ela, refletidos no tampo, e o app aberto ganha a luz azul na frente da prateleira (desenho em Paint)
 #define LEO_DOCK (liquid::Leopard())
-#define PAD_TOP (g_tile * (TAHOE_DOCK ? 0.156f : LEO_DOCK ? 0.06f : 0.099f))
-#define PAD_BOTTOM (g_tile * (TAHOE_DOCK ? 0.148f : LEO_DOCK ? 0.36f : 0.196f))  // Leopard: a frente ~0,32 ícone abaixo do pé (fotos de referência)
+#define PAD_TOP (View().tile * (TAHOE_DOCK ? 0.156f : LEO_DOCK ? 0.06f : 0.099f))
+#define PAD_BOTTOM (View().tile * (TAHOE_DOCK ? 0.148f : LEO_DOCK ? 0.36f : 0.196f))  // Leopard: a frente ~0,32 ícone abaixo do pé (fotos de referência)
 // Tahoe, guia macOS26-Theme-Reference (seção 36, medido com ícone de 64): cada ícone ocupa 68 × 84 (passo
 // 1,0625), 8 de margem antes do primeiro, separador de 31 (0,484); a altura reservada dá os 90 medidos
-#define PAD_X (g_tile * (TAHOE_DOCK ? 0.125f : LEO_DOCK ? 0.55f : 0.041f))
-#define MARGIN (g_margemPt >= 0 ? g_margemPt : g_tile * (LEO_DOCK ? 0.f : 0.10f))  // Leopard: a prateleira encosta no pé da tela
-#define SEP_W (g_tile * (TAHOE_DOCK ? 0.484f : LEO_DOCK ? 0.80f : 0.40f))  // Leopard: o vão largo da faixa zebrada (~0,85 ícone na captura)
+#define PAD_X (View().tile * (TAHOE_DOCK ? 0.125f : LEO_DOCK ? 0.55f : 0.041f))
+#define MARGIN (g_margemPt >= 0 ? g_margemPt : View().tile * (LEO_DOCK ? 0.f : 0.10f))  // Leopard: a prateleira encosta no pé da tela
+#define SEP_W (View().tile * (TAHOE_DOCK ? 0.484f : LEO_DOCK ? 0.80f : 0.40f))  // Leopard: o vão largo da faixa zebrada (~0,85 ícone na captura)
 // Leopard (comparado com as fotos de referência): passo de ~1,17 ícone entre os desenhos
-#define SLOT (g_tile * (TAHOE_DOCK ? 1.0625f : LEO_DOCK ? 1.17f : 1.076f) + g_espaco)  // Leopard: passo de ~1,17 ícone (medido nas fotos de referência do usuário)
-#define DOCK_RADIUS (g_raioPct >= 0 ? (g_tile + PAD_TOP + PAD_BOTTOM) * 0.5f * g_raioPct : g_tile * (ui::ArkeUI() ? 0.25f : TAHOE_DOCK ? 0.40f : 0.28f))  // Arke: 12 at 48 (its floating surfaces)  // Tahoe: 0,5 A (medido); Sequoia: 0,3 A
+#define SLOT (View().tile * (TAHOE_DOCK ? 1.0625f : LEO_DOCK ? 1.17f : 1.076f) + g_espaco)  // Leopard: passo de ~1,17 ícone (medido nas fotos de referência do usuário)
+#define DOCK_RADIUS (g_raioPct >= 0 ? (View().tile + PAD_TOP + PAD_BOTTOM) * 0.5f * g_raioPct : View().tile * (ui::ArkeUI() ? 0.25f : TAHOE_DOCK ? 0.40f : 0.28f))  // Arke: 12 at 48 (its floating surfaces)  // Tahoe: 0,5 A (medido); Sequoia: 0,3 A
 const float ART_PACK_0 = 1.0f;   // PNGs do pacote: já têm a margem do Mac (desenho = 80%)
 const float ART_WIN_0 = 0.80f;   // ícones do Windows (recortados): mesmo corpo visual
 // Leopard: o desenho do ícone ocupa o espaço inteiro (no 10.5 os ícones quase se encostam, sem a margem de hoje)
 #define ART_PACK (LEO_DOCK ? 1.25f : ART_PACK_0)
 #define ART_WIN (LEO_DOCK ? 1.0f : ART_WIN_0)
 
-HWND g_back, g_icons, g_owner;
+HWND g_owner;
 // Janelas minimizadas (como no Mac: miniatura da janela entre Downloads e a Lixeira, com o ícone do app
 // no canto). A miniatura é do DWM (o conteúdo de verdade); fica numa janela própria ENTRE o fundo e a dos
 // ícones, porque a miniatura do DWM é sempre desenhada por cima da janela onde está — assim o seletinho do
 // app (desenhado na janela dos ícones) fica por cima dela.
-HWND g_thumbWnd;
-std::vector<HWND> g_minOrder;               // ordem em que foram minimizadas
-std::map<HWND, HTHUMBNAIL> g_thumbs;
 // o espaço de uma minimizada abre e fecha aos poucos, como no Mac (antes o Dock pulava de tamanho no fim)
 const double SLOT_MS = 300;
-std::map<HWND, double> g_appear;                         // quando entrou (abrindo o espaço)
-std::map<HWND, std::pair<double, int>> g_leave;          // saindo: quando começou e o app dela
-float SlotFactor(const Item& it) {
-    double now = anim::Now();
-    if (it.leaving) { auto f = g_leave.find(it.win); return f == g_leave.end() ? 0.f : 1 - anim::Ease(std::min(1.f, (float)((now - f->second.first) / SLOT_MS))); }
-    auto f = g_appear.find(it.win);
-    return f == g_appear.end() ? 1.f : anim::Ease(std::min(1.f, (float)((now - f->second) / SLOT_MS)));
-}
 // Apps entrando e saindo do Dock: o espaço abre/fecha aos poucos e o ícone cresce/encolhe junto (como no
 // Mac; antes os vizinhos pulavam de lugar). O que sai fica como "fantasma" até o espaço fechar.
 struct Ghost { std::wstring id; bool mac = false, finder = false; double t0 = 0; int pos = 0; };
-std::vector<Ghost> g_ghosts;
-std::map<std::wstring, double> g_appIn;          // id -> quando entrou
-std::vector<std::pair<std::wstring, bool>> g_prevApps;  // ordem anterior (id, ícone do pacote)
-bool g_builtOnce;
 // "puf" do Mac ao tirar um ícone do Dock: nuvenzinha que estoura e some
-struct Poof { float x = 0, y = 0; double t0 = 0; } g_poof;
+struct Poof { float x = 0, y = 0; double t0 = 0; };
 const double POOF_MS = 420;
 std::map<std::wstring, DWORD> g_nudge;          // id -> pulo único (notificação nova)
 std::map<std::wstring, int> g_lastBadge;
+struct DockView {
+    HWND back{}, icons{};
+    HMONITOR monitor{};
+    IDropTarget* drop{};
+    unsigned users{};
+    Poof poof{};
+    HWND thumbWnd{};
+    std::vector<HWND> minOrder{};
+    std::map<HWND, HTHUMBNAIL> thumbs{};
+    std::vector<RECT> thumbRegion{};
+    std::map<HWND, double> appear{};
+    std::map<HWND, std::pair<double, int>> leave{};
+    std::vector<Ghost> ghosts{};
+    std::map<std::wstring, double> appIn{};
+    std::vector<std::pair<std::wstring, bool>> prevApps{};
+    bool builtOnce{};
+    ui::Surface sb{};
+    ui::GpuSurface gi{};
+    RECT win{};
+    D2D1_RECT_F lastBg{};
+    std::vector<Item> items{};
+    std::map<std::wstring, ID2D1Bitmap*> bmps{};
+    ID2D1RenderTarget* bmpRt{};
+    float mouseX = -1;
+    float lastMouseX = -1;
+    float magAmt = 0;
+    double lastFrame{};
+    int hover = -1;
+    int press = -1;
+    bool dragging = false;
+    bool dragOut = false;
+    int dragTo = -1;
+    POINT pressPt{};
+    float dragX = 0;
+    bool glass = false;
+    bool fullscreen = false;
+    bool hidden = false;
+    float reveal = 1;
+    D2D1_RECT_F bg{};
+    int dropHit = -1;
+    float tile = 48;
+    bool sepHover{};
+    bool resizing{};
+    LONG resizeY{};
+    float resizeTile{};
+    bool covered = false;
+    DWORD coverAt = 0;
+};
+DockView g_primaryDock;
+DockView* g_currentDock = &g_primaryDock;
+std::map<HMONITOR, std::unique_ptr<DockView>> g_docks;
+bool g_allMonitors = false;
+
+DockView& View() { return *g_currentDock; }
+
+struct UseDock {
+    DockView* previous;
+    explicit UseDock(DockView& d) : previous(g_currentDock) { g_currentDock = &d; ++d.users; }
+    ~UseDock() { --g_currentDock->users; g_currentDock = previous; }
+};
+
+template<class F> void ForEachDock(F f) {
+    { UseDock scope(g_primaryDock); f(); }
+    for (auto& [monitor, view] : g_docks) { UseDock scope(*view); f(); }
+}
+
+float SlotFactor(const Item& it) {
+    double now = anim::Now();
+    if (it.leaving) { auto f = View().leave.find(it.win); return f == View().leave.end() ? 0.f : 1 - anim::Ease(std::min(1.f, (float)((now - f->second.first) / SLOT_MS))); }
+    auto f = View().appear.find(it.win);
+    return f == View().appear.end() ? 1.f : anim::Ease(std::min(1.f, (float)((now - f->second) / SLOT_MS)));
+}
+
 float AppFactor(const Item& it) {
     double now = anim::Now();
     if (it.kind == I_GHOST) {
-        if (it.ghost < 0 || it.ghost >= (int)g_ghosts.size()) return 0.f;
-        return 1 - anim::Ease(std::min(1.f, (float)((now - g_ghosts[it.ghost].t0) / SLOT_MS)));
+        if (it.ghost < 0 || it.ghost >= (int)View().ghosts.size()) return 0.f;
+        return 1 - anim::Ease(std::min(1.f, (float)((now - View().ghosts[it.ghost].t0) / SLOT_MS)));
     }
     if (it.kind != I_APP) return 1.f;
-    auto f = g_appIn.find(apps::list[it.app].id);
-    return f == g_appIn.end() ? 1.f : anim::Ease(std::min(1.f, (float)((now - f->second) / SLOT_MS)));
+    auto f = View().appIn.find(apps::list[it.app].id);
+    return f == View().appIn.end() ? 1.f : anim::Ease(std::min(1.f, (float)((now - f->second) / SLOT_MS)));
 }
 bool SlotSettled(const Item& it) { return !it.leaving && SlotFactor(it) >= 0.999f && !genio::Busy(it.win); }
-ui::Surface g_sb;
-ui::GpuSurface g_gi;           // ícones: GPU (DirectComposition), quadros no ritmo do monitor
-RECT g_win{};                  // janela dos ícones dentro da faixa de baixo da tela (px)
-D2D1_RECT_F g_lastBg{};
 const UINT WM_DOCKFRAME = WM_APP + 40;
+const UINT_PTR TIMER_DISPLAYS = 7102;
 const UINT_PTR TIMER_HIDECHECK = 7101;  // ocultação parada: olha o mouse e as janelas sem redesenhar
-std::vector<Item> g_items;
-std::map<std::wstring, ID2D1Bitmap*> g_bmps;
-ID2D1RenderTarget* g_bmpRt;
 IDWriteTextFormat* g_tfLabel;
-float g_mouseX = -1;           // pt, na janela dos ícones; -1 = fora
-float g_lastMouseX = -1;       // última posição dentro (a ampliação encolhe dali ao sair)
-float g_magAmt = 0;            // quanto da ampliação está aplicado (0..1): entra e sai suave, como no Mac
-double g_lastFrame;            // ms de anim::Now do último quadro (animações por tempo, não por quadro)
-int g_hover = -1, g_press = -1;
-bool g_dragging = false, g_dragOut = false;
-int g_dragTo = -1;  // durante o arrasto: posição de destino em apps::list (-1: nenhuma)
-POINT g_pressPt;
-float g_dragX = 0;
-bool g_glass = false;         // vidro da Composição (backdrop.cpp) no fundo
-bool g_fullscreen = false;    // app em tela cheia na frente: Dock escondido
-bool g_hidden = false;         // ocultação automática: escondido agora
-float g_reveal = 1;            // 0 = escondido, 1 = à mostra (animação)
-D2D1_RECT_F g_bg;              // fundo atual (pt, coordenadas da janela dos ícones)
 bool g_trashFull = false;
-int g_dropHit = -1;
+
+// Lixeira cheia ou vazia, numa thread: o SHQueryRecycleBin passa pela lixeira de todos os discos (HD externo
+// dormindo, unidade de rede) e segurou a interface do Shell por 10,2 s a cada BuildItems (pilha de 22/11/2026
+// 19:54, issue #32: "o Shell inteiro congela"). Uma consulta por vez; pedido no meio dela refaz no fim.
+std::atomic<bool> g_lixeiraRodando{ false }, g_lixeiraDeNovo{ false };
+void Paint();
+void PedirLixeira() {
+    if (g_lixeiraRodando.exchange(true)) { g_lixeiraDeNovo = true; return; }
+    std::thread([] {
+        HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool cheia;
+        do {
+            g_lixeiraDeNovo = false;
+            DWORD t0 = GetTickCount();
+            SHQUERYRBINFO q{ sizeof(q) };
+            cheia = SUCCEEDED(SHQueryRecycleBinW(nullptr, &q)) && q.i64NumItems > 0;
+            if (DWORD ms = GetTickCount() - t0; ms > 500) Log(L"dock: a Lixeira levou %lu ms para responder (fora da interface)", ms);
+        } while (g_lixeiraDeNovo);
+        if (SUCCEEDED(ci)) CoUninitialize();
+        shell::NaInterface([cheia] {
+            g_lixeiraRodando = false;
+            if (g_lixeiraDeNovo.exchange(false)) PedirLixeira();
+            if (cheia != g_trashFull) { g_trashFull = cheia; Paint(); }
+        });
+    }).detach();
+}
 
 void LeftClick(int i);
-float Sc() { return ui::Scale(g_icons); }
+float Sc() {
+    UINT x = 0, y = 0;
+    if (View().monitor && SUCCEEDED(GetDpiForMonitor(View().monitor, MDT_EFFECTIVE_DPI, &x, &y)) && x) return x / 96.f;
+    return ui::Scale(View().icons);
+}
 // Posição na tela (Ajustes > Mesa e Dock > Posição na tela: dock_posicao=baixo|esquerda|direita). Todo o layout é feito
 // "ao longo do Dock": x corre pelos ícones e y vai de dentro da tela (0) até a borda onde o Dock encosta (WinH). Embaixo
 // isso é a própria janela; dos lados, a mesma conta girada (ToWin/ToLocal). Os ícones, os números e as etiquetas são
@@ -160,6 +230,7 @@ float WinH() { return g_large + PAD_TOP + PAD_BOTTOM + MARGIN + (Vert() ? 280 : 
 // (like the Mac); g_follow is that display until the pointer does the same on another one
 HMONITOR g_follow;
 HMONITOR DockMon() {
+    if (View().monitor) return View().monitor;
     if (g_follow && shell::Setting(L"dock_seguir", L"1") != L"0") {
         MONITORINFO mi{ sizeof(mi) };
         if (GetMonitorInfoW(g_follow, &mi)) return g_follow;
@@ -173,7 +244,7 @@ HMONITOR DockMon() {
     if (cached && want == lastKey && now - at < 2000) return cached;
     lastKey = want; at = now;
     struct Find { const std::wstring* name; HMONITOR found; } f{ &want, nullptr };
-    if (!want.empty())
+    if (!want.empty() && want != L"todos" && want != L"principal")
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM p) -> BOOL {
             auto* f = (Find*)p;
             MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
@@ -251,65 +322,141 @@ D2D1_POINT_2F ScreenToLocal(POINT p) {
 LONG Inward(POINT c) { return Pos() == 1 ? c.x : Pos() == 2 ? -c.x : -c.y; }
 
 // Muitos apps abertos: o Dock encolhe para caber na tela (como no Mac), em vez de passar da borda (e entrar
-// no outro monitor). g_tileWant é o tamanho escolhido; g_tile, o usado agora.
+// no outro monitor). g_tileWant é o tamanho escolhido; View().tile, o usado agora.
 float g_tileWant = 48;
 void FitTile() {
-    g_tile = g_tileWant;
-    float sc = ui::Scale(g_icons);
+    View().tile = g_tileWant;
+    float sc = ui::Scale(View().icons);
     if (sc <= 0) sc = 1;
     float W = AxisLen() - 16;  // um respiro de cada lado
-    float units = 0;                          // largura em múltiplos de g_tile
-    for (auto& it : g_items) units += it.kind == I_SEP ? SEP_W / g_tile : SLOT / g_tile;
-    units += 2 * PAD_X / g_tile;
-    if (units > 0 && g_tile * units > W) g_tile = std::max(16.f, W / units);
+    float units = 0;                          // largura em múltiplos de View().tile
+    for (auto& it : View().items) units += it.kind == I_SEP ? SEP_W / View().tile : SLOT / View().tile;
+    units += 2 * PAD_X / View().tile;
+    if (units > 0 && View().tile * units > W) View().tile = std::max(16.f, W / units);
 }
 
-void BuildItems() {
-    g_items.clear();
+// ---- pastas do usuário no lado direito do Dock (issue #108): uma por linha em %APPDATA%\Shell\dock-pastas.txt
+// (variáveis de ambiente valem; linhas vazias ou com # no começo são ignoradas, assim como caminhos que não são
+// pasta). Entre o Downloads e as janelas minimizadas, como no Mac. Botão direito > "Remover do Dock" tira a pasta;
+// arrastar arquivos para cima do ícone os move para ela.
+std::vector<std::wstring> g_folders;
+
+std::wstring FoldersFile() {
+    PWSTR p = nullptr; std::wstring d;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) { d = std::wstring(p) + L"\\Shell"; CoTaskMemFree(p); }
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\dock-pastas.txt";
+}
+
+void LoadFolders() {
+    g_folders.clear();
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, FoldersFile().c_str(), L"r, ccs=UTF-8") || !f) return;
+    wchar_t line[2048];
+    while (fgetws(line, 2048, f)) {
+        std::wstring s = line;
+        while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r' || s.back() == L' ' || s.back() == L'\t')) s.pop_back();
+        size_t a = s.find_first_not_of(L" \t");
+        if (a == std::wstring::npos || s[a] == L'#') continue;
+        s = s.substr(a);
+        wchar_t exp[MAX_PATH * 2];
+        if (ExpandEnvironmentStringsW(s.c_str(), exp, MAX_PATH * 2)) s = exp;
+        DWORD at = GetFileAttributesW(s.c_str());
+        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) g_folders.push_back(s);
+    }
+    fclose(f);
+}
+
+void SaveFolders() {
+    std::wstring s;
+    for (auto& p : g_folders) s += p + L"\n";
+    ajarq::GravarTexto(FoldersFile(), s);
+}
+
+std::wstring FolderName(const std::wstring& p) {
+    std::wstring n = p.substr(p.find_last_of(L"\\/") + 1);
+    return n.empty() ? p : n;
+}
+
+// o desenho do pacote para a pasta: as conhecidas têm glifo próprio (como no Mac); as demais, a pasta azul comum
+std::wstring FolderIcon(const std::wstring& path) {
+    std::wstring a = path;
+    while (!a.empty() && a.back() == L'\\') a.pop_back();
+    auto eq = [&](const KNOWNFOLDERID& id) {
+        PWSTR p = nullptr; std::wstring k;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) { k = p; CoTaskMemFree(p); }
+        while (!k.empty() && k.back() == L'\\') k.pop_back();
+        return !k.empty() && _wcsicmp(a.c_str(), k.c_str()) == 0;
+    };
+    if (eq(FOLDERID_Desktop)) return L"folder desktop";
+    if (eq(FOLDERID_Documents)) return L"folder docs";
+    if (eq(FOLDERID_Downloads)) return L"folder downloads";
+    if (eq(FOLDERID_Music)) return L"folder music";
+    if (eq(FOLDERID_Pictures)) return L"folder pictures";
+    if (eq(FOLDERID_Videos)) return L"folder videos";
+    return L"folder default";
+}
+
+void BuildViewItems() {
+    View().items.clear();
     bool sep = false;
     for (int i = 0; i < (int)apps::list.size(); i++) {
         auto& a = apps::list[i];
         // sem divisória entre fixos e abertos: uma só, antes de Downloads e Lixeira
-        g_items.push_back({ I_APP, i });
-        if (a.finder && !LEO_DOCK && g_mostraLaunchpad) g_items.push_back({ I_LAUNCHPAD, -1 });  // como no Mac: Launchpad logo depois do Finder
+        if (!(a.finder && !g_mostraFinder && a.wins.empty())) View().items.push_back({ I_APP, i });
+        if (a.finder && !LEO_DOCK && g_mostraLaunchpad) View().items.push_back({ I_LAUNCHPAD, -1 });  // como no Mac: Launchpad logo depois do Finder
     }
     {   // quem entrou e quem saiu desde a última vez
         double now0 = anim::Now();
         std::vector<std::pair<std::wstring, bool>> cur;
         for (auto& a : apps::list) cur.push_back({ a.id, a.mac });
-        if (g_builtOnce && !g_dragging) {
+        if (View().builtOnce && !View().dragging) {
             for (auto& [id, mac] : cur) {
-                bool was = false; for (auto& [pid, pm] : g_prevApps) if (pid == id) was = true;
-                if (!was) g_appIn[id] = now0;
+                bool was = false; for (auto& [pid, pm] : View().prevApps) if (pid == id) was = true;
+                if (!was) View().appIn[id] = now0;
             }
-            for (int k = 0; k < (int)g_prevApps.size(); k++) {
-                bool still = false; for (auto& [id, mac] : cur) if (id == g_prevApps[k].first) still = true;
-                bool ghosted = false; for (auto& gh : g_ghosts) if (gh.id == g_prevApps[k].first) ghosted = true;
-                if (!still && !ghosted) { Ghost gh; gh.id = g_prevApps[k].first; gh.mac = g_prevApps[k].second; gh.t0 = now0; gh.pos = k; g_ghosts.push_back(gh); }
+            for (int k = 0; k < (int)View().prevApps.size(); k++) {
+                bool still = false; for (auto& [id, mac] : cur) if (id == View().prevApps[k].first) still = true;
+                bool ghosted = false; for (auto& gh : View().ghosts) if (gh.id == View().prevApps[k].first) ghosted = true;
+                if (!still && !ghosted) { Ghost gh; gh.id = View().prevApps[k].first; gh.mac = View().prevApps[k].second; gh.t0 = now0; gh.pos = k; View().ghosts.push_back(gh); }
             }
         }
-        g_builtOnce = true;
-        g_prevApps = cur;
-        for (auto it = g_appIn.begin(); it != g_appIn.end();) it = now0 - it->second > SLOT_MS + 30 ? g_appIn.erase(it) : std::next(it);
-        g_ghosts.erase(std::remove_if(g_ghosts.begin(), g_ghosts.end(), [&](const Ghost& gh) { return now0 - gh.t0 > SLOT_MS + 30; }), g_ghosts.end());
+        View().builtOnce = true;
+        View().prevApps = cur;
+        for (auto it = View().appIn.begin(); it != View().appIn.end();) it = now0 - it->second > SLOT_MS + 30 ? View().appIn.erase(it) : std::next(it);
+        View().ghosts.erase(std::remove_if(View().ghosts.begin(), View().ghosts.end(), [&](const Ghost& gh) { return now0 - gh.t0 > SLOT_MS + 30; }), View().ghosts.end());
         // fantasmas no lugar onde estavam (entre os apps)
-        for (int gi = 0; gi < (int)g_ghosts.size(); gi++) {
-            int seen = 0; size_t at = g_items.size();
-            for (size_t k = 0; k < g_items.size(); k++) {
-                if (g_items[k].kind != I_APP) continue;
-                if (seen >= g_ghosts[gi].pos) { at = k; break; }
+        for (int gi = 0; gi < (int)View().ghosts.size(); gi++) {
+            int seen = 0; size_t at = View().items.size();
+            for (size_t k = 0; k < View().items.size(); k++) {
+                if (View().items[k].kind != I_APP) continue;
+                if (seen >= View().ghosts[gi].pos) { at = k; break; }
                 seen++;
             }
             Item gitem{ I_GHOST, -1 }; gitem.ghost = gi;
-            g_items.insert(g_items.begin() + at, gitem);
+            View().items.insert(View().items.begin() + at, gitem);
         }
     }
-    if (g_mostraSep || LEO_DOCK) g_items.push_back({ I_SEP, -1 });
+    // issue #49: os apps abertos que não estão no Dock (e os recentes) ficam depois de uma divisória, como no Mac com
+    // "Mostrar apps sugeridos e recentes": os fixos de um lado, os outros do outro. dock_separar_abertos=0 tira.
+    if (g_separaAbertos && !LEO_DOCK) {
+        bool temFixo = false;
+        for (size_t k = 0; k < View().items.size(); k++) {
+            if (View().items[k].kind != I_APP) continue;
+            const auto& a = apps::list[View().items[k].app];
+            if (a.pinned || a.finder) { temFixo = true; continue; }
+            if (temFixo) View().items.insert(View().items.begin() + k, Item{ I_SEP, -1 });
+            break;
+        }
+    }
+    if (g_mostraSep || LEO_DOCK) View().items.push_back({ I_SEP, -1 });
     // Leopard: a pasta Aplicativos (que abre o Launchpad) fica à direita, depois da divisória, junto de Downloads e da
     // Lixeira, como as Pilhas do 10.5
-    if (LEO_DOCK) g_items.push_back({ I_LAUNCHPAD, -1 });
+    if (LEO_DOCK) View().items.push_back({ I_LAUNCHPAD, -1 });
     // Ajustes > Mesa e Dock > "Mostrar a pasta Downloads no Dock" (dock_downloads=0 tira)
-    if (shell::Setting(L"dock_downloads", L"1") != L"0") g_items.push_back({ I_DOWNLOADS, -1 });
+    if (shell::Setting(L"dock_downloads", L"1") != L"0") View().items.push_back({ I_DOWNLOADS, -1 });
+    // as pastas do usuário (dock-pastas.txt), entre o Downloads e as minimizadas (issue #108)
+    for (int i = 0; i < (int)g_folders.size(); i++) { Item fi{ I_FOLDER, -1 }; fi.folder = i; View().items.push_back(fi); }
     // minimizadas: as que continuam minimizadas ficam na ordem; as novas entram no fim
     std::vector<std::pair<HWND, int>> mins;
     for (int i = 0; i < (int)apps::list.size(); i++)
@@ -318,32 +465,39 @@ void BuildItems() {
     double now = anim::Now();
     for (int i = 0; i < (int)apps::list.size(); i++)  // restaurando pelo Dock: o espaço fecha aos poucos
         for (auto& w : apps::list[i].wins)
-            if (genio::Phase(w.hwnd) == 2 && !g_leave.count(w.hwnd)) g_leave[w.hwnd] = { now, i };
-    for (auto it = g_leave.begin(); it != g_leave.end();) it = now - it->second.first > SLOT_MS + 30 ? g_leave.erase(it) : std::next(it);
-    for (auto& [mh, ai] : mins) if (!g_appear.count(mh)) g_appear[mh] = now;
-    for (auto it = g_appear.begin(); it != g_appear.end();) {
+            if (genio::Phase(w.hwnd) == 2 && !View().leave.count(w.hwnd)) View().leave[w.hwnd] = { now, i };
+    for (auto it = View().leave.begin(); it != View().leave.end();) it = now - it->second.first > SLOT_MS + 30 ? View().leave.erase(it) : std::next(it);
+    for (auto& [mh, ai] : mins) if (!View().appear.count(mh)) View().appear[mh] = now;
+    for (auto it = View().appear.begin(); it != View().appear.end();) {
         bool still = false; for (auto& [mh, ai] : mins) if (mh == it->first) still = true;
-        it = still ? std::next(it) : g_appear.erase(it);
+        it = still ? std::next(it) : View().appear.erase(it);
     }
     auto inMins = [&](HWND h) { for (auto& [mh, ai] : mins) if (mh == h) return ai; return -1; };
     std::vector<HWND> keep;
-    for (HWND h : g_minOrder) if (inMins(h) >= 0 || g_leave.count(h)) keep.push_back(h);
+    for (HWND h : View().minOrder) if (inMins(h) >= 0 || View().leave.count(h)) keep.push_back(h);
     for (auto& [mh, ai] : mins) if (std::find(keep.begin(), keep.end(), mh) == keep.end()) keep.push_back(mh);
-    g_minOrder = keep;
-    if (g_minNoIcone) g_minOrder.clear();  // no ícone do app: sem miniaturas (as que havia saem e soltam a miniatura do DWM)
-    for (HWND h : g_minOrder) {
+    View().minOrder = keep;
+    if (g_minNoIcone) View().minOrder.clear();  // no ícone do app: sem miniaturas (as que havia saem e soltam a miniatura do DWM)
+    for (HWND h : View().minOrder) {
         int ai = inMins(h);
-        Item it{ I_MINWIN, ai >= 0 ? ai : g_leave[h].second }; it.win = h; it.leaving = ai < 0;
-        if (it.app >= 0 && it.app < (int)apps::list.size()) g_items.push_back(it);
+        Item it{ I_MINWIN, ai >= 0 ? ai : View().leave[h].second }; it.win = h; it.leaving = ai < 0;
+        if (it.app >= 0 && it.app < (int)apps::list.size()) View().items.push_back(it);
     }
-    for (auto it = g_thumbs.begin(); it != g_thumbs.end();) {  // miniaturas de janelas que voltaram
-        if (std::find(g_minOrder.begin(), g_minOrder.end(), it->first) == g_minOrder.end()) { DwmUnregisterThumbnail(it->second); it = g_thumbs.erase(it); }
+    for (auto it = View().thumbs.begin(); it != View().thumbs.end();) {  // miniaturas de janelas que voltaram
+        if (std::find(View().minOrder.begin(), View().minOrder.end(), it->first) == View().minOrder.end()) { DwmUnregisterThumbnail(it->second); it = View().thumbs.erase(it); }
         else ++it;
     }
-    g_items.push_back({ I_TRASH, -1 });
-    SHQUERYRBINFO q{ sizeof(q) };
-    g_trashFull = SUCCEEDED(SHQueryRecycleBinW(nullptr, &q)) && q.i64NumItems > 0;
+    View().items.push_back({ I_TRASH, -1 });
+    PedirLixeira();
     FitTile();
+}
+
+void BuildItems() {
+    ForEachDock([] {
+        if (!View().icons) return;
+        BuildViewItems();
+        InvalidateRect(View().icons, nullptr, FALSE);
+    });
 }
 
 // Posições e tamanhos (com ampliação), centralizado na tela.
@@ -353,48 +507,64 @@ void Layout() {
     // largura base para achar os centros sem ampliação
     float base = PAD_X;
     std::vector<float> c0;
-    for (auto& it : g_items) { float w = it.kind == I_SEP ? SEP_W : slot; c0.push_back(base + w / 2); base += w; }
+    for (auto& it : View().items) { float w = it.kind == I_SEP ? SEP_W : slot; c0.push_back(base + w / 2); base += w; }
     base += PAD_X;
     float left0 = (W - base) / 2;
     // Tahoe (guia, seção 63): curva cos² com alcance de ~3,5 ícones para cada lado (medido 85/82/74/65 com 64 de base)
-    float M = g_large / g_tile, R = TAHOE_DOCK ? 3.5f : 2.6f;
+    float M = g_large / View().tile, R = TAHOE_DOCK ? 3.5f : 2.6f;
     std::vector<float> wv;
     float total = PAD_X * 2;
-    for (size_t i = 0; i < g_items.size(); i++) {
+    for (size_t i = 0; i < View().items.size(); i++) {
         float s = 1;
-        float mx = g_mouseX >= 0 ? g_mouseX : g_lastMouseX;
-        if (g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind != I_SEP && !g_dragging) {
+        float mx = View().mouseX >= 0 ? View().mouseX : View().lastMouseX;
+        if (g_magnify && mx >= 0 && View().magAmt > 0.001f && View().items[i].kind != I_SEP && !View().dragging) {
             float d = std::fabs(mx - (left0 + c0[i])) / slot;
-            if (d < R) { float k = std::cos(d / R * 3.14159f / 2); s = 1 + (M - 1) * k * k * g_magAmt; }
+            if (d < R) { float k = std::cos(d / R * 3.14159f / 2); s = 1 + (M - 1) * k * k * View().magAmt; }
         }
         float sepS = 1;  // Tahoe (guia, seção 63): o separador também cresce perto do ponteiro (31 → 40 com 64)
-        if (TAHOE_DOCK && g_magnify && mx >= 0 && g_magAmt > 0.001f && g_items[i].kind == I_SEP && !g_dragging) {
+        if (TAHOE_DOCK && g_magnify && mx >= 0 && View().magAmt > 0.001f && View().items[i].kind == I_SEP && !View().dragging) {
             float d = std::fabs(mx - (left0 + c0[i])) / slot;
-            if (d < R) { float k = std::cos(d / R * 3.14159f / 2); sepS = 1 + (40.f / 31.f - 1) * k * k * g_magAmt; }
+            if (d < R) { float k = std::cos(d / R * 3.14159f / 2); sepS = 1 + (40.f / 31.f - 1) * k * k * View().magAmt; }
         }
-        g_items[i].size = g_items[i].kind == I_SEP ? 0 : g_tile * s;
-        wv.push_back(g_items[i].kind == I_SEP ? SEP_W * sepS : slot * s * (g_items[i].kind == I_MINWIN ? SlotFactor(g_items[i]) : AppFactor(g_items[i])));
+        View().items[i].size = View().items[i].kind == I_SEP ? 0 : View().tile * s;
+        wv.push_back(View().items[i].kind == I_SEP ? SEP_W * sepS : slot * s * (View().items[i].kind == I_MINWIN ? SlotFactor(View().items[i]) : AppFactor(View().items[i])));
         total += wv.back();
     }
     // Arrastando um app fixo: os outros abrem espaço ao vivo onde ele cairia (como no Mac); arrastado
-    // para fora do Dock, o lugar dele fecha. g_dragTo guarda a posição de destino (índice em apps::list).
+    // para fora do Dock, o lugar dele fecha. View().dragTo guarda a posição de destino (índice em apps::list).
     std::vector<int> order;
-    for (int i = 0; i < (int)g_items.size(); i++) order.push_back(i);
-    int drag = g_dragging && g_press >= 0 && g_press < (int)g_items.size() && g_items[g_press].kind == I_APP && apps::list[g_items[g_press].app].pinned ? g_press : -1;
-    g_dragTo = -1;
+    for (int i = 0; i < (int)View().items.size(); i++) order.push_back(i);
+    // App aberto ou recente (depois da divisória) também: levado para cima dos fixos, abre o espaço e, solto ali, fica
+    // fixo nesse lugar (como no Mac). Longe dos fixos ele fica onde está.
+    int drag = View().dragging && View().press >= 0 && View().press < (int)View().items.size() && View().items[View().press].kind == I_APP && !apps::list[View().items[View().press].app].finder ? View().press : -1;
+    bool dragFixo = drag >= 0 && apps::list[View().items[drag].app].pinned;
+    View().dragTo = -1;
     if (drag >= 0) {
         order.erase(std::find(order.begin(), order.end(), drag));
         total -= wv[drag];
-        if (!g_dragOut) {
+        bool longe = false;  // não fixo e o ponteiro fora da área dos fixos: sem espaço aberto
+        if (!dragFixo && !View().dragOut) {
+            float xx = (W - total - wv[drag]) / 2 + PAD_X, fimFixos = -1;
+            for (int k = 0; k < (int)order.size(); k++) {
+                auto& it = View().items[order[k]];
+                xx += wv[order[k]];
+                if (it.kind == I_APP && (apps::list[it.app].pinned || apps::list[it.app].finder)) fimFixos = xx;
+            }
+            longe = fimFixos < 0 || View().mouseX > fimFixos + wv[drag] * 0.5f;
+        }
+        if (longe || (View().dragOut && !dragFixo)) {
+            order.insert(order.begin() + std::min(drag, (int)order.size()), drag);
+            total += wv[drag];
+        } else if (!View().dragOut) {
             // centros sem o arrastado; o lugar novo fica entre os fixos, depois do Finder e do Launchpad
             float xx = (W - total - wv[drag]) / 2 + PAD_X;
             int pos = -1, firstPinned = -1, lastPinned = -1;
             for (int k = 0; k < (int)order.size(); k++) {
-                auto& it = g_items[order[k]];
+                auto& it = View().items[order[k]];
                 bool pinned = it.kind == I_APP && apps::list[it.app].pinned && !apps::list[it.app].finder;
                 if (pinned) { if (firstPinned < 0) firstPinned = k; lastPinned = k; }
                 float c = xx + wv[order[k]] / 2;
-                if (pos < 0 && pinned && g_mouseX < c) pos = k;
+                if (pos < 0 && pinned && View().mouseX < c) pos = k;
                 xx += wv[order[k]];
             }
             if (firstPinned < 0) firstPinned = lastPinned = (int)order.size() - 1;
@@ -402,30 +572,30 @@ void Layout() {
             pos = std::clamp(pos, firstPinned, lastPinned + 1);
             order.insert(order.begin() + pos, drag);
             total += wv[drag];
-            int from = g_items[drag].app;
-            if (pos > firstPinned) { int prev = g_items[order[pos - 1]].app; g_dragTo = prev + (prev < from ? 1 : 0); }
-            else if (pos + 1 < (int)order.size() && g_items[order[pos + 1]].kind == I_APP) g_dragTo = g_items[order[pos + 1]].app - (g_items[order[pos + 1]].app > from ? 1 : 0);
-            else g_dragTo = from;
+            int from = View().items[drag].app;
+            if (pos > firstPinned) { int prev = View().items[order[pos - 1]].app; View().dragTo = prev + (prev < from ? 1 : 0); }
+            else if (pos + 1 < (int)order.size() && View().items[order[pos + 1]].kind == I_APP) View().dragTo = View().items[order[pos + 1]].app - (View().items[order[pos + 1]].app > from ? 1 : 0);
+            else View().dragTo = from;
         }
     }
     float x = (W - total) / 2 + PAD_X;
     for (int i : order) {
         float target = x + wv[i] / 2;
         // desliza até o lugar novo em vez de pular (só durante o arrasto; o relógio de quadros está ligado)
-        g_items[i].cx = g_dragging && g_items[i].cx > 0 ? g_items[i].cx + (target - g_items[i].cx) * 0.35f : target;
+        View().items[i].cx = View().dragging && View().items[i].cx > 0 ? View().items[i].cx + (target - View().items[i].cx) * 0.35f : target;
         x += wv[i];
     }
-    if (drag >= 0 && g_dragOut) g_items[drag].cx = -1000;
+    if (drag >= 0 && View().dragOut) View().items[drag].cx = -1000;
     float H = WinH();
-    float hide = (1 - anim::EaseInOut(g_reveal)) * (g_tile + PAD_TOP + PAD_BOTTOM + MARGIN + 2);  // ocultar/mostrar com a curva do Mac
+    float hide = (1 - anim::EaseInOut(View().reveal)) * (View().tile + PAD_TOP + PAD_BOTTOM + MARGIN + 2);  // ocultar/mostrar com a curva do Mac
     float bottom = H - MARGIN + hide;
-    g_bg = D2D1::RectF((W - total) / 2, bottom - (g_tile + PAD_TOP + PAD_BOTTOM), (W + total) / 2, bottom);
+    View().bg = D2D1::RectF((W - total) / 2, bottom - (View().tile + PAD_TOP + PAD_BOTTOM), (W + total) / 2, bottom);
 }
 
 // Ícone do pacote do Sequoia por nome (Downloads, Lixeira), em cache por render target.
 ID2D1Bitmap* PackBitmap(ID2D1RenderTarget* rt, const std::wstring& name) {
     if (ui::ArkeUI()) return nullptr;  // Arke design: no macOS icon pack (Downloads, Trash, Launchpad are Arke tiles)
-    if (g_bmpRt != rt) { for (auto& [k, b] : g_bmps) if (b) b->Release(); g_bmps.clear(); g_bmpRt = rt; }
+    if (View().bmpRt != rt) { for (auto& [k, b] : View().bmps) if (b) b->Release(); View().bmps.clear(); View().bmpRt = rt; }
     // Tahoe: estilo dos ícones na chave — só para apps (o Launchpad/Apps); a pasta Downloads e a Lixeira ficam como são
     // (como no macOS 26, o estilo Transparente/Tingido não muda as pastas nem a Lixeira do Dock)
     bool keep = name.rfind(L"folder", 0) == 0 || name.rfind(L"trash", 0) == 0;
@@ -433,8 +603,8 @@ ID2D1Bitmap* PackBitmap(ID2D1RenderTarget* rt, const std::wstring& name) {
     // os papéis da Lixeira ficam cinza): só tons de cinza, sem virar peça de vidro
     bool gray = keep && ui::IconStyle() == L"transparente" && ui::Dark();
     std::wstring st = keep ? L"padrao" : ui::IconStyle(), key = L"pack:" + (keep ? st + (gray ? L"/cinza" : L"") : ui::IconStyleKey()) + L":" + name;
-    auto it = g_bmps.find(key);
-    if (it != g_bmps.end()) return it->second;
+    auto it = View().bmps.find(key);
+    if (it != View().bmps.end()) return it->second;
     UINT w = 0, h = 0; std::vector<BYTE> px;
     std::wstring path = ui::PackIcon(name);
     bool ok = !path.empty() && ui::LoadPng(path, w, h, px);
@@ -445,7 +615,7 @@ ID2D1Bitmap* PackBitmap(ID2D1RenderTarget* rt, const std::wstring& name) {
             px[i] = px[i + 1] = px[i + 2] = std::min(l, px[i + 3]);
         }
     ID2D1Bitmap* b = ok ? ui::Bitmap(rt, w, h, px) : nullptr;
-    g_bmps[key] = b;
+    View().bmps[key] = b;
     return b;
 }
 
@@ -470,7 +640,7 @@ void RefreshStack(int px) {
     if (paths == g_stackPaths) return;
     g_stackPaths = paths;
     g_stackBusy = true;
-    HWND w = g_icons;
+    HWND w = View().icons;
     std::thread([paths, px, w] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         std::vector<StackImg> v;
@@ -533,6 +703,36 @@ bool IsTileShaped(UINT w, UINT h, const std::vector<BYTE>& px) {
     return true;
 }
 
+// ícone quadrado cheio de cantos vivos (Buzz, Affinity, capas de jogos): passava como "já no formato" e
+// aparecia como um quadrado reto no meio dos ícones arredondados. Os cantos opacos da caixa do desenho denunciam;
+// aí recorta pelo mesmo quadrado arredondado do Jail (raio 22,5%), com a borda suavizada.
+void ArredondaCantos(UINT w, UINT h, std::vector<BYTE>& px) {
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) if (px[((size_t)y * w + x) * 4 + 3] > 40) { x0 = std::min<int>(x0, x); x1 = std::max<int>(x1, x); y0 = std::min<int>(y0, y); y1 = std::max<int>(y1, y); }
+    if (x1 < 0) return;
+    float bw = float(x1 - x0 + 1), bh = float(y1 - y0 + 1), r = std::min(bw, bh) * 0.225f;
+    auto A = [&](int x, int y) { return px[((size_t)y * w + x) * 4 + 3]; };
+    int d = std::max(1, (int)(std::min(bw, bh) * 0.02f));  // um pouco para dentro do canto (borda serrilhada do ícone)
+    int vivos = (A(x0 + d, y0 + d) > 200) + (A(x1 - d, y0 + d) > 200) + (A(x0 + d, y1 - d) > 200) + (A(x1 - d, y1 - d) > 200);
+    if (vivos < 3) return;  // já arredondado (ou de formato próprio)
+    float cx = x0 + bw / 2, cy = y0 + bh / 2;
+    for (UINT y = 0; y < h; y++) for (UINT x = 0; x < w; x++) {
+        float qx = std::max(std::fabs(x + 0.5f - cx) - (bw / 2 - r), 0.f), qy = std::max(std::fabs(y + 0.5f - cy) - (bh / 2 - r), 0.f);
+        float cov = std::clamp(0.5f - (std::sqrt(qx * qx + qy * qy) - r), 0.f, 1.f);
+        if (cov >= 1) continue;
+        BYTE* o = &px[((size_t)y * w + x) * 4];
+        for (int c = 0; c < 4; c++) o[c] = (BYTE)std::lround(o[c] * cov);  // pré-multiplicado: tudo junto
+    }
+}
+
+std::vector<BYTE> Jail(UINT w, UINT h, const std::vector<BYTE>& src, bool dark);
+}  // namespace
+void dock::Cela(UINT w, UINT h, std::vector<BYTE>& px) {
+    if (!TAHOE_DOCK || shell::Setting(L"dock_icones_cinza", L"1") != L"1") return;
+    if (IsTileShaped(w, h, px)) { ArredondaCantos(w, h, px); return; }
+    px = Jail(w, h, px, ui::IconStyle() == L"escuro");
+}
+namespace {
 // Tahoe: ícone fora do formato vai para dentro de um quadrado arredondado cinza (como o macOS 26 faz com os apps
 // que não foram atualizados). O desenho fica a 70% no meio. Pixels BGRA pré-multiplicados.
 std::vector<BYTE> Jail(UINT w, UINT h, const std::vector<BYTE>& src, bool dark) {
@@ -590,6 +790,34 @@ void MenusPorCima() {
         SetWindowPos(*it, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+void RaiseLayers() {
+    for (HWND window : { View().back, View().thumbWnd, View().icons })
+        if (window) SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    MenusPorCima();
+}
+
+void KeepMagnifiedOnTop() {
+    if (!g_magnify || View().mouseX < 0 || View().fullscreen || IsRectEmpty(&View().win)) return;
+    RECT strip{};
+    if (!GetWindowRect(View().icons, &strip)) return;
+    RECT area = View().win;
+    OffsetRect(&area, strip.left, strip.top);
+    for (HWND w = GetWindow(View().icons, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) {
+        if (shell::Nossa(w) || !IsWindowVisible(w) || !(GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST)) continue;
+        DWORD cloak = 0;
+        DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloak, sizeof(cloak));
+        RECT frame{}, hit{};
+        if (cloak || !GetWindowRect(w, &frame) || !IntersectRect(&hit, &area, &frame)) continue;
+        wchar_t cls[32]{};
+        GetClassNameW(w, cls, ARRAYSIZE(cls));
+        if (wcscmp(cls, L"#32768") && wcscmp(cls, L"tooltips_class32")) {
+            RaiseLayers();
+            return;
+        }
+    }
+}
+
 // Ícone próprio do usuário (Ajustes > Personalizar o Dock > Ícones próprios): um PNG em %APPDATA%\Shell\icones-dock com o
 // nome do .exe (chrome.png, discord.png) ou o nome do app como aparece no Dock (Google Chrome.png). Vale como os do
 // pacote do Mac (o desenho já tem a margem). Vazio = sem ícone próprio.
@@ -599,11 +827,31 @@ std::wstring IconExe(const App& a) { return a.exe.empty() ? a.id : a.exe; }
 std::wstring CustomIconPath(const App& a) { return apps::CustomIcon(IconName(a), IconExe(a)); }
 std::map<std::wstring, bool> g_customIcon;  // app -> tem ícone próprio (desenhado como os do pacote)
 
+// O ícone próprio do Launchpad no Dock (pedido no Discord, 24/11/2026): Launchpad.png na pasta dos ícones próprios,
+// escolhido pelo botão direito > Alterar Ícone…; nullptr = o do pacote
+ID2D1Bitmap* LaunchpadProprio(ID2D1RenderTarget* rt) {
+    if (View().bmpRt != rt) { for (auto& [k, b] : View().bmps) if (b) b->Release(); View().bmps.clear(); View().bmpRt = rt; }
+    auto ck = View().bmps.find(L"proprio:launchpad");
+    if (ck != View().bmps.end()) return ck->second;
+    auto known = g_customIcon.find(L"launchpad:");
+    if (known != g_customIcon.end() && !known->second) return nullptr;
+    std::wstring f = apps::CustomIcon(L"Launchpad", L"");
+    UINT w = 0, h = 0; std::vector<BYTE> px;
+    bool ok = !f.empty() && ui::LoadPng(f, w, h, px);
+    g_customIcon[L"launchpad:"] = ok;
+    if (!ok) return nullptr;
+    std::wstring st = ui::IconStyle();
+    if (st != L"padrao") ui::StyleIcon(w, h, px, st);
+    ID2D1Bitmap* b = ui::Bitmap(rt, w, h, px);
+    View().bmps[L"proprio:launchpad"] = b;
+    return b;
+}
+
 ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a) {
-    if (g_bmpRt != rt) { for (auto& [k, b] : g_bmps) if (b) b->Release(); g_bmps.clear(); g_bmpRt = rt; }
+    if (View().bmpRt != rt) { for (auto& [k, b] : View().bmps) if (b) b->Release(); View().bmps.clear(); View().bmpRt = rt; }
     {
-        auto ck = g_bmps.find(L"proprio:" + a.id);
-        if (ck != g_bmps.end()) return ck->second;
+        auto ck = View().bmps.find(L"proprio:" + a.id);
+        if (ck != View().bmps.end()) return ck->second;
         auto known = g_customIcon.find(a.id);
         if (known == g_customIcon.end() || known->second) {
             std::wstring f = CustomIconPath(a);
@@ -614,7 +862,7 @@ ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a) {
                 std::wstring st = ui::IconStyle();
                 if (st != L"padrao") ui::StyleIcon(w, h, px, st);
                 ID2D1Bitmap* b = ui::Bitmap(rt, w, h, px);
-                g_bmps[L"proprio:" + a.id] = b;
+                View().bmps[L"proprio:" + a.id] = b;
                 if (b) return b;
             }
         }
@@ -625,14 +873,14 @@ ID2D1Bitmap* IconBitmap(ID2D1RenderTarget* rt, App& a) {
     if (a.icon.empty()) apps::EnsureIcon(a, (int)std::lround(std::min(256.f, g_large * Sc())));  // só a 1ª vez (ícone do Windows pequeno releria a cada quadro)
     bool jail = TAHOE_DOCK && !a.mac && !a.finder && shell::Setting(L"dock_icones_cinza", L"1") == L"1";
     std::wstring st = ui::IconStyle(), key = ui::IconStyleKey() + (jail ? L"|j:" : L":") + a.id;  // Tahoe: estilo dos ícones (Escuro, Transparente, Tingido)
-    auto it = g_bmps.find(key);
-    if (it != g_bmps.end()) return it->second;
+    auto it = View().bmps.find(key);
+    if (it != View().bmps.end()) return it->second;
     ID2D1Bitmap* b = nullptr;
     std::vector<BYTE> base = a.icon;
     if (jail && !IsTileShaped(a.iw, a.ih, base)) base = Jail(a.iw, a.ih, base, st == L"escuro");
     if (st == L"padrao") b = ui::Bitmap(rt, a.iw, a.ih, base);
     else { ui::StyleIcon(a.iw, a.ih, base, st); b = ui::Bitmap(rt, a.iw, a.ih, base); }
-    g_bmps[key] = b;
+    View().bmps[key] = b;
     return b;
 }
 
@@ -641,23 +889,50 @@ float BounceOffset(const App& a) {
     double now = anim::Tick();
     auto hop = [](double ms, float period) { float u = (float)std::fmod(ms / period, 1.0); return 4 * u * (1 - u); };
     if (a.launchedAt && now - a.launchedAt < 8000 && shell::Setting(L"animar_abertura", L"1") == L"1")
-        return -hop(now - a.launchedAt, 620) * g_tile * 0.5f;
+        return -hop(now - a.launchedAt, 620) * View().tile * 0.5f;
     if (a.attentionAt && now - a.attentionAt < 1860)  // pedindo atenção: três pulos mais altos
-        return -hop(now - a.attentionAt, 620) * g_tile * 0.65f;
+        return -hop(now - a.attentionAt, 620) * View().tile * 0.65f;
     auto n = g_nudge.find(a.id);  // notificação nova: um pulo só
-    if (n != g_nudge.end() && now - n->second < 620) return -hop(now - n->second, 620) * g_tile * 0.45f;
+    if (n != g_nudge.end() && now - n->second < 620) return -hop(now - n->second, 620) * View().tile * 0.45f;
     return 0;
 }
 
-// Ocultação inteligente: alguma janela de app (não minimizada, nesta mesa) cobre a área do Dock à mostra?
+// Ocultação inteligente: a janela em foco (ou um diálogo dela) cobre a área do Dock à mostra?
 // Como a "ocultação inteligente" dos docks do Windows: janela maximizada ou arrastada até embaixo esconde o Dock.
 bool WindowOverDock() {
-    RECT dk = ToScreenRect({ g_bg.left, WinH() - (g_tile + PAD_TOP + PAD_BOTTOM + MARGIN), g_bg.right, WinH() });
+    RECT dk = ToScreenRect({ View().bg.left, WinH() - (View().tile + PAD_TOP + PAD_BOTTOM + MARGIN), View().bg.right, WinH() });
     if (dk.right <= dk.left) return false;
-    struct C { RECT dk; bool hit; } c{ dk, false };
+    // só o app em foco conta (issue #38: "só a que tem o foco"): a janela da frente e as janelas do mesmo dono (os
+    // diálogos dela). Uma janela de trás encostando no Dock não o esconde mais; a mesa ou o WacOS na frente o mostram.
+    HWND fg = GetForegroundWindow();
+    HWND fgRoot = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
+    // A mesa em foco (clicou na área de trabalho): o Dock aparece, como antes, a não ser que um app acabou de abrir.
+    bool mesaNaFrente = false;
+    if (fgRoot) { wchar_t cls[64] = {}; GetClassNameW(fgRoot, cls, 64); mesaNaFrente = mesa::IsDeskClass(cls); }
+    // issue #64: o Chrome aberto pelo Dock aparecia por cima sem receber o foco (o Windows não deixa um app tirar o foco
+    // de outro, e o foco ficava na mesa ou no app de antes), e o Dock continuava por cima dele até clicar no Chrome. Vale
+    // a janela de app mais à frente na tela, que é a do foco quase sempre; uma de trás continua sem contar (issue #38).
+    {
+        HWND top = nullptr;
+        for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(h) || IsIconic(h) || apps::IsShellWindow(h) || shell::Nossa(h) || !apps::IsAppWindow(h)) continue;
+            DWORD cl = 0; DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cl, sizeof(cl)); if (cl) continue;
+            if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) continue;  // "sempre por cima" (players, utilitários)
+            top = h; break;
+        }
+        if (top && mesaNaFrente) {  // na mesa: só um app aberto agora há pouco (o Chrome que acabou de abrir pelo Dock)
+            App* a = apps::OfWindow(top);
+            if (!a || !a->abertoEm || GetTickCount() - a->abertoEm > 15000) top = nullptr;
+        }
+        if (top) fgRoot = GetAncestor(top, GA_ROOTOWNER);
+        else if (mesaNaFrente) return false;
+    }
+    if (!fgRoot || apps::IsShellWindow(fgRoot) || shell::Nossa(fgRoot)) return false;
+    struct C { RECT dk; bool hit; HWND raiz; } c{ dk, false, fgRoot };
     EnumWindows([](HWND h, LPARAM p) -> BOOL {
         auto* c = (C*)p;
         if (!IsWindowVisible(h) || IsIconic(h) || apps::IsShellWindow(h) || shell::Nossa(h)) return TRUE;
+        if (GetAncestor(h, GA_ROOTOWNER) != c->raiz) return TRUE;  // de outro app (ou de trás)
         LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         bool app = apps::IsAppWindow(h);
         // diálogo de um app (janela com dona) também conta; menus, dicas e camadas transparentes não
@@ -677,7 +952,7 @@ bool WantHidden() {
         HMONITOR cm = MonitorFromPoint(c, MONITOR_DEFAULTTONULL);
         MONITORINFO mi{ sizeof(mi) };
         if (cm && cm != DockMon() && GetMonitorInfoW(cm, &mi) && c.y >= mi.rcMonitor.bottom - 2) {
-            g_follow = cm; g_lastBg = {};
+            g_follow = cm; View().lastBg = {};
             Log(L"Dock: segue o ponteiro para outro monitor");
         }
     }
@@ -686,26 +961,27 @@ bool WantHidden() {
     // distância do ponteiro até a borda do Dock (embaixo, a de baixo; dos lados, a esquerda ou a direita)
     bool along = Vert() ? c.y >= mon.top && c.y < mon.bottom : c.x >= mon.left && c.x < mon.right;
     LONG dist = Pos() == 1 ? c.x - mon.left : Pos() == 2 ? mon.right - 1 - c.x : mon.bottom - 1 - c.y;
-    bool nearEdge = along && dist >= 0 && (dist <= 1 || (g_reveal > 0.5f && dist < (LONG)((g_bg.bottom - g_bg.top + MARGIN + 30) * sc)));  // + the gap to the edge (dock_margem)
-    if (g_smart && GetTickCount() - g_coverAt >= 100) { g_coverAt = GetTickCount(); g_covered = WindowOverDock(); }
-    return (!g_smart || g_covered) && !nearEdge && g_press < 0;
+    bool nearEdge = along && dist >= 0 && (dist <= 1 || (View().reveal > 0.5f && dist < (LONG)((View().bg.bottom - View().bg.top + MARGIN + 30) * sc)));
+    if (g_smart && GetTickCount() - View().coverAt >= 100) { View().coverAt = GetTickCount(); View().covered = WindowOverDock(); }
+    return (!g_smart || View().covered) && !nearEdge && View().press < 0;
 }
 
 bool Animating() {
     for (auto& a : apps::list) if ((a.launchedAt && GetTickCount() - a.launchedAt < 8000) || (a.attentionAt && GetTickCount() - a.attentionAt < 1800)) return true;
     for (auto& [id, t] : g_nudge) if (GetTickCount() - t < 640) return true;
-    { double nw = anim::Now(); for (auto& gh : g_ghosts) if (nw - gh.t0 < SLOT_MS + 20) return true; for (auto& [id, t] : g_appIn) if (nw - t < SLOT_MS + 20) return true; }
-    if ((g_poof.t0 > 0 && anim::Now() - g_poof.t0 < POOF_MS)) return true;
-    if (g_magnify && ((g_mouseX >= 0 && g_magAmt < 0.999f) || (g_mouseX < 0 && g_magAmt > 0.001f))) return true;  // ampliação entrando/saindo
-    for (auto& it : g_items) if (it.kind == I_MINWIN && (it.leaving || SlotFactor(it) < 0.999f || genio::Busy(it.win))) return true;
-    return g_dragging || (g_autohide && ((g_hidden && g_reveal > 0) || (!g_hidden && g_reveal < 1)));
+    { double nw = anim::Now(); for (auto& gh : View().ghosts) if (nw - gh.t0 < SLOT_MS + 20) return true; for (auto& [id, t] : View().appIn) if (nw - t < SLOT_MS + 20) return true; }
+    if ((View().poof.t0 > 0 && anim::Now() - View().poof.t0 < POOF_MS)) return true;
+    if (g_magnify && ((View().mouseX >= 0 && View().magAmt < 0.999f) || (View().mouseX < 0 && View().magAmt > 0.001f))) return true;  // ampliação entrando/saindo
+    for (auto& it : View().items) if (it.kind == I_MINWIN && (it.leaving || SlotFactor(it) < 0.999f || genio::Busy(it.win))) return true;
+    return View().dragging || (g_autohide && ((View().hidden && View().reveal > 0) || (!View().hidden && View().reveal < 1)));
 }
 
 std::wstring Label(const Item& it) {
     if (it.kind == I_GHOST) return L"";
-    if (it.kind == I_APP) return apps::list[it.app].name;
-    if (it.kind == I_MINWIN) { wchar_t t[200] = {}; GetWindowTextW(it.win, t, 200); return t[0] ? t : apps::list[it.app].name; }
+    if (it.kind == I_APP) return apps::NomeVisivel(IconName(apps::list[it.app]), IconExe(apps::list[it.app]));
+    if (it.kind == I_MINWIN) { wchar_t t[200] = {}; GetWindowTextW(it.win, t, 200); return t[0] ? t : apps::NomeVisivel(IconName(apps::list[it.app]), IconExe(apps::list[it.app])); }
     if (it.kind == I_DOWNLOADS) return L"Downloads";
+    if (it.kind == I_FOLDER && it.folder >= 0 && it.folder < (int)g_folders.size()) return FolderName(g_folders[it.folder]);
     if (it.kind == I_LAUNCHPAD) return LEO_DOCK ? Tr(L"Aplicativos") : L"Launchpad";  // Leopard: a pasta Aplicativos
     if (it.kind == I_TRASH) return Tr(L"Lixeira");
     return L"";
@@ -714,15 +990,15 @@ std::wstring Label(const Item& it) {
 
 void PaintBack() {
     float sc = Sc();
-    RECT bgs = ToScreenRect(g_bg);  // dos lados o fundo fica em pé (mais alto que largo)
+    RECT bgs = ToScreenRect(View().bg);  // dos lados o fundo fica em pé (mais alto que largo)
     int x = bgs.left, y = bgs.top, w = bgs.right - bgs.left, h = bgs.bottom - bgs.top;
-    if (g_reveal <= 0.01f || LEO_DOCK) { ShowWindow(g_back, SW_HIDE); g_lastBg = {}; return; }  // Leopard: sem vidro atrás (a prateleira é desenhada com os ícones)
-    if (!memcmp(&g_bg, &g_lastBg, sizeof(g_bg)) && IsWindowVisible(g_back)) return;  // nada mudou
-    g_lastBg = g_bg;
+    if (View().reveal <= 0.01f || LEO_DOCK) { ShowWindow(View().back, SW_HIDE); View().lastBg = {}; return; }  // Leopard: sem vidro atrás (a prateleira é desenhada com os ícones)
+    if (!memcmp(&View().bg, &View().lastBg, sizeof(View().bg)) && IsWindowVisible(View().back)) return;  // nada mudou
+    View().lastBg = View().bg;
     float rad = DOCK_RADIUS;
     bool dark = ui::Dark();
-    if (g_glass) {  // vidro da Composição: recorte com a mesma curva do Dock
-        SetWindowPos(g_back, g_icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (View().glass) {  // vidro da Composição: recorte com a mesma curva do Dock
+        SetWindowPos(View().back, View().thumbWnd ? View().thumbWnd : View().icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         D2D1_COLOR_F tint = dark ? D2D1::ColorF(0.13f, 0.14f, 0.15f, 0.50f) : D2D1::ColorF(0.98f, 0.98f, 0.99f, 0.38f);
         // Tahoe: cor do vidro medida na tela (guia macOS26-Theme-Reference, seções 52 e 60): saída ≈ 0,61 × fundo + 0,11
         // no escuro (39 % de um cinza 0,28 por cima do fundo desfocado); no claro a média sobe ~0,11 (cinza 0,56)
@@ -735,15 +1011,15 @@ void PaintBack() {
         else if (g_vidroCor == 2) tint = D2D1::ColorF(0.10f, 0.10f, 0.11f, tint.a);
         else if (g_vidroCor == 3) { D2D1_COLOR_F ac = ui::Accent(); tint = D2D1::ColorF(ac.r, ac.g, ac.b, tint.a); }
         if (g_vidroOpac >= 0) tint.a = g_vidroOpac;
-        backdrop::SetPlain(g_back, shell::Setting(L"wacos_ui", L"1") != L"0");
-        backdrop::Set(g_back, (float)w, (float)h, rad * sc, tint);
+        backdrop::SetPlain(View().back, shell::Setting(L"wacos_ui", L"1") != L"0");
+        backdrop::Set(View().back, (float)w, (float)h, rad * sc, tint);
         return;
     }
     // Sem a Composição: acrílico com o canto de 8 do DWM, encolhido para caber dentro da curva.
     int in = rad > 8 ? (int)std::ceil((rad - 8) * sc * 0.293f) + 1 : 0;
     x += in; y += in; w -= 2 * in; h -= 2 * in;
-    SetWindowPos(g_back, g_icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    auto* rt = ui::Begin(g_sb, w, h, sc);
+    SetWindowPos(View().back, View().thumbWnd ? View().thumbWnd : View().icons, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    auto* rt = ui::Begin(View().sb, w, h, sc);
     if (!rt) return;
     ID2D1SolidColorBrush* br = nullptr;
     D2D1_COLOR_F fill = dark ? D2D1::ColorF(0.11f, 0.11f, 0.12f, 0.30f) : D2D1::ColorF(1, 1, 1, 0.20f);
@@ -754,7 +1030,7 @@ void PaintBack() {
     rt->CreateSolidColorBrush(fill, &br);
     rt->FillRectangle(D2D1::RectF(0, 0, w / sc, h / sc), br);
     br->Release();
-    ui::End(g_sb, false);
+    ui::End(View().sb, false);
 }
 
 // onde fica a miniatura de uma janela minimizada (pt, na janela dos ícones, já em pé): cabe num
@@ -762,9 +1038,9 @@ void PaintBack() {
 D2D1_RECT_F MinThumbRect(const Item& it, float baseline) {
     float box = it.size * 0.92f;
     float ww = 16, wh = 10;
-    auto f = g_thumbs.find(it.win);
+    auto f = View().thumbs.find(it.win);
     SIZE sz{};
-    if (f != g_thumbs.end() && SUCCEEDED(DwmQueryThumbnailSourceSize(f->second, &sz)) && sz.cx > 0 && sz.cy > 0) { ww = (float)sz.cx; wh = (float)sz.cy; }
+    if (f != View().thumbs.end() && SUCCEEDED(DwmQueryThumbnailSourceSize(f->second, &sz)) && sz.cx > 0 && sz.cy > 0) { ww = (float)sz.cx; wh = (float)sz.cy; }
     else { RECT r{}; WINDOWPLACEMENT wp{ sizeof(wp) }; if (GetWindowPlacement(it.win, &wp)) r = wp.rcNormalPosition; if (r.right > r.left) { ww = (float)(r.right - r.left); wh = (float)(r.bottom - r.top); } }
     float k = std::min(box / ww, box / wh);
     float w = ww * k, h = wh * k;
@@ -774,34 +1050,63 @@ D2D1_RECT_F MinThumbRect(const Item& it, float baseline) {
 
 // miniaturas do DWM das minimizadas, na janela própria entre o fundo e a dos ícones
 void UpdateThumbs(float baseline) {
-    if (!g_thumbWnd) return;
+    if (!View().thumbWnd) return;
     float sc = Sc();
     RECT strip = Strip();
-    RECT box{ LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN };
     std::vector<std::pair<const Item*, RECT>> rects;
-    bool show = !g_fullscreen && g_reveal > 0.5f;
-    for (auto& it : g_items) {
+    bool show = !View().fullscreen && View().reveal > 0.5f;
+    for (auto& it : View().items) {
         if (it.kind != I_MINWIN) continue;
         if (!SlotSettled(it)) {  // chegando ou saindo: sem miniatura aqui
-            auto f = g_thumbs.find(it.win);
-            if (f != g_thumbs.end()) { DWM_THUMBNAIL_PROPERTIES tp{}; tp.dwFlags = DWM_TNP_VISIBLE; tp.fVisible = FALSE; DwmUpdateThumbnailProperties(f->second, &tp); }
+            auto f = View().thumbs.find(it.win);
+            if (f != View().thumbs.end()) { DWM_THUMBNAIL_PROPERTIES tp{}; tp.dwFlags = DWM_TNP_VISIBLE; tp.fVisible = FALSE; DwmUpdateThumbnailProperties(f->second, &tp); }
             continue;
         }
-        if (!g_thumbs.count(it.win)) { HTHUMBNAIL th = nullptr; if (SUCCEEDED(DwmRegisterThumbnail(g_thumbWnd, it.win, &th))) g_thumbs[it.win] = th; }
+        if (!View().thumbs.count(it.win)) { HTHUMBNAIL th = nullptr; if (SUCCEEDED(DwmRegisterThumbnail(View().thumbWnd, it.win, &th))) View().thumbs[it.win] = th; }
         D2D1_RECT_F r = MinThumbRect(it, baseline);
         RECT px{ strip.left + (LONG)std::lround(r.left * sc), strip.top + (LONG)std::lround(r.top * sc), strip.left + (LONG)std::lround(r.right * sc), strip.top + (LONG)std::lround(r.bottom * sc) };
         rects.push_back({ &it, px });
-        box.left = std::min(box.left, px.left); box.top = std::min(box.top, px.top); box.right = std::max(box.right, px.right); box.bottom = std::max(box.bottom, px.bottom);
     }
-    if (rects.empty() || !show) { ShowWindow(g_thumbWnd, SW_HIDE); return; }
-    // a janela cobre só as miniaturas (o resto da faixa continua clicável) e fica logo abaixo da dos ícones
-    SetWindowPos(g_thumbWnd, g_icons, box.left, box.top, box.right - box.left, box.bottom - box.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (rects.empty() || !show) { ShowWindow(View().thumbWnd, SW_HIDE); return; }
+    // Mantém a faixa estável para o DWM e recorta somente a região das miniaturas.
+    // HTTRANSPARENT sozinho não passa cliques a processos atrás do Dock.
+    RECT current{};
+    GetWindowRect(View().thumbWnd, &current);
+    if (!IsWindowVisible(View().thumbWnd) || !EqualRect(&current, &strip)) {
+        SetWindowPos(View().thumbWnd, View().icons, strip.left, strip.top, strip.right - strip.left,
+                     strip.bottom - strip.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    std::vector<RECT> region;
+    region.reserve(rects.size());
+    for (const auto& entry : rects) {
+        RECT bounds = entry.second;
+        OffsetRect(&bounds, -strip.left, -strip.top);
+        region.push_back(bounds);
+    }
+    const auto& previous = View().thumbRegion;
+    if (region.size() != previous.size() ||
+        !std::equal(region.begin(), region.end(), previous.begin(), [](const RECT& a, const RECT& b) { return EqualRect(&a, &b); })) {
+        HRGN mask = CreateRectRgn(0, 0, 0, 0);
+        HRGN part = CreateRectRgn(0, 0, 0, 0);
+        if (mask && part) {
+            for (const RECT& bounds : region) {
+                SetRectRgn(part, bounds.left, bounds.top, bounds.right, bounds.bottom);
+                CombineRgn(mask, mask, part, RGN_OR);
+            }
+            if (SetWindowRgn(View().thumbWnd, mask, TRUE)) {
+                View().thumbRegion = std::move(region);
+                mask = nullptr;
+            }
+        }
+        if (mask) DeleteObject(mask);
+        if (part) DeleteObject(part);
+    }
     for (auto& [it, px] : rects) {
-        auto f = g_thumbs.find(it->win);
-        if (f == g_thumbs.end()) continue;
+        auto f = View().thumbs.find(it->win);
+        if (f == View().thumbs.end()) continue;
         DWM_THUMBNAIL_PROPERTIES tp{};
         tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-        tp.rcDestination = { px.left - box.left, px.top - box.top, px.right - box.left, px.bottom - box.top };
+        tp.rcDestination = { px.left - strip.left, px.top - strip.top, px.right - strip.left, px.bottom - strip.top };
         tp.fVisible = TRUE; tp.opacity = 255; tp.fSourceClientAreaOnly = FALSE;
         DwmUpdateThumbnailProperties(f->second, &tp);
     }
@@ -881,6 +1186,7 @@ void DrawBadge(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F ib, 
 void Paint();
 void CALLBACK FgEvent(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
     if (obj != OBJID_WINDOW || !h) return;
+    if (g_magnify && View().mouseX >= 0 && !View().fullscreen) RaiseLayers();
     if (App* a = apps::OfWindow(h)) {
         bool had = BadgeCount(*a) > 0;
         g_seen[a->id] = NowFt();
@@ -890,22 +1196,52 @@ void CALLBACK FgEvent(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD
     if (h != last && shell::Setting(L"wacos_ui", L"1") != L"0") { last = h; Paint(); }  // the active-app dash follows the focus
 }
 
+// Issue #357: o ícone do Calendário mostra o dia de hoje, como no Mac (o PNG do pacote traz uma data fixa). Por cima
+// do corpo do ícone (80% do desenho do pacote): o fundo branco, o dia da semana em vermelho e o número grande.
+bool IsCalendarApp(const App& a) {
+    if (g_customIcon[a.id]) return false;  // ícone escolhido pela pessoa fica como está
+    const std::wstring& e = a.exe;
+    static const std::wstring nome = [] { std::wstring n = EXE_CALENDAR; for (auto& c : n) c = towlower(c); return n; }();
+    return e.size() >= nome.size() && e.compare(e.size() - nome.size(), nome.size(), nome) == 0;
+}
+void DrawCalendarDate(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F iw) {
+    static IDWriteTextFormat* tfDia = ui::Format(58, DWRITE_FONT_WEIGHT_LIGHT, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    static IDWriteTextFormat* tfSemana = ui::Format(17, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (!tfDia || !tfSemana) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t sem[32] = {}, dia[8];
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"ddd", sem, 32, nullptr);
+    for (wchar_t* p = sem; *p; p++) *p = towupper(*p);
+    for (wchar_t* p = sem; *p; p++) if (*p == L'.') { *p = 0; break; }  // "TER." -> "TER"
+    swprintf_s(dia, L"%d", st.wDay);
+    float W = iw.right - iw.left, m = W * 0.10f, B = W - 2 * m;
+    D2D1_RECT_F body{ iw.left + m, iw.top + m, iw.right - m, iw.bottom - m };
+    br->SetColor(D2D1::ColorF(1, 1, 1, 1));
+    rt->FillRoundedRectangle(D2D1::RoundedRect(body, B * 0.225f, B * 0.225f), br);
+    D2D1_MATRIX_3X2_F antes; rt->GetTransform(&antes);
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(B / 100.f, B / 100.f) * D2D1::Matrix3x2F::Translation(body.left, body.top) * antes);
+    br->SetColor(D2D1::ColorF(0.96f, 0.23f, 0.21f, 1));
+    rt->DrawTextW(sem, (UINT32)wcslen(sem), tfSemana, D2D1::RectF(0, 8, 100, 30), br);
+    br->SetColor(D2D1::ColorF(0.16f, 0.16f, 0.17f, 1));
+    rt->DrawTextW(dia, (UINT32)wcslen(dia), tfDia, D2D1::RectF(0, 22, 100, 96), br);
+    rt->SetTransform(antes);
+}
+
 // A etiqueta com o nome (pt, na janela dos ícones, sempre em pé): embaixo, acima do ícone com a setinha para baixo;
 // dos lados, ao lado do ícone com a setinha apontando para ele (como no Mac com o Dock à esquerda ou à direita).
-struct LabelBox { D2D1_RECT_F r{}; D2D1_POINT_2F tri[3]{}; D2D1_POINT_2F in{}; std::wstring t; };  // in: da base da setinha para a ponta
+struct LabelBox { D2D1_RECT_F r{}; D2D1_POINT_2F tri[3]{}; std::wstring t; };
 bool LabelGeom(int lab, LabelBox& L) {
-    if (!g_rotulos || lab < 0 || lab >= (int)g_items.size() || g_items[lab].kind == I_SEP || g_reveal <= 0.9f) return false;
-    auto& it = g_items[lab];
+    if (!g_rotulos || lab < 0 || lab >= (int)View().items.size() || View().items[lab].kind == I_SEP || View().reveal <= 0.9f) return false;
+    auto& it = View().items[lab];
     if (it.kind == I_APP && previa::Showing(apps::list[it.app].id)) return false;  // a prévia já mostra os títulos
     L.t = Label(it);
     float tw = ui::TextWidth(g_tfLabel, L.t) + 22, th = 26;
-    float baseline = g_bg.top + PAD_TOP + g_tile;
+    float baseline = View().bg.top + PAD_TOP + View().tile;
     if (!Vert()) {
         float top = baseline - it.size - 14 - th;
         L.r = { it.cx - tw / 2, top, it.cx + tw / 2, top + th };
         float cx = it.cx, ab = L.r.bottom - 0.5f;
         L.tri[0] = { cx - 7, ab }; L.tri[1] = { cx, ab + 7 }; L.tri[2] = { cx + 7, ab };
-        L.in = { 0, 1 };
         return true;
     }
     const float MAXW = 250;  // a janela lateral tem ~280 pt para a etiqueta: título comprido ganha "…"
@@ -919,38 +1255,47 @@ bool LabelGeom(int lab, LabelBox& L) {
     float ab = tip.x + s * 7;
     L.r = s > 0 ? D2D1::RectF(ab - 0.5f, tip.y - th / 2, ab - 0.5f + tw, tip.y + th / 2) : D2D1::RectF(ab + 0.5f - tw, tip.y - th / 2, ab + 0.5f, tip.y + th / 2);
     L.tri[0] = { ab, tip.y - 7 }; L.tri[1] = tip; L.tri[2] = { ab, tip.y + 7 };
-    L.in = { -s, 0 };
     return true;
 }
 
 void JumpIds(const App& a, std::wstring& exe, std::wstring& aumid);
 void Paint() {
-    if (!g_icons || g_fullscreen) { if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
+    if (g_desligado) {
+        for (HWND window : { View().icons, View().back, View().thumbWnd })
+            if (window) ShowWindow(window, SW_HIDE);
+        return;
+    }
+    FitTile();
+    if (!View().icons || View().fullscreen) {
+        if (View().thumbWnd) ShowWindow(View().thumbWnd, SW_HIDE);
+        return;
+    }
     Layout();
     float sc = Sc();
     RECT strip = Strip();
     int W = strip.right - strip.left, H = strip.bottom - strip.top;
+    if (W <= 0 || H <= 0) return;
     // Janela justa no Dock; inteira (espaço para a etiqueta e a ampliação) só com o mouse em cima ou
     // animando, assim o resto da faixa de baixo da tela continua clicável.
-    bool active = g_mouseX >= 0 || g_dragging || g_resizing || g_press >= 0 || g_dropHit >= 0 || Animating();
+    bool active = View().mouseX >= 0 || View().dragging || View().resizing || View().press >= 0 || View().dropHit >= 0 || Animating();
     LabelBox lbox;
-    bool hasLabel = LabelGeom(g_dragging ? -1 : g_hover, lbox);
-    D2D1_RECT_F bgw = RectToWin(g_bg);
+    bool hasLabel = LabelGeom(View().dragging ? -1 : View().hover, lbox);
+    D2D1_RECT_F bgw = RectToWin(View().bg);
     RECT want{ (LONG)std::floor(bgw.left * sc) - 2, (LONG)std::floor(bgw.top * sc) - 2, (LONG)std::ceil(bgw.right * sc) + 2, (LONG)std::ceil(bgw.bottom * sc) + 2 };
     {   // o vidro do Dock (px da janela, 16 bits cada: esquerda, topo, direita, baixo) para os menus não passarem por
         // cima dele (src\menu\context_menu.cpp OpenLevel)
         auto u16 = [](LONG v) { return (ULONG_PTR)(std::clamp<LONG>(v, 0, 0xFFFF)); };
         ULONG_PTR pk = u16(want.left) | (u16(want.top) << 16);
         if (sizeof(ULONG_PTR) >= 8) pk |= ((ULONG_PTR)u16(want.right) << 16 << 16) | ((ULONG_PTR)u16(want.bottom) << 16 << 16 << 16);
-        SetPropW(g_icons, L"WacOSDockVidro", (HANDLE)pk);
+        SetPropW(View().icons, L"WacOSDockVidro", (HANDLE)pk);
     }
-    bool poofing = g_poof.t0 > 0 && anim::Now() - g_poof.t0 < POOF_MS;
-    if (active && (!Vert() || g_dragging || g_resizing || poofing)) want = RECT{ 0, 0, W, H };
+    bool poofing = View().poof.t0 > 0 && anim::Now() - View().poof.t0 < POOF_MS;
+    if (active && (!Vert() || View().dragging || View().resizing || poofing)) want = RECT{ 0, 0, W, H };
     else if (active) {
         // dos lados a janela é larga (cabe a etiqueta): só a coluna dos ícones (com a ampliação e o pulo) e a
         // etiqueta recebem o mouse; o resto continua clicável para as janelas atrás
-        float head = std::max(g_magnify ? g_large - g_tile : 0.f, g_tile * 0.7f) + 8;
-        D2D1_RECT_F a = RectToWin({ 0, g_bg.top - head, AxisLen(), WinH() });
+        float head = std::max(g_magnify ? g_large - View().tile : 0.f, View().tile * 0.7f) + 8;
+        D2D1_RECT_F a = RectToWin({ 0, View().bg.top - head, AxisLen(), WinH() });
         if (hasLabel) { a.left = std::min(a.left, lbox.r.left - 2); a.right = std::max(a.right, lbox.r.right + 2); }
         want = { (LONG)std::floor(a.left * sc), (LONG)std::floor(a.top * sc), (LONG)std::ceil(a.right * sc), (LONG)std::ceil(a.bottom * sc) };
     }
@@ -960,27 +1305,27 @@ void Paint() {
     if (want.right <= want.left) want.right = want.left + 1;
     // A imagem tem sempre o tamanho da faixa inteira (nunca é recriada, então nada pisca); só a
     // janela muda de tamanho e o conteúdo é deslocado para casar.
-    auto* rt = ui::GpuBegin(g_gi, W, H, sc);
+    auto* rt = ui::GpuBegin(View().gi, W, H, sc);
     if (!rt) return;
     // desenho do Dock no sistema dele (dockT: dos lados, girado); ícones, números e etiquetas em pé (base)
     D2D1_MATRIX_3X2_F base; rt->GetTransform(&base);
     D2D1_MATRIX_3X2_F dockT = DockMatrix() * base;
     rt->SetTransform(dockT);
-    bool moved = !EqualRect(&want, &g_win);
+    bool moved = !EqualRect(&want, &View().win);
     bool dark = ui::Dark();
     ID2D1SolidColorBrush* br = nullptr;
     rt->CreateSolidColorBrush(D2D1::ColorF(0, 0, 0, 0.004f), &br);
     float rad = DOCK_RADIUS;
     // quase transparente: só para o fundo do Dock receber o clique
-    rt->FillRoundedRectangle(D2D1::RoundedRect(g_bg, rad, rad), br);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(View().bg, rad, rad), br);
     float px = 1 / sc;
     if (ui::ArkeUI()) {  // Arke's floating edge (elev_2): a dark outline outside (dark theme) and the ink hairline inside
         if (dark) {
             br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_bg.left - px / 2, g_bg.top - px / 2, g_bg.right + px / 2, g_bg.bottom + px / 2), rad + px / 2, rad + px / 2), br, px);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(View().bg.left - px / 2, View().bg.top - px / 2, View().bg.right + px / 2, View().bg.bottom + px / 2), rad + px / 2, rad + px / 2), br, px);
         }
         br->SetColor(ui::K().line);
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_bg.left + px / 2, g_bg.top + px / 2, g_bg.right - px / 2, g_bg.bottom - px / 2), rad - px / 2, rad - px / 2), br, px);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(View().bg.left + px / 2, View().bg.top + px / 2, View().bg.right - px / 2, View().bg.bottom - px / 2), rad - px / 2, rad - px / 2), br, px);
     }
     // bordas do vidro (como no Sequoia): 1 px escuro por fora, 1 px claro logo por dentro
     // (com o Liquid Glass quem desenha o contorno especular é o próprio vidro, em backdrop.cpp)
@@ -998,14 +1343,14 @@ void Paint() {
         if (gs) gs->Release();
     };
     if (leo) {
-        float base = g_bg.top + PAD_TOP + g_tile;
-        leoBack = base - g_tile * 0.52f; leoFront = g_bg.bottom - std::max(2.f, g_tile * 0.04f); leoIn = (leoFront - leoBack) * 0.95f;
+        float base = View().bg.top + PAD_TOP + View().tile;
+        leoBack = base - View().tile * 0.52f; leoFront = View().bg.bottom - std::max(2.f, View().tile * 0.04f); leoIn = (leoFront - leoBack) * 0.95f;
         ID2D1Factory* fac = nullptr; rt->GetFactory(&fac);
         if (fac && SUCCEEDED(fac->CreatePathGeometry(&shelf))) {
             ID2D1GeometrySink* sk = nullptr;
             if (SUCCEEDED(shelf->Open(&sk))) {
-                sk->BeginFigure({ g_bg.left + leoIn, leoBack }, D2D1_FIGURE_BEGIN_FILLED);
-                sk->AddLine({ g_bg.right - leoIn, leoBack }); sk->AddLine({ g_bg.right, leoFront }); sk->AddLine({ g_bg.left, leoFront });
+                sk->BeginFigure({ View().bg.left + leoIn, leoBack }, D2D1_FIGURE_BEGIN_FILLED);
+                sk->AddLine({ View().bg.right - leoIn, leoBack }); sk->AddLine({ View().bg.right, leoFront }); sk->AddLine({ View().bg.left, leoFront });
                 sk->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sk->Close(); sk->Release();
             }
@@ -1018,14 +1363,14 @@ void Paint() {
         // frente: a borda fina do vidro — um fio escuro e, embaixo, o fio claro
         // a borda da frente do vidro: a quina clara e brilhante (o fio branco forte) e a face fina embaixo, mais clara que o tampo
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
-        rt->FillRectangle(D2D1::RectF(g_bg.left, leoFront, g_bg.right, leoFront + px), br);
-        lin({ 0, leoFront + px }, { 0, g_bg.bottom }, { { 0, D2D1::ColorF(0.86f, 0.86f, 0.88f, 0.80f) }, { 1, D2D1::ColorF(0.62f, 0.62f, 0.65f, 0.80f) } },
-            [&](ID2D1Brush* b) { rt->FillRectangle(D2D1::RectF(g_bg.left, leoFront + px, g_bg.right, g_bg.bottom), b); });
+        rt->FillRectangle(D2D1::RectF(View().bg.left, leoFront, View().bg.right, leoFront + px), br);
+        lin({ 0, leoFront + px }, { 0, View().bg.bottom }, { { 0, D2D1::ColorF(0.86f, 0.86f, 0.88f, 0.80f) }, { 1, D2D1::ColorF(0.62f, 0.62f, 0.65f, 0.80f) } },
+            [&](ID2D1Brush* b) { rt->FillRectangle(D2D1::RectF(View().bg.left, leoFront + px, View().bg.right, View().bg.bottom), b); });
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.70f));  // a borda do fundo (o fio de luz atrás dos ícones) e os lados
-        rt->DrawLine({ g_bg.left + leoIn, leoBack }, { g_bg.right - leoIn, leoBack }, br, px);
+        rt->DrawLine({ View().bg.left + leoIn, leoBack }, { View().bg.right - leoIn, leoBack }, br, px);
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.35f));
-        rt->DrawLine({ g_bg.left + leoIn, leoBack }, { g_bg.left, leoFront }, br, px);
-        rt->DrawLine({ g_bg.right - leoIn, leoBack }, { g_bg.right, leoFront }, br, px);
+        rt->DrawLine({ View().bg.left + leoIn, leoBack }, { View().bg.left, leoFront }, br, px);
+        rt->DrawLine({ View().bg.right - leoIn, leoBack }, { View().bg.right, leoFront }, br, px);
     }
     // reflexo no tampo da prateleira (Leopard): o desenho do ícone espelhado no pé dele, recortado pelo tampo e sumindo
     // para a frente
@@ -1034,7 +1379,7 @@ void Paint() {
         D2D1_GRADIENT_STOP st[2] = { { 0, D2D1::ColorF(1, 1, 1, 0.30f) }, { 1, D2D1::ColorF(1, 1, 1, 0) } };  // reflexo sutil e curto (captura do 10.5)
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
         if (SUCCEEDED(rt->CreateGradientStopCollection(st, 2, &gs)) &&
-            SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, baseY }, { 0, baseY + g_tile * 0.42f }), gs, &lb))) {
+            SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ 0, baseY }, { 0, baseY + View().tile * 0.42f }), gs, &lb))) {
             rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), shelf, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), 1, lb), nullptr);
             D2D1_MATRIX_3X2_F old; rt->GetTransform(&old);
             rt->SetTransform(D2D1::Matrix3x2F::Scale(1, -1, { 0, baseY }) * old);
@@ -1045,27 +1390,27 @@ void Paint() {
         if (lb) lb->Release();
         if (gs) gs->Release();
     };
-    if (!leo && !(g_glass && backdrop::Liquid())) {
+    if (!leo && !(View().glass && backdrop::Liquid())) {
     br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.40f) : D2D1::ColorF(0, 0, 0, 0.10f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_bg.left + px / 2, g_bg.top + px / 2, g_bg.right - px / 2, g_bg.bottom - px / 2), rad - px / 2, rad - px / 2), br, px);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(View().bg.left + px / 2, View().bg.top + px / 2, View().bg.right - px / 2, View().bg.bottom - px / 2), rad - px / 2, rad - px / 2), br, px);
     br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(1, 1, 1, 0.55f));
-    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_bg.left + px * 1.5f, g_bg.top + px * 1.5f, g_bg.right - px * 1.5f, g_bg.bottom - px * 1.5f), rad - px * 1.5f, rad - px * 1.5f), br, px);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(View().bg.left + px * 1.5f, View().bg.top + px * 1.5f, View().bg.right - px * 1.5f, View().bg.bottom - px * 1.5f), rad - px * 1.5f, rad - px * 1.5f), br, px);
     }
 
-    float baseline = g_bg.top + PAD_TOP + g_tile;  // pé dos ícones
-    for (int i = 0; i < (int)g_items.size(); i++) {
-        auto& it = g_items[i];
+    float baseline = View().bg.top + PAD_TOP + View().tile;  // pé dos ícones
+    for (int i = 0; i < (int)View().items.size(); i++) {
+        auto& it = View().items[i];
         if (it.kind == I_SEP && leo) {
             // Leopard: a "faixa de pedestres" do 10.5 — barrinhas brancas horizontais empilhadas do fundo até a frente,
             // em perspectiva (mais largas e mais altas na frente), seguindo a fuga do tampo
-            float w = g_bg.right - g_bg.left, t = w > 0 ? (it.cx - g_bg.left) / w : 0.5f;
-            float bx = it.cx + (g_bg.left + leoIn + t * (w - 2 * leoIn) - it.cx) * 0.35f;  // a captura mostra a coluna quase em pé (só um pouco de fuga)
+            float w = View().bg.right - View().bg.left, t = w > 0 ? (it.cx - View().bg.left) / w : 0.5f;
+            float bx = it.cx + (View().bg.left + leoIn + t * (w - 2 * leoIn) - it.cx) * 0.35f;  // a captura mostra a coluna quase em pé (só um pouco de fuga)
             const int N = 7;
             for (int d = 0; d < N; d++) {
                 float a = (d + 0.15f) / N, b2 = (d + 0.62f) / N;
                 float ya = leoBack + (leoFront - leoBack) * a, yb = leoBack + (leoFront - leoBack) * b2;
                 float xa = bx + (it.cx - bx) * a, xb = bx + (it.cx - bx) * b2;
-                float ha = g_tile * (0.10f + 0.09f * a), hb = g_tile * (0.10f + 0.09f * b2);
+                float ha = View().tile * (0.10f + 0.09f * a), hb = View().tile * (0.10f + 0.09f * b2);
                 ID2D1Factory* f2 = nullptr; rt->GetFactory(&f2);
                 ID2D1PathGeometry* g2 = nullptr;
                 if (f2 && SUCCEEDED(f2->CreatePathGeometry(&g2))) {
@@ -1085,11 +1430,11 @@ void Paint() {
         }
         if (it.kind == I_SEP) {
             br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(0, 0, 0, 0.18f));
-            float h = g_tile * 0.93f, cy = (g_bg.top + g_bg.bottom) / 2;
+            float h = View().tile * 0.93f, cy = (View().bg.top + View().bg.bottom) / 2;
             rt->DrawLine({ it.cx, cy - h / 2 }, { it.cx, cy + h / 2 }, br, 1);
             continue;
         }
-        if (g_dragging && i == g_press && it.kind == I_APP) continue;  // está na mão do usuário
+        if (View().dragging && i == View().press && it.kind == I_APP) continue;  // está na mão do usuário
         if (it.kind == I_MINWIN) {
             if (!SlotSettled(it)) continue;  // chegando ou saindo: o gênio está desenhando a janela
             float s2 = it.size, box = s2 * 0.92f;
@@ -1109,13 +1454,13 @@ void Paint() {
         }
         float s = it.size * AppFactor(it);
         if (it.kind == I_GHOST) {  // saindo: encolhe junto com o espaço
-            if (it.ghost < 0 || it.ghost >= (int)g_ghosts.size() || s < 1) continue;
-            auto& gh = g_ghosts[it.ghost];
-            auto f = g_bmps.find(gh.id);
+            if (it.ghost < 0 || it.ghost >= (int)View().ghosts.size() || s < 1) continue;
+            auto& gh = View().ghosts[it.ghost];
+            auto f = View().bmps.find(gh.id);
             float art = s * (gh.mac ? ART_PACK : ART_WIN);
             D2D1_RECT_F ir{ it.cx - art / 2, baseline - (s + art) / 2, it.cx + art / 2, baseline - (s - art) / 2 };
             rt->SetTransform(base);
-            if (f != g_bmps.end() && f->second) rt->DrawBitmap(f->second, Up(ir), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            if (f != View().bmps.end() && f->second) rt->DrawBitmap(f->second, Up(ir), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             rt->SetTransform(dockT);
             continue;
         }
@@ -1134,7 +1479,8 @@ void Paint() {
             if (drew) continue;
             b = PackBitmap(rt, L"folder downloads"); mac = b != nullptr;
         }
-        else { b = PackBitmap(rt, it.kind == I_LAUNCHPAD ? L"Launchpad" : it.kind == I_DOWNLOADS ? L"folder downloads" : g_trashFull ? L"trashfull@2x" : L"trashempty@2x"); mac = b != nullptr; }
+        else if (it.kind == I_LAUNCHPAD && !LEO_DOCK && (b = LaunchpadProprio(rt)) != nullptr) mac = true;
+        else { b = PackBitmap(rt, it.kind == I_LAUNCHPAD ? L"Launchpad" : it.kind == I_DOWNLOADS ? L"folder downloads" : it.kind == I_FOLDER && it.folder >= 0 && it.folder < (int)g_folders.size() ? FolderIcon(g_folders[it.folder]) : g_trashFull ? L"trashfull@2x" : L"trashempty@2x"); mac = b != nullptr; }
         // ícones do pacote do Sequoia já têm a margem do Mac; os do Windows (recortados) ficam com o mesmo corpo visual
         float art = s * (mac ? ART_PACK : ART_WIN);
         D2D1_RECT_F ir{ it.cx - art / 2, baseline - (s + art) / 2 + dy, it.cx + art / 2, baseline - (s - art) / 2 + dy };
@@ -1146,13 +1492,17 @@ void Paint() {
             if (b) rt->DrawBitmap(b, iw, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);  // reduz 256 px sem serrilhar
             else if (it.kind == I_LAUNCHPAD) ui::ArkeTile(rt, iw, 0xE71D);
             else if (it.kind == I_DOWNLOADS) ui::DrawFolder(rt, iw, 0xE896);
+            else if (it.kind == I_FOLDER) ui::DrawFolder(rt, iw, 0xE8B7);
             else if (it.kind == I_TRASH) ui::DrawTrash(rt, iw, g_trashFull);
+            // issue #357: a data de hoje por cima do ícone do Calendário (depois da escolha do desenho acima: no meio dela,
+            // a pasta de reserva era desenhada por cima do Finder, dos Downloads e da Lixeira)
+            if (b && mac && !leo && it.kind == I_APP && IsCalendarApp(apps::list[it.app])) DrawCalendarDate(rt, br, iw);
             if (it.kind == I_APP) if (int n = BadgeCount(apps::list[it.app])) {
                 float m = mac ? (iw.right - iw.left) * 0.10f : 0;  // PNG do pacote: corpo = 80% do desenho
                 DrawBadge(rt, br, D2D1::RectF(iw.left + m, iw.top + m, iw.right - m, iw.bottom - m), n);
             }
-            if ((i == g_press && !g_dragging && GetKeyState(VK_LBUTTON) < 0) || i == g_dropHit) {  // pressionado: escurece
-                br->SetColor(D2D1::ColorF(0, 0, 0, i == g_dropHit ? 0.25f : 0.35f));
+            if ((i == View().press && !View().dragging && GetKeyState(VK_LBUTTON) < 0) || i == View().dropHit) {  // pressionado: escurece
+                br->SetColor(D2D1::ColorF(0, 0, 0, i == View().dropHit ? 0.25f : 0.35f));
                 rt->FillRoundedRectangle(D2D1::RoundedRect(iw, art * 0.22f, art * 0.22f), br);
             }
             rt->SetTransform(dockT);
@@ -1163,8 +1513,8 @@ void Paint() {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente (miolo branco e o brilho
                 // azul-ciano espalhado para os lados)
                 // medido: miolo (247,252,255) de ~2 px, halo (141,173,223) de ~6 px, a ~0,13 ícone da borda de baixo
-                D2D1_POINT_2F lc{ it.cx, g_bg.bottom - g_tile * 0.13f };
-                float rx = std::max(3.f, g_tile * 0.14f), ry = std::max(1.5f, g_tile * 0.06f);
+                D2D1_POINT_2F lc{ it.cx, View().bg.bottom - View().tile * 0.13f };
+                float rx = std::max(3.f, View().tile * 0.14f), ry = std::max(1.5f, View().tile * 0.06f);
                 D2D1_GRADIENT_STOP st[3] = { { 0, D2D1::ColorF(1, 1, 1, 1) }, { 0.32f, D2D1::ColorF(0.72f, 0.87f, 1, 0.95f) }, { 1, D2D1::ColorF(0.40f, 0.58f, 0.92f, 0) } };
                 ID2D1GradientStopCollection* gs = nullptr; ID2D1RadialGradientBrush* rb = nullptr;
                 if (SUCCEEDED(rt->CreateGradientStopCollection(st, 3, &gs)) &&
@@ -1176,32 +1526,32 @@ void Paint() {
             bool tahoe = TAHOE_DOCK;  // Tahoe: ponto pequeno, um pouco acima da borda; escuro no claro, claro no escuro
             if (tahoe) br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.85f) : D2D1::ColorF(0.05f, 0.07f, 0.20f, 0.85f));
             else br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.50f));
-            float dr = std::max(1.25f, g_tile * (tahoe ? 0.028f : 0.034f));
-            float dy = g_bg.bottom - g_tile * (tahoe ? 0.088f : 0.068f);
+            float dr = std::max(1.25f, View().tile * (tahoe ? 0.028f : 0.034f));
+            float dy = View().bg.bottom - View().tile * (tahoe ? 0.088f : 0.068f);
             bool wac = shell::Setting(L"wacos_ui", L"1") != L"0";
             if (wac) {  // WacOS design: Windows 11 dashes — short for an open app, long and in the accent for the active one
                 HWND fg = GetForegroundWindow(), fgRoot = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;
                 bool act = false;
                 for (auto& w : apps::list[it.app].wins) if (w.hwnd == fg || w.hwnd == fgRoot) act = true;
-                float hw = g_tile * (act ? 0.15f : 0.06f), th = std::max(1.5f, g_tile * 0.03f);
+                float hw = View().tile * (act ? 0.15f : 0.06f), th = std::max(1.5f, View().tile * 0.03f);
                 br->SetColor(act ? ui::K().signal : ui::K().subtle);  // Arke: the accent marks the current one
                 rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(it.cx - hw, dy - th, it.cx + hw, dy + th), th, th), br);
             } else
             if (g_indicador == 1) {  // traço (Personalizar o Dock): uma barrinha arredondada de ~1/3 do ícone
-                float hw = g_tile * 0.16f;
+                float hw = View().tile * 0.16f;
                 rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(it.cx - hw, dy - dr * 0.8f, it.cx + hw, dy + dr * 0.8f), dr * 0.8f, dr * 0.8f), br);
             } else rt->FillEllipse(D2D1::Ellipse({ it.cx, dy }, dr, dr), br);
             }
         }
     }
 
-    if (g_poof.t0 > 0 && anim::Now() - g_poof.t0 < POOF_MS) {  // o "puf": bolinhas de fumaça que se abrem e somem
-        float u = (float)((anim::Now() - g_poof.t0) / POOF_MS), e = 1 - (1 - u) * (1 - u);
-        float R = g_tile * (0.30f + 0.55f * e), alpha = (1 - u) * (1 - u);
+    if (View().poof.t0 > 0 && anim::Now() - View().poof.t0 < POOF_MS) {  // o "puf": bolinhas de fumaça que se abrem e somem
+        float u = (float)((anim::Now() - View().poof.t0) / POOF_MS), e = 1 - (1 - u) * (1 - u);
+        float R = View().tile * (0.30f + 0.55f * e), alpha = (1 - u) * (1 - u);
         const int N = 7;
         for (int k = 0; k < N; k++) {
-            float ang = k * 6.2832f / N + 0.4f, r = g_tile * (0.10f + 0.42f * e);
-            float px2 = g_poof.x + std::cos(ang) * r, py2 = g_poof.y + std::sin(ang) * r * 0.8f;
+            float ang = k * 6.2832f / N + 0.4f, r = View().tile * (0.10f + 0.42f * e);
+            float px2 = View().poof.x + std::cos(ang) * r, py2 = View().poof.y + std::sin(ang) * r * 0.8f;
             float pr = R * (0.42f + 0.10f * ((k * 37) % 5) / 4.f);
             br->SetColor(dark ? D2D1::ColorF(0.86f, 0.86f, 0.88f, 0.85f * alpha) : D2D1::ColorF(0.97f, 0.97f, 0.98f, 0.95f * alpha));
             rt->FillEllipse(D2D1::Ellipse({ px2, py2 }, pr, pr), br);
@@ -1209,7 +1559,7 @@ void Paint() {
             rt->DrawEllipse(D2D1::Ellipse({ px2, py2 }, pr, pr), br, 0.8f);
         }
         br->SetColor(dark ? D2D1::ColorF(0.93f, 0.93f, 0.95f, 0.9f * alpha) : D2D1::ColorF(1, 1, 1, alpha));
-        rt->FillEllipse(D2D1::Ellipse({ g_poof.x, g_poof.y }, R * 0.55f, R * 0.5f), br);
+        rt->FillEllipse(D2D1::Ellipse({ View().poof.x, View().poof.y }, R * 0.55f, R * 0.5f), br);
     }
 
     // etiqueta com o nome, acima do ícone (dos lados, ao lado dele); em pé, nas coordenadas da janela
@@ -1237,36 +1587,46 @@ void Paint() {
             br->SetColor(k.ink);
             rt->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfLabel, r, br);
         } else {
+        // Une a caixa e a seta para desenhar apenas o contorno externo.
+        const D2D1_POINT_2F* tip = lbox.tri;
+        const auto box = D2D1::RoundedRect(r, 6, 6);
+        Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+        rt->GetFactory(&factory);
+        Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> panel;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> arrow, bubble;
+        Microsoft::WRL::ComPtr<ID2D1GeometrySink> arrowSink, bubbleSink;
+        bool combined = false;
+        if (SUCCEEDED(factory->CreateRoundedRectangleGeometry(box, &panel)) &&
+            SUCCEEDED(factory->CreatePathGeometry(&arrow)) && SUCCEEDED(arrow->Open(&arrowSink))) {
+            arrowSink->BeginFigure(tip[0], D2D1_FIGURE_BEGIN_FILLED);
+            arrowSink->AddLine(tip[1]);
+            arrowSink->AddLine(tip[2]);
+            arrowSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            if (SUCCEEDED(arrowSink->Close()) && SUCCEEDED(factory->CreatePathGeometry(&bubble)) &&
+                SUCCEEDED(bubble->Open(&bubbleSink))) {
+                HRESULT joined = panel->CombineWithGeometry(arrow.Get(), D2D1_COMBINE_MODE_UNION, nullptr, bubbleSink.Get());
+                combined = SUCCEEDED(bubbleSink->Close()) && SUCCEEDED(joined);
+            }
+        }
         br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.92f) : D2D1::ColorF(0.94f, 0.94f, 0.95f, 0.95f));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br);
-        // setinha apontando para o ícone, como no Mac (embaixo para baixo; dos lados para a borda do Dock)
-        const D2D1_POINT_2F* tp = lbox.tri;
-        D2D1_POINT_2F n{ lbox.in.x * 0.5f, lbox.in.y * 0.5f };
-        ID2D1Factory* f = nullptr; rt->GetFactory(&f);
-        ID2D1PathGeometry* tri = nullptr; f->CreatePathGeometry(&tri);
-        ID2D1GeometrySink* sk = nullptr; tri->Open(&sk);
-        sk->BeginFigure(tp[0], D2D1_FIGURE_BEGIN_FILLED);
-        sk->AddLine(tp[1]); sk->AddLine(tp[2]);
-        sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
-        rt->FillGeometry(tri, br);
+        if (combined) rt->FillGeometry(bubble.Get(), br);
+        else rt->FillRoundedRectangle(box, br);
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.10f));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br, 0.8f);
-        rt->DrawLine({ tp[0].x + n.x, tp[0].y + n.y }, tp[1], br, 0.8f);
-        rt->DrawLine(tp[1], { tp[2].x + n.x, tp[2].y + n.y }, br, 0.8f);
-        tri->Release(); f->Release();
+        if (combined) rt->DrawGeometry(bubble.Get(), br, 0.8f);
+        else rt->DrawRoundedRectangle(box, br, 0.8f);
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.85f));
         rt->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfLabel, r, br);
         }
     }
     // ícone sendo arrastado
-    if (g_dragging && g_press >= 0 && g_items[g_press].kind == I_APP) {
-        App& a = apps::list[g_items[g_press].app];
+    if (View().dragging && View().press >= 0 && View().items[View().press].kind == I_APP) {
+        App& a = apps::list[View().items[View().press].app];
         POINT c; GetCursorPos(&c);
         float mx = (c.x - strip.left) / sc, my = (c.y - strip.top) / sc;  // na janela (em pé)
-        float art = g_tile * (a.mac ? ART_PACK : ART_WIN);
+        float art = View().tile * (a.mac ? ART_PACK : ART_WIN);
         D2D1_RECT_F ir{ mx - art / 2, my - art / 2, mx + art / 2, my + art / 2 };
-                if (ID2D1Bitmap* b = IconBitmap(rt, a)) rt->DrawBitmap(b, ir, g_dragOut ? 0.5f : 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
-        if (g_dragOut && !a.finder) {
+        if (ID2D1Bitmap* b = IconBitmap(rt, a)) rt->DrawBitmap(b, ir, View().dragOut ? 0.5f : 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        if (View().dragOut && !a.finder) {
             std::wstring t = Tr(L"Remover");
             float tw = ui::TextWidth(g_tfLabel, t) + 22;
             D2D1_RECT_F r{ mx - tw / 2, ir.top - 34, mx + tw / 2, ir.top - 10 };
@@ -1278,36 +1638,37 @@ void Paint() {
     }
     br->Release();
     if (shelf) shelf->Release();
-    ui::GpuEnd(g_gi);
+    ui::GpuEnd(View().gi);
     if (moved) {
         // A janela fica sempre com a faixa inteira e o desenho sem deslocar; só a região (onde ela recebe o
         // mouse) muda. Antes a janela mudava de tamanho e o desenho era deslocado junto, mas as duas coisas
         // chegavam à tela em quadros diferentes: os ícones sumiam por um quadro ao passar o mouse (piscava).
-        bool first = IsRectEmpty(&g_win);
-        g_win = want;
-        SetWindowRgn(g_icons, CreateRectRgn(want.left, want.top, want.right, want.bottom), TRUE);
-        RECT cur; GetWindowRect(g_icons, &cur);
-        if (first || !EqualRect(&cur, &strip) || !IsWindowVisible(g_icons)) {
-            ui::GpuOffset(g_gi, 0.f, 0.f);
-            SetWindowPos(g_icons, HWND_TOPMOST, strip.left, strip.top, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        bool first = IsRectEmpty(&View().win);
+        View().win = want;
+        SetWindowRgn(View().icons, CreateRectRgn(want.left, want.top, want.right, want.bottom), TRUE);
+        RECT cur; GetWindowRect(View().icons, &cur);
+        if (first || !EqualRect(&cur, &strip) || !IsWindowVisible(View().icons)) {
+            ui::GpuOffset(View().gi, 0.f, 0.f);
+            SetWindowPos(View().icons, HWND_TOPMOST, strip.left, strip.top, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             MenusPorCima();
         }
     }
     PaintBack();
-    UpdateThumbs(g_bg.top + PAD_TOP + g_tile);  // depois do fundo: fica entre ele e os ícones
+    UpdateThumbs(View().bg.top + PAD_TOP + View().tile);  // depois do fundo: fica entre ele e os ícones
+    KeepMagnifiedOnTop();
 }
 
 bool HitSep(float x, float y) {
-    if (y < g_bg.top || y > g_bg.bottom) return false;
-    for (auto& it : g_items) if (it.kind == I_SEP && std::fabs(x - it.cx) < SEP_W / 2) return true;
+    if (y < View().bg.top || y > View().bg.bottom) return false;
+    for (auto& it : View().items) if (it.kind == I_SEP && std::fabs(x - it.cx) < SEP_W / 2) return true;
     return false;
 }
 
 int HitTest(float x, float y) {
-    if (y < g_bg.top - (g_magnify ? g_large - g_tile : 0) || y > g_bg.bottom + MARGIN) return -1;
-    for (int i = 0; i < (int)g_items.size(); i++) {
-        float half = (g_items[i].kind == I_SEP ? SEP_W : std::max(g_items[i].size, g_tile)) / 2;
-        if (x >= g_items[i].cx - half && x < g_items[i].cx + half && g_items[i].kind != I_SEP && g_items[i].kind != I_GHOST) return i;
+    if (y < View().bg.top - (g_magnify ? g_large - View().tile : 0) || y > View().bg.bottom + MARGIN) return -1;
+    for (int i = 0; i < (int)View().items.size(); i++) {
+        float half = (View().items[i].kind == I_SEP ? SEP_W : std::max(View().items[i].size, View().tile)) / 2;
+        if (x >= View().items[i].cx - half && x < View().items[i].cx + half && View().items[i].kind != I_SEP && View().items[i].kind != I_GHOST) return i;
     }
     return -1;
 }
@@ -1323,15 +1684,18 @@ ctxmenu::Item MSep() { ctxmenu::Item i; i.separator = true; return i; }
 int ShowMenu(int itemIndex, const std::vector<ctxmenu::Item>& items) {
     ctxmenu::PlainNext();  // o menu do Dock no Mac não tem ícones (nem no Tahoe)
     float sc = Sc();
-    POINT pt = ToScreen(g_items[itemIndex].cx, g_bg.top - 8);
+    POINT pt = ToScreen(View().items[itemIndex].cx, View().bg.top - 8);
     if (!Vert()) {
         // embaixo: o menu abre para cima, centrado no ícone, com a borda de baixo a 8 pt do Dock (como no Mac). A altura
         // de verdade vem do próprio menu (antes: 22 pt por linha contando os separadores, e o menu ficava alto demais)
         ctxmenu::AboveNext();
     } else  // dos lados: ao lado do ícone, centrado nele (à direita o menu vira para a esquerda sozinho: não cabe)
         pt.y -= (LONG)std::lround((items.size() * 22 * sc + 12 * sc) / 2);
+    ShowWindow(g_owner, SW_SHOWNA);  // escondida fora do menu: visível, recebia o foco ao minimizar a janela da frente (#199)
     SetForegroundWindow(g_owner);
-    return ctxmenu::ShowItems(g_owner, pt, items);
+    int id = ctxmenu::ShowItems(g_owner, pt, items);
+    ShowWindow(g_owner, SW_HIDE);
+    return id;
 }
 
 std::vector<std::wstring> LatestDownloads(int n) {
@@ -1375,14 +1739,35 @@ void JumpIds(const App& a, std::wstring& exe, std::wstring& aumid) {
 }
 
 void ContextMenu(int i) {
-    auto& it = g_items[i];
+    auto& it = View().items[i];
     if (it.kind == I_DOWNLOADS) {  // como no Mac: ordenar, ver como (Leque, Grade, Lista) e abrir a pasta
-        pilhas::Menu(ToScreen(it.cx, g_bg.top - 4));
+        pilhas::Menu(ToScreen(it.cx, View().bg.top - 4));
         g_stackAt = 0; g_stackPaths.clear();  // ordem ou "Exibir como" podem ter mudado
         Paint();
         return;
     }
-    if (it.kind == I_LAUNCHPAD) return;
+    if (it.kind == I_LAUNCHPAD) {  // como no Mac (Abrir, Opções); e o ícone próprio, pedido no Discord
+        if (LEO_DOCK) return;
+        bool proprio = !apps::CustomIcon(L"Launchpad", L"").empty();
+        ctxmenu::Item opts = MI(Tr(L"Opções"), 0);
+        opts.sub.push_back(MI(Tr(L"Alterar Ícone…"), 2));
+        if (proprio) opts.sub.push_back(MI(Tr(L"Restaurar Ícone Original"), 3));
+        opts.sub.push_back(MSep());
+        opts.sub.push_back(MI(Tr(L"Remover do Dock"), 4));
+        int id = ShowMenu(i, { opts, MSep(), MI(Tr(L"Abrir"), 1) });
+        if (id == 1) launchpad::Toggle();
+        else if (id == 2) apps::ChooseIcon(L"Launchpad", L"");
+        else if (id == 3) apps::RestoreIcon(L"Launchpad", L"");
+        else if (id == 4) { shell::SetSetting(L"dock_launchpad", L"0"); dock::ReloadSettings(); }
+        return;
+    }
+    if (it.kind == I_FOLDER) {  // pasta do usuário: abrir, tirar do Dock (issue #108)
+        if (it.folder < 0 || it.folder >= (int)g_folders.size()) return;
+        int id = ShowMenu(i, { MI(Tr(L"Abrir no Finder"), 1), MSep(), MI(Tr(L"Remover do Dock"), 2) });
+        if (id == 1) OpenFinder(g_folders[it.folder]);
+        else if (id == 2) { g_folders.erase(g_folders.begin() + it.folder); SaveFolders(); BuildItems(); Paint(); }
+        return;
+    }
     if (it.kind == I_TRASH) {
         int id = ShowMenu(i, { MI(Tr(L"Abrir"), 1), MSep(), MI(Tr(L"Esvaziar Lixeira…"), 2, false, !g_trashFull) });
         if (id == 1) OpenFinder(L"shell:RecycleBinFolder");  // a Lixeira no Finder
@@ -1433,13 +1818,14 @@ void ContextMenu(int i) {
     if (!a.finder) {
         if (a.pinned || (a.recent && a.wins.empty())) opts.sub.push_back(MI(Tr(L"Remover do Dock"), 17));  // fixos e recentes, como no Mac
         if (!a.pinned || !a.wins.empty()) opts.sub.push_back(MI(Tr(L"Manter no Dock"), 10, a.pinned));
-    }
+    } else opts.sub.push_back(MI(Tr(L"Manter no Dock"), 23, g_mostraFinder));  // issue #65: o Finder pode sair do Dock
     opts.sub.push_back(MI(Tr(L"Abrir ao Iniciar Sessão"), 11, apps::OpenAtLogin(a)));
     opts.sub.push_back(MI(Tr(L"Mostrar no Arke"), 12));
     // ícone próprio (pedido do Reddit, 20/11/2026): escolher uma imagem ou voltar ao original
     opts.sub.push_back(MSep());
     opts.sub.push_back(MI(Tr(L"Alterar Ícone…"), 18));
     if (!CustomIconPath(a).empty()) opts.sub.push_back(MI(Tr(L"Restaurar Ícone Original"), 19));
+    if (!a.finder) opts.sub.push_back(MI(Tr(L"Renomear…"), 22));  // pedido no Discord
     m.push_back(opts);
     m.push_back(MSep());
     if (!a.wins.empty()) {
@@ -1461,8 +1847,10 @@ void ContextMenu(int i) {
     case 11: apps::SetOpenAtLogin(*ap, !apps::OpenAtLogin(*ap)); break;
     case 12: apps::ShowInFinder(*ap); break;
     case 18: apps::ChooseIcon(IconName(*ap), IconExe(*ap)); break;
+    case 22: apps::Renomear(IconName(*ap), IconExe(*ap)); break;
+    case 23: shell::SetSetting(L"dock_finder", g_mostraFinder ? L"0" : L"1"); dock::ReloadSettings(); break;
     case 19: apps::RestoreIcon(IconName(*ap), IconExe(*ap)); break;
-    case 13: missioncontrol::ToggleApp(ap->id, ap->name); break;  // como no Mac: o Exposé do app
+    case 13: missioncontrol::ToggleApp(apps::ExposeId(ap->id, ap->exe), ap->name); break;  // como no Mac: o Exposé do app
     case 14: apps::Hide(*ap); break;
     case 15: apps::Quit(*ap); break;
     case 16: apps::Launch(*ap); dock::Update(); break;
@@ -1479,14 +1867,16 @@ void ContextMenu(int i) {
 
 void BackgroundMenu() {
     POINT c; GetCursorPos(&c);
+    ShowWindow(g_owner, SW_SHOWNA);  // escondida fora do menu: visível, recebia o foco ao minimizar a janela da frente (#199)
     SetForegroundWindow(g_owner);
-    if (!Vert()) { c.y = ToScreen(0, g_bg.top - 8).y; ctxmenu::AboveNext(); }  // como o menu dos ícones: logo acima do Dock
+    if (!Vert()) { c.y = ToScreen(0, View().bg.top - 8).y; ctxmenu::AboveNext(); }  // como o menu dos ícones: logo acima do Dock
     std::wstring tema = shell::Setting(L"tema", L"auto");
     int id = ctxmenu::ShowItems(g_owner, c, { MI(Tr(L"Ativar Ocultação"), 1, g_autohide && !g_smart), MI(Tr(L"Ocultação Inteligente"), 7, g_smart),
                                                MI(Tr(L"Ativar Ampliação"), 2, g_magnify), MSep(),
                                                MI(Tr(L"Aparência Automática"), 4, tema != L"claro" && tema != L"escuro"),
                                                MI(Tr(L"Aparência Clara"), 5, tema == L"claro"), MI(Tr(L"Aparência Escura"), 6, tema == L"escuro"), MSep(),
                                                MI(Tr(L"Ajustes do Dock…"), 3) });
+    ShowWindow(g_owner, SW_HIDE);
     if (id >= 4 && id <= 6) {
         shell::SetSetting(L"tema", id == 4 ? L"auto" : id == 5 ? L"claro" : L"escuro");
         dock::ApplyTheme();
@@ -1496,8 +1886,8 @@ void BackgroundMenu() {
     if (id == 1 || id == 7) {
         bool smart = id == 7 ? !g_smart : false, on = id == 7 ? smart : !(g_autohide && !g_smart);
         shell::SetSetting(L"ocultar", !on ? L"0" : smart ? L"inteligente" : L"1");
-        g_autohide = on; g_smart = smart; g_covered = false; g_coverAt = 0; g_hidden = false;
-        shell::ApplyWorkArea(); ui::FrameClock(g_icons, WM_DOCKFRAME, true);
+        g_autohide = on; g_smart = smart; View().covered = false; View().coverAt = 0; View().hidden = false;
+        shell::ApplyWorkArea(); ui::FrameClock(View().icons, WM_DOCKFRAME, true);
     }
     if (id == 2) g_magnify = !g_magnify;
     if (id == 3) shell::OpenSettings(L"dock");
@@ -1506,35 +1896,54 @@ void BackgroundMenu() {
 
 // o quadrado do ícone de um item na tela (sem ampliação: a posição de descanso)
 RECT IconSlotRect(const Item& it) {
-    float s = g_tile, top = g_bg.top + PAD_TOP;
+    float s = View().tile, top = View().bg.top + PAD_TOP;
     return ToScreenRect({ it.cx - s / 2, top, it.cx + s / 2, top + s });
 }
 
 // prévia das janelas (previa.cpp): o ponteiro parado sobre um app aberto
 void PreviewHover(int hv) {
-    if (hv >= 0 && hv < (int)g_items.size() && g_items[hv].kind == I_APP && !g_dragging && g_press < 0)
-        previa::Hover(apps::list[g_items[hv].app].id, IconSlotRect(g_items[hv]), Pos());
+    if (hv >= 0 && hv < (int)View().items.size() && View().items[hv].kind == I_APP && !View().dragging && View().press < 0)
+        previa::Hover(apps::list[View().items[hv].app].id, IconSlotRect(View().items[hv]), Pos());
     else previa::Leave();
 }
 
 void LeftClick(int i) {
-    auto& it = g_items[i];
+    auto& it = View().items[i];
     if (it.kind == I_MINWIN) {  // volta para a tela pelo funil (gênio ao contrário) e sai do Dock
         HWND h = it.win;
-        float s = it.size, top = g_bg.top + PAD_TOP + g_tile - s;
+        float s = it.size, top = View().bg.top + PAD_TOP + View().tile - s;
         RECT from = ToScreenRect({ it.cx - s / 2, top, it.cx + s / 2, top + s });
         if (genio::Restore(h, from)) { apps::Refresh(); BuildItems(); Paint(); return; }
         shell::Restaurar(h);
-        keybd_event(VK_MENU, 0, 0, 0); SetForegroundWindow(h); keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+        shell::TrazPraFrente(h);
         apps::Refresh(); BuildItems(); Paint();
         return;
     }
     if (it.kind == I_APP) {
         App& a = apps::list[it.app];
+        // O ícone também agrupa o Explorador, mas ele não substitui uma janela do Finder ao clicar.
+        if (a.finder && std::none_of(a.wins.begin(), a.wins.end(), [](const AppWin& win) {
+                wchar_t cls[32]{};
+                return GetClassNameW(win.hwnd, cls, _countof(cls)) && !wcscmp(cls, L"ArquivosJanela");
+            })) {
+            OpenFinder(L"");
+            ui::FrameClock(View().icons, WM_DOCKFRAME, true);
+            return;
+        }
         // o app já está na frente: o clique oculta (as janelas somem e voltam no próximo clique)
         HWND fg = GetForegroundWindow();
+        HWND fgDono = fg ? GetAncestor(fg, GA_ROOTOWNER) : nullptr;  // diálogo ou janela de ferramenta do app: vale a dona
         bool front = false;
-        for (auto& w : a.wins) if (w.hwnd == fg && !IsIconic(fg)) front = true;
+        for (auto& w : a.wins) if ((w.hwnd == fg || w.hwnd == fgDono) && !IsIconic(w.hwnd)) front = true;
+        // a janela da frente é do app mas não está na lista do Dock (janela sem título, a "barra própria" de alguns
+        // apps, outra janela do mesmo processo): também conta (issue #29: "clicar no ícone não minimiza")
+        if (!front && fg && !IsIconic(fg) && !apps::IsShellWindow(fg) && !a.wins.empty() && apps::OfWindow(fgDono ? fgDono : fg) == &a) front = true;
+        if (!front && !a.wins.empty() && !(fg && IsIconic(fg))) {  // diagnóstico: por que o clique ativa em vez de ocultar (só classes, sem títulos)
+            wchar_t c1[64] = L"-", c2[64] = L"-";
+            if (fg) GetClassNameW(fg, c1, 64);
+            if (fgDono && fgDono != fg) GetClassNameW(fgDono, c2, 64);
+            Log(L"dock: clique em %ls ativa (frente: %ls, dona %ls; %zu janelas do app)", a.name.c_str(), c1, c2, a.wins.size());
+        }
         if (front && shell::Setting(L"dock_clique_oculta", L"1") == L"1") { apps::Hide(a); apps::Refresh(); BuildItems(); Paint(); return; }
         if (g_minNoIcone && !a.wins.empty()) {  // minimizadas no ícone: tudo minimizado, a mais recente sai do ícone pelo funil
             bool anyShown = false;
@@ -1543,13 +1952,14 @@ void LeftClick(int i) {
             for (auto& w : a.wins) if (w.minimized && !apps::IsHidden(w.hwnd)) { m = w.hwnd; break; }
             if (!anyShown && m && genio::Restore(m, IconSlotRect(it))) { apps::Refresh(); BuildItems(); Paint(); return; }
         }
-        apps::Activate(a); ui::FrameClock(g_icons, WM_DOCKFRAME, true); return;
+        apps::Activate(a); ui::FrameClock(View().icons, WM_DOCKFRAME, true); return;
     }
     if (it.kind == I_TRASH) { OpenFinder(L"shell:RecycleBinFolder"); return; }  // a Lixeira no Finder, não no Explorador
+    if (it.kind == I_FOLDER) { if (it.folder >= 0 && it.folder < (int)g_folders.size()) OpenFinder(g_folders[it.folder]); return; }  // a pasta no Finder
     if (it.kind == I_LAUNCHPAD && LEO_DOCK) { dock::OpenAppsStack(); return; }  // Leopard: a pasta Aplicativos como Pilha em Grade (10.5)
     if (it.kind == I_LAUNCHPAD) { launchpad::Toggle(); return; }
     if (it.kind == I_DOWNLOADS && shell::Setting(L"pilhas", L"1") == L"1") {  // Pilha em grade, como no Mac
-        pilhas::Show(ToScreen(it.cx, g_bg.top - 4));
+        pilhas::Show(ToScreen(it.cx, View().bg.top - 4));
         return;
     }
     if (it.kind == I_DOWNLOADS) {
@@ -1561,19 +1971,21 @@ void LeftClick(int i) {
         m.push_back(MI(Tr(L"Abrir no Arke"), 30));
         int id = ShowMenu(i, m);
         if (id == 30) OpenFinder(L"shell:Downloads");
-        else if (id >= 5000 && id - 5000 < (int)files.size()) ShellExecuteW(nullptr, L"open", files[id - 5000].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        else if (id >= 5000 && id - 5000 < (int)files.size()) shell::Abrir(L"open", files[id - 5000].c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 }
 
 // ---- soltar arquivos no Dock: na Lixeira apaga (com desfazer), num app abre com ele
 struct DockDrop : IDropTarget {
+    DockView& view;
+    explicit DockDrop(DockView& target) : view(target) {}
     LONG ref = 1;
     STDMETHODIMP QueryInterface(REFIID iid, void** o) override {
         if (iid == IID_IUnknown || iid == IID_IDropTarget) { *o = this; AddRef(); return S_OK; }
         *o = nullptr; return E_NOINTERFACE;
     }
     STDMETHODIMP_(ULONG) AddRef() override { return ++ref; }
-    STDMETHODIMP_(ULONG) Release() override { return --ref; }
+    STDMETHODIMP_(ULONG) Release() override { ULONG remaining = --ref; if (!remaining) delete this; return remaining; }
     int At(POINTL p) {
         D2D1_POINT_2F q = ScreenToLocal(POINT{ p.x, p.y });
         return HitTest(q.x, q.y);
@@ -1595,13 +2007,13 @@ struct DockDrop : IDropTarget {
     }
     bool PinSpot(int i) {  // fora da Lixeira, dos Downloads e das janelas minimizadas
         if (!programs) return false;
-        return i < 0 || g_items[i].kind == I_APP || g_items[i].kind == I_SEP || g_items[i].kind == I_LAUNCHPAD;
+        return i < 0 || View().items[i].kind == I_APP || View().items[i].kind == I_SEP || View().items[i].kind == I_LAUNCHPAD;
     }
     DWORD Effect(int i) {
         if (PinSpot(i)) return DROPEFFECT_LINK;
         if (i < 0) return DROPEFFECT_NONE;
-        if (g_items[i].kind == I_TRASH) return DROPEFFECT_MOVE;
-        if (g_items[i].kind == I_APP) return DROPEFFECT_COPY;
+        if (View().items[i].kind == I_TRASH || View().items[i].kind == I_FOLDER) return DROPEFFECT_MOVE;  // pasta: move para dentro (issue #108)
+        if (View().items[i].kind == I_APP) return DROPEFFECT_COPY;
         return DROPEFFECT_NONE;
     }
     STDMETHODIMP DragEnter(IDataObject* d, DWORD, POINTL p, DWORD* e) override {
@@ -1611,19 +2023,21 @@ struct DockDrop : IDropTarget {
         return DragOver(0, p, e);
     }
     STDMETHODIMP DragOver(DWORD, POINTL p, DWORD* e) override {
+        UseDock scope(view);
         int i = At(p);
         *e = Effect(i);
         int hl = *e && !PinSpot(i) ? i : -1;  // fixando: sem o destaque de "abrir com"
-        if (hl != g_dropHit) { g_dropHit = hl; Paint(); }
+        if (hl != View().dropHit) { View().dropHit = hl; Paint(); }
         return S_OK;
     }
-    STDMETHODIMP DragLeave() override { g_dropHit = -1; Paint(); return S_OK; }
+    STDMETHODIMP DragLeave() override { UseDock scope(view); View().dropHit = -1; Paint(); return S_OK; }
     STDMETHODIMP Drop(IDataObject* d, DWORD, POINTL p, DWORD* e) override {
+        UseDock scope(view);
         int i = At(p);
         *e = Effect(i);
-        g_dropHit = -1;
+        View().dropHit = -1;
         if (*e && PinSpot(i)) {  // fixa cada programa no lugar onde foi solto (antes do app embaixo do mouse)
-            int at = i >= 0 && g_items[i].kind == I_APP ? g_items[i].app : -1;
+            int at = i >= 0 && View().items[i].kind == I_APP ? View().items[i].app : -1;
             bool any = false;
             for (auto& f : Files(d)) if (apps::PinPath(f, at)) { any = true; if (at > 0) at++; }
             programs = false;
@@ -1642,74 +2056,122 @@ struct DockDrop : IDropTarget {
             GlobalUnlock(sm.hGlobal);
             ReleaseStgMedium(&sm);
         }
-        if (!files.empty() && g_items[i].kind == I_TRASH) {
+        if (!files.empty() && View().items[i].kind == I_FOLDER) {  // pasta do usuário no Dock (issue #108, PR #110): move para ela
+            int fi = View().items[i].folder;
+            if (fi >= 0 && fi < (int)g_folders.size()) {
+                std::wstring from;
+                int n = 0;
+                for (auto& f : files) {
+                    // issue #100: pasta especial ou raiz de disco não é movida (nem por engano)
+                    if (shell::PastaProtegida(f)) { Log(L"dock: '%ls' é uma pasta do sistema: não é movida", f.c_str()); continue; }
+                    from += f; from += L'\0'; n++;
+                }
+                from += L'\0';
+                std::wstring to = g_folders[fi] + L'\0' + L'\0';
+                if (n) { SHFILEOPSTRUCTW op{ View().icons, FO_MOVE, from.c_str(), to.c_str(), FOF_ALLOWUNDO }; SHFileOperationW(&op); }  // com desfazer, como na Lixeira
+            }
+        } else if (!files.empty() && View().items[i].kind == I_TRASH) {
+            // issue #100: pastas especiais (Downloads, Documentos, Mesa...) e raízes de disco nunca vão para a Lixeira por
+            // aqui; o resto vai e fica no shell.log
             std::wstring from;
-            for (auto& f : files) { from += f; from += L'\0'; }
+            int n = 0;
+            for (auto& f : files) {
+                if (shell::PastaProtegida(f)) { Log(L"dock: '%ls' é uma pasta do sistema: não vai para a Lixeira", f.c_str()); continue; }
+                Log(L"dock: para a Lixeira (soltado na Lixeira do Dock): %ls", f.c_str());
+                from += f; from += L'\0'; n++;
+            }
             from += L'\0';
-            SHFILEOPSTRUCTW op{ g_icons, FO_DELETE, from.c_str(), nullptr, FOF_ALLOWUNDO };
-            SHFileOperationW(&op);
+            if (n) { SHFILEOPSTRUCTW op{ View().icons, FO_DELETE, from.c_str(), nullptr, FOF_ALLOWUNDO }; SHFileOperationW(&op); }
             BuildItems();
-        } else if (!files.empty() && g_items[i].kind == I_APP) {
+        } else if (!files.empty() && View().items[i].kind == I_APP) {
             std::wstring args;
             for (auto& f : files) args += L"\"" + f + L"\" ";
-            apps::Launch(apps::list[g_items[i].app], args);
+            apps::Launch(apps::list[View().items[i].app], args);
         }
         Paint();
         return S_OK;
     }
-} g_drop;
+};
 
+bool CreateView(HINSTANCE hi);
+void SyncDisplays();
 LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCREATE)
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)l)->lpCreateParams);
+    auto* dock = (DockView*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!dock || !dock->icons) return DefWindowProcW(h, m, w, l);
+    UseDock scope(*dock);
     float sc = Sc();
+    // teste (clicar no ícone sem mexer no mouse do PC): wParam = uma janela; devolve o meio do ícone do app dela em
+    // coordenadas desta janela (MAKELONG), ou -1. Quem testa posta WM_LBUTTONDOWN/UP ali.
+    static UINT testeIcone = RegisterWindowMessageW(L"ShellDockTesteIcone");
+    if (m == testeIcone && testeIcone) {
+        for (auto& it : View().items) {
+            if (it.kind != I_APP || it.app < 0 || it.app >= (int)apps::list.size()) continue;
+            for (auto& win : apps::list[it.app].wins)
+                if (win.hwnd == (HWND)w) {
+                    D2D1_POINT_2F p = ToWin(it.cx, View().bg.top + PAD_TOP + View().tile / 2);
+                    return MAKELONG((int)std::lround(p.x * sc), (int)std::lround(p.y * sc));
+                }
+        }
+        return -1;
+    }
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); Paint(); return 0; }
+    case WM_DPICHANGED:
+        View().win = {}; View().lastBg = {};
+        ui::FrameClock(h, WM_DOCKFRAME, true);
+        return 0;
     case WM_SETCURSOR:
-        if (g_sepHover || g_resizing) { SetCursor(LoadCursorW(nullptr, Vert() ? IDC_SIZEWE : IDC_SIZENS)); return TRUE; }  // setinha ↕ no separador (↔ dos lados)
+        if (View().sepHover || View().resizing) { SetCursor(LoadCursorW(nullptr, Vert() ? IDC_SIZEWE : IDC_SIZENS)); return TRUE; }  // setinha ↕ no separador (↔ dos lados)
         break;
     case WM_MOUSEMOVE: {
         D2D1_POINT_2F lp = ToLocal(GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc);  // no sistema do Dock
         float x = lp.x, y = lp.y;
-        if (g_resizing) {  // arrastando o separador: para cima aumenta, para baixo diminui
+        if (View().resizing) {  // arrastando o separador: para cima aumenta, para baixo diminui
             POINT c; GetCursorPos(&c);
-            g_tile = g_tileWant = std::clamp(g_resizeTile + (Inward(c) - g_resizeY) / sc, 16.f, 128.f);
-            g_large = std::max(g_large, g_tile);
+            View().tile = g_tileWant = std::clamp(View().resizeTile + (Inward(c) - View().resizeY) / sc, 16.f, 128.f);
+            g_large = std::max(g_large, View().tile);
             Paint();
             return 0;
         }
-        g_sepHover = HitSep(x, y);
+        View().sepHover = HitSep(x, y);
         TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, h, 0 };
         TrackMouseEvent(&t);
-        if (g_press >= 0 && !g_dragging && (w & MK_LBUTTON)) {
+        if (View().press >= 0 && !View().dragging && (w & MK_LBUTTON)) {
             POINT c; GetCursorPos(&c);
-            if (std::abs(c.x - g_pressPt.x) + std::abs(c.y - g_pressPt.y) > 6 * sc && g_items[g_press].kind == I_APP && !apps::list[g_items[g_press].app].finder) {
-                g_dragging = true;
+            if (std::abs(c.x - View().pressPt.x) + std::abs(c.y - View().pressPt.y) > 6 * sc && View().items[View().press].kind == I_APP && !apps::list[View().items[View().press].app].finder) {
+                View().dragging = true;
                 previa::Hide();
-                ui::FrameClock(g_icons, WM_DOCKFRAME, true);
+                ui::FrameClock(View().icons, WM_DOCKFRAME, true);
             }
         }
-        if (g_dragging) {
-            g_dragOut = y < g_bg.top - g_tile * 1.2f;
-            g_mouseX = x;
+        if (View().dragging) {
+            View().dragOut = y < View().bg.top - View().tile * 1.2f;
+            View().mouseX = x;
             Paint();
             return 0;
         }
         // acima dos ícones (fora da ampliação) já é fora do Dock: solta a faixa na hora, senão ela segurava
         // o clique de quem vai do Dock para algo logo acima dele (a etiqueta some, como no Mac)
-        float head = g_magnify ? g_large - g_tile : 0;
-        if (y < g_bg.top - head || x < g_bg.left - g_tile || x > g_bg.right + g_tile) {
-            if (g_mouseX >= 0 || g_hover >= 0) { g_mouseX = -1; g_hover = -1; if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true); Paint(); }
+        float head = g_magnify ? g_large - View().tile : 0;
+        if (y < View().bg.top - head || x < View().bg.left - View().tile || x > View().bg.right + View().tile) {
+            if (View().mouseX >= 0 || View().hover >= 0) { View().mouseX = -1; View().hover = -1; if (Animating()) ui::FrameClock(View().icons, WM_DOCKFRAME, true); Paint(); }
             previa::Leave();
             return 0;
         }
-        g_mouseX = g_lastMouseX = x;
-        if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true);
+        bool entering = View().mouseX < 0;
+        View().mouseX = View().lastMouseX = x;
+        if (entering && g_magnify) RaiseLayers();
+        if (Animating()) ui::FrameClock(View().icons, WM_DOCKFRAME, true);
         int hv = HitTest(x, y);
-        if (hv != g_hover || g_magnify) { g_hover = hv; Paint(); }
+        if (hv != View().hover || g_magnify) { View().hover = hv; Paint(); }
         PreviewHover(hv);
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (!g_dragging) { g_mouseX = -1; g_hover = -1; if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true); Paint(); }
+        if (!View().dragging) { View().mouseX = -1; View().hover = -1; if (Animating()) ui::FrameClock(View().icons, WM_DOCKFRAME, true); Paint(); }
         previa::Leave();
         return 0;
     case WM_LBUTTONDOWN: {
@@ -1717,45 +2179,54 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         D2D1_POINT_2F lp = ToLocal(GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc);
         if (HitSep(lp.x, lp.y)) {
             POINT c; GetCursorPos(&c);
-            g_resizing = true; g_resizeY = Inward(c); g_resizeTile = g_tile;
+            View().resizing = true; View().resizeY = Inward(c); View().resizeTile = View().tile;
             SetCapture(h);
             return 0;
         }
-        g_press = HitTest(lp.x, lp.y);
-        GetCursorPos(&g_pressPt);
+        View().press = HitTest(lp.x, lp.y);
+        GetCursorPos(&View().pressPt);
         SetCapture(h);
         Paint();
         return 0;
     }
     case WM_LBUTTONUP: {
-        if (g_resizing) {
-            g_resizing = false;
+        if (View().resizing) {
+            View().resizing = false;
             ReleaseCapture();
-            shell::SetSetting(L"tamanho", std::to_wstring((int)std::lround(g_tile)));
+            shell::SetSetting(L"tamanho", std::to_wstring((int)std::lround(View().tile)));
             shell::ApplyWorkArea();
             Paint();
             return 0;
         }
         ReleaseCapture();
-        int p = g_press;
-        g_press = -1;
-        if (g_dragging) {
-            g_dragging = false;
-            if (p >= 0 && g_items[p].kind == I_APP) {
-                App& a = apps::list[g_items[p].app];
-                if (g_dragOut) {  // o "puf" do Mac
+        int p = View().press;
+        View().press = -1;
+        if (View().dragging) {
+            View().dragging = false;
+            if (p >= 0 && View().items[p].kind == I_APP) {
+                App& a = apps::list[View().items[p].app];
+                if (View().dragOut) {  // o "puf" do Mac
                     if (a.pinned) {
                         POINT c; GetCursorPos(&c);
                         D2D1_POINT_2F q = ScreenToLocal(c);
-                        g_poof = { q.x, q.y, anim::Now() };
+                        View().poof = { q.x, q.y, anim::Now() };
                         apps::SetPinned(a, false); shell::Sound(L"poof_item_off_dock");
-                        ui::FrameClock(g_icons, WM_DOCKFRAME, true);
+                        ui::FrameClock(View().icons, WM_DOCKFRAME, true);
                     }
                 }
-                else if (a.pinned && g_dragTo >= 0 && g_dragTo != g_items[p].app)  // o lugar aberto ao vivo no Dock
-                    apps::Move(g_items[p].app, std::clamp(g_dragTo, 1, (int)apps::list.size() - 1));
+                else if (a.pinned && View().dragTo >= 0 && View().dragTo != View().items[p].app)  // o lugar aberto ao vivo no Dock
+                    apps::Move(View().items[p].app, std::clamp(View().dragTo, 1, (int)apps::list.size() - 1));
+                else if (!a.pinned && View().dragTo >= 0) {  // app aberto/recente solto entre os fixos: fica fixo ali
+                    std::wstring id = a.id;
+                    int to = View().dragTo;
+                    apps::SetPinned(a, true);  // vai para o fim dos fixos
+                    int idx = -1;
+                    for (int k = 0; k < (int)apps::list.size(); k++) if (apps::list[k].id == id) { idx = k; break; }
+                    if (idx > 0 && to != idx) apps::Move(idx, std::clamp(to, 1, idx));
+                    Log(L"dock: %ls fixado no Dock pelo arraste (lugar %d)", id.c_str(), to);
+                }
             }
-            g_dragOut = false;
+            View().dragOut = false;
             BuildItems();
             Paint();
             return 0;
@@ -1771,7 +2242,7 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         D2D1_POINT_2F lp = ToLocal(GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc);
         int i = HitTest(lp.x, lp.y);
         if (i < 0) return 0;
-        auto& it = g_items[i];
+        auto& it = View().items[i];
         if (it.kind == I_APP) {
             App& a = apps::list[it.app];
             std::wstring exe = a.exe.substr(a.exe.find_last_of(L'\\') + 1);
@@ -1780,7 +2251,7 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (a.finder) OpenFinder(L"");
             else apps::Launch(a, chromium ? L"--new-window" : L"");
             Log(L"dock: nova janela de %ls (botão do meio)", a.name.c_str());
-            ui::FrameClock(g_icons, WM_DOCKFRAME, true);  // pula enquanto abre
+            ui::FrameClock(View().icons, WM_DOCKFRAME, true);  // pula enquanto abre
         } else if (it.kind == I_TRASH) OpenFinder(L"shell:RecycleBinFolder");
         else if (it.kind == I_DOWNLOADS) OpenFinder(L"shell:Downloads");
         Paint();
@@ -1790,41 +2261,42 @@ LRESULT CALLBACK IconsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         previa::Hide();
         D2D1_POINT_2F lp = ToLocal(GET_X_LPARAM(l) / sc, GET_Y_LPARAM(l) / sc);
         int i = HitTest(lp.x, lp.y);
-        g_hover = -1;
+        View().hover = -1;
         if (i >= 0) ContextMenu(i);
-        else if (lp.y >= g_bg.top) BackgroundMenu();
+        else if (lp.y >= View().bg.top) BackgroundMenu();
         Paint();
         return 0;
     }
     case WM_DOCKSTACK: Paint(); return 0;
     case WM_TIMER:
+        if (w == TIMER_DISPLAYS) { SyncDisplays(); return 0; }
         if (w == TIMER_HIDECHECK) {
             if (!g_autohide) { KillTimer(h, TIMER_HIDECHECK); return 0; }
-            if (WantHidden() != g_hidden) { KillTimer(h, TIMER_HIDECHECK); ui::FrameClock(g_icons, WM_DOCKFRAME, true); }
+            if (WantHidden() != View().hidden) { KillTimer(h, TIMER_HIDECHECK); ui::FrameClock(View().icons, WM_DOCKFRAME, true); }
             return 0;
         }
         break;  // as imagens da pilha de Downloads chegaram
     case WM_DOCKFRAME: {
             double now = anim::Now();
-            float dt = g_lastFrame ? (float)std::clamp((now - g_lastFrame) / 1000.0, 0.0, 0.05) : 0.016f;
-            g_lastFrame = now;
+            float dt = View().lastFrame ? (float)std::clamp((now - View().lastFrame) / 1000.0, 0.0, 0.05) : 0.016f;
+            View().lastFrame = now;
             // ampliação: chega ao alvo em ~0,15 s (exponencial por tempo, igual em 60 ou 144 Hz)
-            float magTarget = g_mouseX >= 0 && !g_dragging ? 1.f : 0.f;
-            g_magAmt += (magTarget - g_magAmt) * (1 - std::exp(-dt / 0.05f));
-            if (std::fabs(magTarget - g_magAmt) < 0.002f) g_magAmt = magTarget;
+            float magTarget = View().mouseX >= 0 && !View().dragging ? 1.f : 0.f;
+            View().magAmt += (magTarget - View().magAmt) * (1 - std::exp(-dt / 0.05f));
+            if (std::fabs(magTarget - View().magAmt) < 0.002f) View().magAmt = magTarget;
             if (g_autohide) {  // aparece com o mouse na borda de baixo
-                g_hidden = WantHidden();
-                g_reveal = std::clamp(g_reveal + (g_hidden ? -dt : dt) / 0.32f, 0.f, 1.f);  // 0,32 s, com a curva do Mac
-            } else g_reveal = 1;
-            for (auto& it : g_items) if (it.kind == I_MINWIN && it.leaving && SlotFactor(it) <= 0.001f) { BuildItems(); break; }  // o espaço fechou: sai da lista
+                View().hidden = WantHidden();
+                View().reveal = std::clamp(View().reveal + (View().hidden ? -dt : dt) / 0.32f, 0.f, 1.f);  // 0,32 s, com a curva do Mac
+            } else View().reveal = 1;
+            for (auto& it : View().items) if (it.kind == I_MINWIN && it.leaving && SlotFactor(it) <= 0.001f) { BuildViewItems(); break; }  // o espaço fechou: sai da lista
             bool anim = Animating();
             Paint();
-            if (!anim && !g_autohide) ui::FrameClock(g_icons, WM_DOCKFRAME, false);
+            if (!anim && !g_autohide) ui::FrameClock(View().icons, WM_DOCKFRAME, false);
             // ocultação parada (toda escondida ou toda à mostra): sem quadro a cada atualização da tela, só uma
             // olhada a cada 100 ms no mouse e nas janelas (antes o Dock se redesenhava sem parar, pesado em GPU fraca)
-            else if (!anim && g_autohide && g_reveal == (g_hidden ? 0.f : 1.f)) {
-                ui::FrameClock(g_icons, WM_DOCKFRAME, false);
-                SetTimer(g_icons, TIMER_HIDECHECK, 100, nullptr);
+            else if (!anim && g_autohide && View().reveal == (View().hidden ? 0.f : 1.f)) {
+                ui::FrameClock(View().icons, WM_DOCKFRAME, false);
+                SetTimer(View().icons, TIMER_HIDECHECK, 100, nullptr);
             }
         }
         return 0;
@@ -1840,40 +2312,41 @@ LRESULT CALLBACK BackProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 }  // namespace
 
-HWND dock::Hwnd() { return g_icons; }
-HWND dock::Fundo() { return g_back; }
+HWND dock::Hwnd() { return g_primaryDock.icons; }
+HWND dock::Fundo() { return g_primaryDock.back; }
 // o vidro do Dock na tela (o que o último desenho guardou em "WacOSDockVidro"); false = Dock fora da tela/oculto
 bool dock::Vidro(RECT* out) {
-    if (!g_icons || !IsWindowVisible(g_icons) || sizeof(ULONG_PTR) < 8) return false;
-    ULONG_PTR pk = (ULONG_PTR)GetPropW(g_icons, L"WacOSDockVidro");
+    if (!View().icons || !IsWindowVisible(View().icons) || sizeof(ULONG_PTR) < 8) return false;
+    ULONG_PTR pk = (ULONG_PTR)GetPropW(View().icons, L"WacOSDockVidro");
     RECT wr;
-    if (!pk || !GetWindowRect(g_icons, &wr)) return false;
+    if (!pk || !GetWindowRect(View().icons, &wr)) return false;
     *out = { wr.left + (LONG)(pk & 0xFFFF), wr.top + (LONG)((pk >> 16) & 0xFFFF), wr.left + (LONG)((pk >> 16 >> 16) & 0xFFFF), wr.top + (LONG)((pk >> 16 >> 16 >> 16) & 0xFFFF) };
     MONITORINFO mi{ sizeof(mi) };
     RECT x;
     return GetMonitorInfoW(MonitorFromRect(out, MONITOR_DEFAULTTONEAREST), &mi) && IntersectRect(&x, out, &mi.rcMonitor) && EqualRect(&x, out);
 }
-HMONITOR dock::MonitorHandle() { return DockMon(); }
+HMONITOR dock::MonitorHandle() { UseDock scope(g_primaryDock); return DockMon(); }
 
 int dock::Posicao() { return Pos(); }
 
 int dock::ReservedHeight() {  // a espessura do Dock na borda dele (embaixo, à esquerda ou à direita: dock::Posicao)
-    if (!g_icons || g_autohide) return 0;
+    if (!View().icons || g_autohide || g_desligado) return 0;
     // + a folga (dock_folga): no Mac a janela maximizada encosta no Dock. A folga fixa de 4 pt (issue #8) deixava o
     // Dock "descolado" da janela (21/11/2026); agora é opcional, 0 por padrão. Na escala da tela; com o Dock oculto
     // (automático ou inteligente) não há reserva nem folga
-    return (int)std::lround((g_tile + PAD_TOP + PAD_BOTTOM + MARGIN + g_folgaPt) * Sc());
+    return (int)std::lround((View().tile + PAD_TOP + PAD_BOTTOM + MARGIN + g_folgaPt) * Sc());
 }
 
 static void ReadSettings() {
-    g_tile = (float)_wtof(shell::Setting(L"tamanho", L"48").c_str());
+    View().tile = (float)_wtof(shell::Setting(L"tamanho", L"48").c_str());
     g_large = (float)_wtof(shell::Setting(L"ampliacao_tamanho", L"128").c_str());
     g_magnify = shell::Setting(L"ampliacao", L"0") == L"1";
     std::wstring oc = shell::Setting(L"ocultar", L"0");  // 0, 1 (sempre) ou inteligente
     g_autohide = oc == L"1" || oc == L"inteligente";
+    g_desligado = oc == L"desligado";
     g_smart = oc == L"inteligente";
-    g_tile = g_tileWant = std::clamp(g_tile, 16.f, 128.f);
-    g_large = std::clamp(g_large, g_tile, 256.f);
+    View().tile = g_tileWant = std::clamp(View().tile, 16.f, 128.f);
+    g_large = std::clamp(g_large, View().tile, 256.f);
     // personalização (vazio = o padrão do Mac)
     auto num = [](const wchar_t* k, float def) { std::wstring v = shell::Setting(k, L""); return v.empty() ? def : (float)_wtof(v.c_str()); };
     g_espaco = std::clamp(num(L"dock_espaco", 0), 0.f, 48.f);
@@ -1884,13 +2357,16 @@ static void ReadSettings() {
     std::wstring cor = shell::Setting(L"dock_cor", L"auto");
     g_vidroCor = cor == L"clara" ? 1 : cor == L"escura" ? 2 : cor == L"destaque" ? 3 : 0;
     g_mostraSep = shell::Setting(L"dock_separador", L"1") != L"0";
+    g_separaAbertos = shell::Setting(L"dock_separar_abertos", L"1") != L"0";
     g_mostraLaunchpad = shell::Setting(L"dock_launchpad", L"1") != L"0";
+    g_mostraFinder = shell::Setting(L"dock_finder", L"1") != L"0";
     g_indicador = shell::Setting(L"dock_indicador", L"ponto") == L"traco" ? 1 : 0;
     g_minNoIcone = shell::Setting(L"dock_minimizar_no_icone", L"0") == L"1";
     g_rotulos = shell::Setting(L"dock_rotulos", L"1") != L"0";
     std::wstring pos = shell::Setting(L"dock_posicao", L"baixo");
     g_pos = pos == L"esquerda" ? 1 : pos == L"direita" ? 2 : 0;
     g_customIcon.clear();  // a pasta de ícones próprios pode ter mudado
+    LoadFolders();  // o dock-pastas.txt pode ter mudado (issue #108)
     FitTile();
 }
 
@@ -1902,38 +2378,133 @@ void dock::BadgesChanged() {
         if (f != g_lastBadge.end() && n > f->second && shell::Setting(L"pulo_notificacao", L"1") == L"1") { g_nudge[a.id] = GetTickCount(); any = true; }
         g_lastBadge[a.id] = n;
     }
-    if (any && g_icons) ui::FrameClock(g_icons, WM_DOCKFRAME, true);
-    if (g_icons) Paint();
+    ForEachDock([&] {
+        if (!View().icons) return;
+        if (any) ui::FrameClock(View().icons, WM_DOCKFRAME, true);
+        Paint();
+    });
 }
 
-void dock::IconsChanged() {
-    for (auto& [k, b] : g_bmps) if (b) b->Release();
-    g_bmps.clear();
-    g_customIcon.clear();  // ícone próprio escolhido ou restaurado (apps::ReloadIcons)
-    if (g_icons) Paint();
+void dock::IconsChanged(bool repaint) {
+    g_customIcon.clear();
+    ForEachDock([&] {
+        for (auto& [key, bitmap] : View().bmps) if (bitmap) bitmap->Release();
+        View().bmps.clear();
+        if (repaint && View().icons) Paint();
+    });
 }
 
 void dock::ReloadSettings() {
-    bool hide = g_autohide, smart = g_smart;
+    SyncDisplays();
+    bool hide = g_autohide, smart = g_smart, desligado = g_desligado;
     int pos = g_pos, reserva = dock::ReservedHeight();
     ReadSettings();
-    if (!g_icons) return;
+    if (!View().icons) return;
     if (pos != g_pos) {  // mudou de lado: a área de trabalho reserva a borda nova (e as janelas maximizadas se ajeitam)
         Log(L"Dock: posição %ls", g_pos == 1 ? L"esquerda" : g_pos == 2 ? L"direita" : L"embaixo");
-        g_mouseX = g_lastMouseX = -1; g_hover = -1; g_magAmt = 0;
+        ForEachDock([] { View().mouseX = View().lastMouseX = -1; View().hover = -1; View().magAmt = 0; });
         // arrasto em andamento (ícone ou separador) é cancelado: a referência era do lado antigo (20/11/2026, o
         // separador arrastado durante a troca levou o tamanho a 128, depois a 16, e gravou um valor qualquer)
-        if (g_resizing || g_dragging || g_press >= 0) { g_resizing = g_dragging = g_dragOut = false; g_press = -1; ReleaseCapture(); }
-        for (auto& it : g_items) it.cx = 0;
+        if (View().resizing || View().dragging || View().press >= 0) { View().resizing = View().dragging = View().dragOut = false; View().press = -1; ReleaseCapture(); }
+        for (auto& it : View().items) it.cx = 0;
     }
-    if (hide != g_autohide || smart != g_smart) { g_hidden = false; g_covered = false; g_coverAt = 0; ui::FrameClock(g_icons, WM_DOCKFRAME, true); }
-    g_win = {}; g_lastBg = {};
-    for (auto& [k, b] : g_bmps) if (b) b->Release();  // ícones próprios novos ou tirados
-    g_bmps.clear();
+    if (hide != g_autohide || smart != g_smart || desligado != g_desligado) ForEachDock([] {
+        View().hidden = false; View().covered = false; View().coverAt = 0;
+        ui::FrameClock(View().icons, WM_DOCKFRAME, true);
+    });
+    View().win = {}; View().lastBg = {};
+    IconsChanged(false);
     BuildItems();  // a pasta Downloads, a divisória ou o Launchpad podem ter entrado ou saído
-    Paint();
+    ForEachDock([] { View().win = {}; View().lastBg = {}; Paint(); });
     if (pos != g_pos || reserva != dock::ReservedHeight()) shell::ApplyWorkArea();  // lado, tamanho, margem ou folga
 }
+
+namespace {
+
+void DestroyView(DockView& view) {
+    UseDock scope(view);
+    if (view.icons) {
+        KillTimer(view.icons, TIMER_HIDECHECK);
+        ui::FrameClock(view.icons, WM_DOCKFRAME, false);
+        RevokeDragDrop(view.icons);
+    }
+    if (view.drop) { view.drop->Release(); view.drop = nullptr; }
+    for (auto& [w, thumbnail] : view.thumbs) if (thumbnail) DwmUnregisterThumbnail(thumbnail);
+    for (auto& [key, bitmap] : view.bmps) if (bitmap) bitmap->Release();
+    ui::Free(view.sb);
+    ui::GpuFree(view.gi);
+    if (view.glass) backdrop::Detach(view.back);
+    for (HWND w : { view.thumbWnd, view.back, view.icons }) {
+        if (!w) continue;
+        auto& own = apps::ours;
+        own.erase(std::remove(own.begin(), own.end(), w), own.end());
+        DestroyWindow(w);
+    }
+}
+
+bool CreateView(HINSTANCE hi) {
+    View().icons = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, L"ShellDock", L"Dock", WS_POPUP,
+                              0, 0, 10, 10, nullptr, nullptr, hi, &View());
+    // Fundo: vidro da Composição (curva suave de qualquer raio); se não der, o acrílico antigo.
+    View().back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, L"ShellDockFundo", L"", WS_POPUP,
+                             0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
+    View().glass = View().back && backdrop::Attach(View().back);
+    if (!View().glass) {
+        if (View().back) DestroyWindow(View().back);
+        View().back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"ShellDockFundo", L"", WS_POPUP,
+                                 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
+    }
+    View().thumbWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, L"ShellDockMinimizadas", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hi, nullptr);
+    if (!View().icons || !View().back) return false;
+    for (HWND w : { View().icons, View().back, View().thumbWnd }) if (w) apps::ours.push_back(w);
+    View().gi.hwnd = View().icons; View().sb.hwnd = View().back;
+    DWORD corner = View().glass ? 1 : 2;  // com a Composição quem arredonda é o recorte; sem ela, o DWM (raio 8)
+    DwmSetWindowAttribute(View().back, 33, &corner, sizeof(corner));
+    COLORREF noBorder = 0xFFFFFFFE;  // DWMWA_COLOR_NONE: sem a borda que o DWM põe em janelas arredondadas
+    DwmSetWindowAttribute(View().back, 34 /*DWMWA_BORDER_COLOR*/, &noBorder, sizeof(noBorder));
+    if (!View().glass) ui::Acrylic(View().back, ui::Dark() ? ACR_DARK : ACR_LIGHT);
+    View().drop = new DockDrop(View());
+    RegisterDragDrop(View().icons, View().drop);
+    BuildViewItems();
+    RECT strip = Strip();
+    SetWindowPos(View().icons, nullptr, strip.left, strip.top, strip.right - strip.left, strip.bottom - strip.top,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    Paint();
+    if (g_autohide) ui::FrameClock(View().icons, WM_DOCKFRAME, true);
+    return true;
+}
+
+void SyncDisplays() {
+    if (!g_primaryDock.icons || ctxmenu::IsOpen()) return;
+    // PR #355: o Dock em todos os monitores é escolha da pessoa (Ajustes > Mesa e Dock > Monitor do Dock); o padrão
+    // continua o Dock só na tela principal, como antes
+    std::wstring selected = shell::Setting(L"dock_monitor", L"");
+    g_allMonitors = selected == L"todos";
+    std::vector<HMONITOR> monitors;
+    if (g_allMonitors)
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM p) -> BOOL {
+            auto& out = *(std::vector<HMONITOR>*)p;
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(hm, &mi) && !(mi.dwFlags & MONITORINFOF_PRIMARY)) out.push_back(hm);
+            return TRUE;
+        }, (LPARAM)&monitors);
+    for (auto it = g_docks.begin(); it != g_docks.end();) {
+        if (std::find(monitors.begin(), monitors.end(), it->first) != monitors.end() ||
+            it->second->users || it->second->icons == GetCapture() || it->second->dropHit >= 0) { ++it; continue; }
+        DestroyView(*it->second);
+        it = g_docks.erase(it);
+    }
+    for (auto hm : monitors) {
+        if (g_docks.count(hm)) continue;
+        auto view = std::make_unique<DockView>();
+        view->monitor = hm;
+        UseDock scope(*view);
+        if (CreateView(shell::inst)) g_docks.emplace(hm, std::move(view));
+        else DestroyView(*view);
+    }
+}
+
+}  // namespace
 
 bool dock::Create(HINSTANCE hi) {
     ReadSettings();
@@ -1948,18 +2519,7 @@ bool dock::Create(HINSTANCE hi) {
     WNDCLASSW oc{}; oc.lpfnWndProc = DefWindowProcW; oc.hInstance = hi; oc.lpszClassName = L"ShellDockDono";
     RegisterClassW(&oc);
 
-    g_icons = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, ic.lpszClassName, L"Dock", WS_POPUP,
-                              0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
-    // Fundo: vidro da Composição (curva suave de qualquer raio); se não der, o acrílico antigo.
-    g_back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, bc.lpszClassName, L"", WS_POPUP,
-                             0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
-    g_glass = g_back && backdrop::Attach(g_back);
-    if (!g_glass) {
-        if (g_back) DestroyWindow(g_back);
-        g_back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, bc.lpszClassName, L"", WS_POPUP,
-                                 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
-    }
-    g_owner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, oc.lpszClassName, L"", WS_POPUP | WS_VISIBLE, -32000, -32000, 1, 1, nullptr, nullptr, hi, nullptr);
+    g_owner = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, oc.lpszClassName, L"", WS_POPUP, -32000, -32000, 1, 1, nullptr, nullptr, hi, nullptr);
     WNDCLASSW tc{}; tc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
         if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (m == WM_NCHITTEST) return HTTRANSPARENT;  // o clique vai para a janela dos ícones, por cima
@@ -1967,83 +2527,122 @@ bool dock::Create(HINSTANCE hi) {
     };
     tc.hInstance = hi; tc.lpszClassName = L"ShellDockMinimizadas";
     RegisterClassW(&tc);
-    g_thumbWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP, tc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hi, nullptr);
     SetLayeredWindowAttributes(g_owner, 0, 0, LWA_ALPHA);
-    if (!g_icons || !g_back) return false;
-    for (HWND w : { g_icons, g_back, g_owner, g_thumbWnd }) if (w) apps::ours.push_back(w);
-    g_gi.hwnd = g_icons; g_sb.hwnd = g_back;
-    DWORD corner = g_glass ? 1 : 2;  // com a Composição quem arredonda é o recorte; sem ela, o DWM (raio 8)
-    DwmSetWindowAttribute(g_back, 33, &corner, sizeof(corner));
-    COLORREF noBorder = 0xFFFFFFFE;  // DWMWA_COLOR_NONE: sem a borda que o DWM põe em janelas arredondadas
-    DwmSetWindowAttribute(g_back, 34 /*DWMWA_BORDER_COLOR*/, &noBorder, sizeof(noBorder));
-    if (!g_glass) ui::Acrylic(g_back, ui::Dark() ? ACR_DARK : ACR_LIGHT);
+    if (g_owner) apps::ours.push_back(g_owner);
     g_tfLabel = ui::Format(13, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-    RegisterDragDrop(g_icons, &g_drop);
-    BuildItems();
-    ShowWindow(g_icons, SW_SHOWNOACTIVATE);
-    Paint();
-    if (g_autohide) ui::FrameClock(g_icons, WM_DOCKFRAME, true);
+    if (!CreateView(hi)) return false;
+    SyncDisplays();
+    SetTimer(g_primaryDock.icons, TIMER_DISPLAYS, 500, nullptr);
     return true;
 }
 
+DockView& DockForWindow(HWND h) {
+    if (h) {
+        auto it = g_docks.find(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST));
+        if (it != g_docks.end()) return *it->second;
+    }
+    return g_primaryDock;
+}
+
 RECT dock::MinimizeTarget(HWND h) {
+    UseDock scope(DockForWindow(h));
     if (g_minNoIcone && h) {  // "no ícone do aplicativo": o gênio vai para o ícone do app dono da janela
         if (App* a = apps::OfWindow(h))
-            for (auto& it : g_items) if (it.kind == I_APP && it.app >= 0 && it.app < (int)apps::list.size() && &apps::list[it.app] == a) return IconSlotRect(it);
+            for (auto& it : View().items) if (it.kind == I_APP && it.app >= 0 && it.app < (int)apps::list.size() && &apps::list[it.app] == a) return IconSlotRect(it);
     }
-    for (auto& it : g_items) if (it.kind == I_TRASH) {
+    for (auto& it : View().items) if (it.kind == I_TRASH) {
         // o lugar logo antes da Lixeira (dos lados, o mesmo quadrado girado com o Dock)
-        float cx = it.cx - SLOT / 2, s = g_tile, top = g_bg.top + PAD_TOP;
+        float cx = it.cx - SLOT / 2, s = View().tile, top = View().bg.top + PAD_TOP;
         return ToScreenRect({ cx - s / 2, top, cx + s / 2, top + s });
     }
     return { 0, 0, 0, 0 };
 }
 
-void dock::Update() {
-    BuildItems();
-    g_lastFrame = 0;
-    if (Animating()) ui::FrameClock(g_icons, WM_DOCKFRAME, true);
-    Paint();
+RECT dock::AppIconTarget(HWND h) {
+    UseDock scope(DockForWindow(h));
+    if (App* a = h ? apps::OfWindow(h) : nullptr)
+        for (auto& it : View().items) if (it.kind == I_APP && it.app >= 0 && it.app < (int)apps::list.size() && &apps::list[it.app] == a) return IconSlotRect(it);
+    return { 0, 0, 0, 0 };
 }
 
-void dock::SetFullscreen(bool on) {
-    if (!g_icons || on == g_fullscreen) return;
-    g_fullscreen = on;
-    // as miniaturas das janelas minimizadas também (ficavam por cima do YouTube em tela cheia, 19/11/2026)
-    if (on) { ShowWindow(g_icons, SW_HIDE); ShowWindow(g_back, SW_HIDE); if (g_thumbWnd) ShowWindow(g_thumbWnd, SW_HIDE); return; }
-    g_win = {}; g_lastBg = {};  // força reposicionar e mostrar
-    Paint();
+void dock::Update() {
+    BuildItems();
+    ForEachDock([] {
+        View().lastFrame = 0;
+        if (View().icons && Animating()) ui::FrameClock(View().icons, WM_DOCKFRAME, true);
+        Paint();
+    });
+}
+
+void dock::SetFullscreen(bool on, HMONITOR monitor) {
+    ForEachDock([&] {
+        bool hide = on && (!monitor || DockMon() == monitor);
+        if (!View().icons || hide == View().fullscreen) return;
+        View().fullscreen = hide;
+        if (hide) {
+            for (HWND w : { View().icons, View().back, View().thumbWnd }) if (w) ShowWindow(w, SW_HIDE);
+            return;
+        }
+        View().win = {};
+        View().lastBg = {};
+        Paint();
+    });
+}
+
+bool dock::OnMonitor(HMONITOR monitor) {
+    return (g_allMonitors && g_docks.count(monitor)) || monitor == MonitorHandle();
+}
+
+int dock::ReservedOn(HMONITOR monitor) {
+    if (auto it = g_docks.find(monitor); it != g_docks.end()) {
+        UseDock scope(*it->second);
+        return ReservedHeight();
+    }
+    if (monitor != MonitorHandle()) return 0;
+    UseDock scope(g_primaryDock);
+    return ReservedHeight();
+}
+
+void dock::StopSecondary() {
+    if (g_primaryDock.icons) KillTimer(g_primaryDock.icons, TIMER_DISPLAYS);
+    for (auto& [monitor, view] : g_docks) DestroyView(*view);
+    g_docks.clear();
 }
 
 void dock::ApplyTheme() {
-    if (!g_icons) return;
-    if (!g_glass) ui::Acrylic(g_back, ui::Dark() ? ACR_DARK : ACR_LIGHT);
-    g_lastBg = {};  // repinta a tinta do fundo
-    Paint();
+    ForEachDock([] {
+        if (!View().icons) return;
+        if (!View().glass) ui::Acrylic(View().back, ui::Dark() ? ACR_DARK : ACR_LIGHT);
+        View().lastBg = {};  // repinta a tinta do fundo
+        Paint();
+    });
 }
 
 // Leopard: abre a pasta Aplicativos (o item do Launchpad, à direita) como Pilha em Grade, saindo do ícone dela
 void dock::OpenAppsStack() {
-    for (auto& it : g_items) {
+    for (auto& it : View().items) {
         if (it.kind != I_LAUNCHPAD) continue;
-        POINT a = ToScreen(it.cx, g_bg.top - 4);
+        POINT a = ToScreen(it.cx, View().bg.top - 4);
         pilhas::ShowApps(a);
         return;
     }
 }
 
 void dock::OpenDownloadsStack() {
-    for (auto& it : g_items) {
+    for (auto& it : View().items) {
         if (it.kind != I_DOWNLOADS) continue;
-        POINT a = ToScreen(it.cx, g_bg.top - 4);
+        POINT a = ToScreen(it.cx, View().bg.top - 4);
         pilhas::Show(a);
         return;
     }
 }
 
-void dock::Raise() {  // por cima de janelas de tela inteira nossas (Launchpad)
-    if (!g_icons) return;
-    SetWindowPos(g_back, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetWindowPos(g_icons, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    MenusPorCima();
+void dock::Raise() {
+    ForEachDock([] {      // por cima de janelas de tela inteira nossas (Launchpad)
+        if (!View().icons) return;
+        if (g_magnify && View().mouseX >= 0) { RaiseLayers(); return; }
+        auto alheias = shell::AlheiasNoTopo();
+        RaiseLayers();
+        shell::DevolveAlheias(alheias);
+    });
 }

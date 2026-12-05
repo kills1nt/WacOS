@@ -13,9 +13,11 @@
 //  - desbloquear o Windows de verdade (Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear, PIN/Windows Hello) também tira esta tela;
 //  - se o Shell sair ou cair com a tela travada, o Windows é bloqueado (LockWorkStation), também por um
 //    vigia em outro processo (Shell.exe --vigia), então matar o Shell não abre a sessão;
-//  - erros do LogonUserW que não são "senha errada" aceitam e ficam no shell.log;
+//  - erros do LogonUserW que não são "senha errada" NÃO destravam (issue #78): a tela fica travada, mostra o erro e
+//    oferece o Windows Hello; ficam no shell.log;
 //  - depois de 3 erros a tela espera antes de tentar de novo, para não disparar o bloqueio de conta do Windows.
 #include "shell.h"
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <d2d1effects.h>
 #include <wincodec.h>
 #include <sddl.h>
@@ -193,8 +195,8 @@ void LoadUser() {
 // ---- texto
 IDWriteTextLayout* Lay(const std::wstring& s, const wchar_t* fam, float size, DWRITE_FONT_WEIGHT wt, float boxW, bool wrap = false) {
     IDWriteTextFormat* tf = nullptr;
-    if (FAILED(ui::dw->CreateTextFormat(fam, nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) &&
-        FAILED(ui::dw->CreateTextFormat(ui::family.c_str(), nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)))
+    if (FAILED(cjk::Format(ui::dw, fam, nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) &&
+        FAILED(cjk::Format(ui::dw, ui::family.c_str(), nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)))
         return nullptr;
     tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     tf->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -226,7 +228,8 @@ std::wstring DateText() {
 }
 std::wstring TimeText() {
     SYSTEMTIME st; GetLocalTime(&st);
-    wchar_t t[32]; swprintf_s(t, L"%d:%02d", st.wHour, st.wMinute);
+    std::wstring hora = shell::Hora(st, false, false);  // 12 ou 24 horas (issue #43); o relógio grande sem AM/PM, como no Mac
+    const wchar_t* t = hora.c_str();
     return t;
 }
 
@@ -730,8 +733,19 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_msg = Tr(L"O Windows travou a conta por tentativas. Use Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear e o PIN.");
             return 0;
         }
-        Log(L"bloqueio: LogonUserW falhou com %lu (não é senha errada): aceito para não travar", err);
-        Unlock(L"erro do LogonUserW aceito");
+        // issue #78 (segurança): qualquer outro erro do LogonUserW (sem servidor de logon, conta desativada, tipo de logon
+        // não permitido...) destravava "para não travar": a tela abria sem o Windows confirmar a senha. Agora fica travada
+        // (falha fechada): o campo treme e mostra o erro; o Windows Hello continua valendo, e Ctrl+Alt+Del → Bloquear é a
+        // saída do Windows. Não conta para a espera das senhas erradas.
+        Log(L"bloqueio: LogonUserW falhou com %lu (não é senha errada): continua travado", err);
+        g_shakeAt = anim::Now();
+        {
+            wchar_t m[200];
+            swprintf_s(m, Tr(L"O Windows não confirmou a senha (erro %lu). Tente de novo ou use Ctrl⁠+⁠Alt⁠+⁠Del → Bloquear."), err);
+            g_msg = m;
+        }
+        if (g_helloOk && !g_helloBusy) StartHello(h);
+        PaintAll();
         return 0;
     }
     case WM_BQ_HELLO:
@@ -891,7 +905,9 @@ void bloqueio::Create(HINSTANCE hi) {
 }
 
 void bloqueio::Lock() {
-    if (!Enabled()) { LockWindows(); return; }
+    // A tela de bloqueio do WacOS saiu (21/11/2026, a pedido do usuário): o menu da maçã > Bloquear Tela, a Central,
+    // os cantos ativos e o Win+L usam o bloqueio do Windows. O Shell não cria mais a tela (main.cpp).
+    if (!g_hi || !Enabled()) { LockWindows(); return; }
     if (g_phase == LOCKED || g_phase == LOCKING) return;
     if (g_phase == UNLOCKING) Finish();
     LoadUser();

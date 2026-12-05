@@ -72,6 +72,21 @@ std::wstring ExeOf(DWORD pid) {
     return Lower(r);
 }
 
+// issue #116: o OpenProcess + QueryFullProcessImageName de cada PID com som se repetia a cada tique de 4 s.
+// O nome do exe não muda enquanto o processo vive, então ele é guardado por PID (TTL de 2 min cobre o reuso
+// de PID; um processo que morreu é apagado na próxima consulta, porque o OpenProcess falha).
+const DWORD EXE_CACHE_MS = 120000;
+std::map<DWORD, std::pair<std::wstring, DWORD>> g_exeCache;
+
+std::wstring ExeOfCached(DWORD pid, DWORD now) {
+    auto it = g_exeCache.find(pid);
+    if (it != g_exeCache.end() && now - it->second.second < EXE_CACHE_MS) return it->second.first;
+    std::wstring e = ExeOf(pid);
+    if (!e.empty()) g_exeCache[pid] = { e, now };
+    else if (it != g_exeCache.end()) g_exeCache.erase(it);
+    return e;
+}
+
 bool NapOn() { return shell::Setting(L"app_nap", L"1") != L"0"; }
 
 bool Excluded(const std::wstring& exe) {
@@ -96,10 +111,21 @@ bool Excluded(const std::wstring& exe) {
 }
 
 // quem está tocando ou gravando som agora (sessões de áudio ativas em qualquer saída ou entrada)
-std::set<DWORD> AudioPids() {
-    std::set<DWORD> r;
+//
+// issue #116: enumerar os dispositivos e ativar o IAudioSessionManager2 de cada um (a parte mais cara do
+// tique) se repetia a cada 4 s com o mesmo resultado. Os gerentes ficam guardados por id de dispositivo e a
+// lista só é refeita a cada 60 s (fone novo pode levar até 1 min para proteger o som; antes disso o app
+// continua protegido pelos 30 s escondido do NAP_AFTER). As sessões continuam lidas a cada tique, então
+// ligar/desligar o som é percebido na hora.
+const DWORD AUDIO_DEVS_MS = 60000;
+std::map<std::wstring, IAudioSessionManager2*> g_audioMan;
+DWORD g_audioDevsAt;
+
+void AudioDevices() {
+    for (auto& [_, m] : g_audioMan) m->Release();
+    g_audioMan.clear();
     if (!g_mm) CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&g_mm));
-    if (!g_mm) return r;
+    if (!g_mm) return;
     for (EDataFlow flow : { eRender, eCapture }) {
         IMMDeviceCollection* col = nullptr;
         if (FAILED(g_mm->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col)) || !col) continue;
@@ -107,30 +133,40 @@ std::set<DWORD> AudioPids() {
         for (UINT d = 0; d < n; d++) {
             IMMDevice* dev = nullptr;
             if (FAILED(col->Item(d, &dev)) || !dev) continue;
-            IAudioSessionManager2* man = nullptr;
-            if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&man)) && man) {
-                IAudioSessionEnumerator* en = nullptr;
-                if (SUCCEEDED(man->GetSessionEnumerator(&en)) && en) {
-                    int cnt = 0; en->GetCount(&cnt);
-                    for (int s = 0; s < cnt; s++) {
-                        IAudioSessionControl* c = nullptr;
-                        if (FAILED(en->GetSession(s, &c)) || !c) continue;
-                        AudioSessionState st;
-                        IAudioSessionControl2* c2 = nullptr;
-                        if (SUCCEEDED(c->GetState(&st)) && st == AudioSessionStateActive && SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&c2))) && c2) {
-                            DWORD pid = 0; c2->GetProcessId(&pid);
-                            if (pid) r.insert(pid);
-                        }
-                        if (c2) c2->Release();
-                        c->Release();
-                    }
-                    en->Release();
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(dev->GetId(&id)) && id) {
+                if (!g_audioMan.count(id)) {
+                    IAudioSessionManager2* man = nullptr;
+                    if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&man)) && man) g_audioMan[id] = man;
                 }
-                man->Release();
+                CoTaskMemFree(id);
             }
             dev->Release();
         }
         col->Release();
+    }
+}
+
+std::set<DWORD> AudioPids(DWORD now) {
+    std::set<DWORD> r;
+    if (!g_mm || !g_audioDevsAt || now - g_audioDevsAt > AUDIO_DEVS_MS) { AudioDevices(); g_audioDevsAt = now; }
+    for (auto& [_, man] : g_audioMan) {
+        IAudioSessionEnumerator* en = nullptr;
+        if (FAILED(man->GetSessionEnumerator(&en)) || !en) continue;
+        int cnt = 0; en->GetCount(&cnt);
+        for (int s = 0; s < cnt; s++) {
+            IAudioSessionControl* c = nullptr;
+            if (FAILED(en->GetSession(s, &c)) || !c) continue;
+            AudioSessionState st;
+            IAudioSessionControl2* c2 = nullptr;
+            if (SUCCEEDED(c->GetState(&st)) && st == AudioSessionStateActive && SUCCEEDED(c->QueryInterface(IID_PPV_ARGS(&c2))) && c2) {
+                DWORD pid = 0; c2->GetProcessId(&pid);
+                if (pid) r.insert(pid);
+            }
+            if (c2) c2->Release();
+            c->Release();
+        }
+        en->Release();
     }
     return r;
 }
@@ -230,16 +266,22 @@ void NapTick(DWORD now) {
     EnumWindows(ScanWin, (LPARAM)&s);
     DeleteObject(s.covered);
     DWORD fgPid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &fgPid);
-    std::set<DWORD> audio = AudioPids();
+    std::set<DWORD> audio = AudioPids(now);
 
-    // processos que sumiram
-    for (auto it = g_procs.begin(); it != g_procs.end();) it = s.any.count(it->first) ? std::next(it) : g_procs.erase(it);
+    // processos que sumiram (ou ficaram sem janela: Discord e Spotify fechados para a bandeja continuam rodando).
+    // Em soneca, acordam antes de sair da lista: sem isso o modo de eficiência ficava ligado para sempre e o app
+    // reaberto pela bandeja seguia lento (o Wake da frente não o achava mais na lista)
+    for (auto it = g_procs.begin(); it != g_procs.end();) {
+        if (s.any.count(it->first)) { ++it; continue; }
+        if (it->second.napped && SetThrottle(it->first, false, it->second)) Log(L"memoria: %ls acordou (sem janela)", it->second.exe.c_str());
+        it = g_procs.erase(it);
+    }
 
     // por programa, não por processo: o Chrome (Edge, Discord, Spotify...) toca o som num processo de áudio à parte e
     // desenha o vídeo em outro; só o da janela entrava em soneca e o YouTube tocando atrás de outra janela travava
     // (17/11/2026). Se qualquer processo do mesmo exe toca som ou está à vista, o programa inteiro fica acordado.
     std::set<std::wstring> soundExe, shownExe;
-    for (DWORD a : audio) { std::wstring e = ExeOf(a); if (!e.empty()) soundExe.insert(Lower(e)); }
+    for (DWORD a : audio) { std::wstring e = ExeOfCached(a, now); if (!e.empty()) soundExe.insert(Lower(e)); }
     for (auto& [pid, _] : s.any) {
         auto [it, fresh] = g_procs.try_emplace(pid);
         Nap& n = it->second;
@@ -260,11 +302,48 @@ void NapTick(DWORD now) {
     }
 }
 
+// O Dock e a barra não travam quando outro app come a RAM (pedido do usuário, 29/11/2026; log: 5 travadas de 1 s com 5%
+// livre, uma delas um clique no Dock parado no driver de vídeo logo depois da limpeza). Três defesas:
+//  - memória mínima garantida (SetProcessWorkingSetSizeEx com QUOTA_LIMITS_HARDWS_MIN_ENABLE): o Windows não tira do
+//    Shell as primeiras N MB que ele usa (código, ícones, papel de parede), e passar o ponteiro no Dock não espera o
+//    disco. A permissão (SeIncreaseWorkingSetPrivilege) vem com qualquer usuário. memoria_reservada=<MB> (padrão 200;
+//    150 em PC de até 8 GB, 100 em até 4 GB; 0 desliga);
+//  - prioridade do processador um pouco acima do normal (o modo jogo baixa, como antes) e a de memória normal;
+//  - a placa de vídeo do Dock, da barra e do vidro real não é mais descartada na limpeza (o próximo desenho refazia
+//    tudo no driver com a RAM no fim) e pede prioridade de GPU um pouco maior.
+int ReservaMb() {
+    std::wstring v = shell::Setting(L"memoria_reservada", L"");
+    if (!v.empty()) return std::clamp(_wtoi(v.c_str()), 0, 1024);
+    MEMORYSTATUSEX ms{ sizeof(ms) };
+    GlobalMemoryStatusEx(&ms);
+    double gb = ms.ullTotalPhys / (1024.0 * 1024 * 1024);
+    return gb <= 4.5 ? 100 : gb <= 8.5 ? 150 : 200;
+}
+void ProtegeShell() {
+    int mb = ReservaMb();
+    HANDLE me = GetCurrentProcess();
+    if (mb > 0) {
+        SIZE_T mn = (SIZE_T)mb * 1024 * 1024, mx = (SIZE_T)std::max(mb * 4, 2048) * 1024 * 1024;
+        if (SetProcessWorkingSetSizeEx(me, mn, mx, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+            Log(L"memoria: %d MB do Shell garantidos na RAM (o Windows não leva para o disco)", mb);
+        else Log(L"memoria: não deu para garantir %d MB na RAM (erro %lu)", mb, GetLastError());
+    } else SetProcessWorkingSetSizeEx(me, (SIZE_T)-1, (SIZE_T)-1, QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    MEMORY_PRIORITY_INFORMATION mp{ MEMORY_PRIORITY_NORMAL };
+    SetProcessInformation(me, ProcessMemoryPriority, &mp, sizeof(mp));
+    if (!jogo::Ativo()) SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS);
+}
+void PrioridadeGpu(ID3D11Device* d) {  // +2 (de -7 a 7): na fila da placa, o Dock passa na frente dos apps
+    if (!d) return;
+    IDXGIDevice* dx = nullptr;
+    if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&dx))) && dx) { dx->SetGPUThreadPriority(2); dx->Release(); }
+}
+
 void Purge(const wchar_t* why) {
-    TrimGpu(ui::D3D());
-    TrimGpu(BackdropD3D());
+    // a placa do Dock, da barra (ui) e do vidro real fica (ver acima); só o gênio, que se refaz a cada animação
     TrimGpu(GenioD3D());
-    SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+    // As páginas do PRÓPRIO Shell ficam (antes saíam todas): com a RAM no fim (Ableton com 15 GB, 4% livre) elas iam
+    // para o disco e a interface parava ~2 s no próximo desenho, buscando de volta o papel de parede da mesa
+    // (sentinela: BitBlt em mesa.cpp, 27/11/2026). O Shell tem ~90 MB na RAM: soltar isso não salva ninguém.
     int n = 0;
     for (auto& [pid, p] : g_procs) if (p.napped) { Trim(pid); n++; }
     // ajudantes do Shell escondidos
@@ -282,10 +361,21 @@ void HelpersTick(DWORD now) {
 
 void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD) {
     DWORD now = GetTickCount();
+    {   // a prioridade de GPU depois que os dispositivos existem (o do vidro real nasce depois)
+        static ID3D11Device* feitos[2];
+        ID3D11Device* ds[2] = { ui::D3D(), BackdropD3D() };
+        for (int i = 0; i < 2; i++) if (ds[i] && ds[i] != feitos[i]) { PrioridadeGpu(ds[i]); feitos[i] = ds[i]; }
+    }
     PressaoMemoria p = MedirPressao();
     if (p.nivel != g_level) {
         Log(L"memoria: pressão %ls (disponível %.0f%%, commit %.0f%%)", p.nivel == 2 ? L"crítica" : p.nivel == 1 ? L"alta" : L"normal", p.livre * 100, p.commit * 100);
-        if (p.nivel > g_level) Purge(p.nivel == 2 ? L"pressão crítica" : L"pressão alta");
+        // no máximo uma limpeza por minuto (a não ser que vá para crítica): na beira do limite a pressão ia e voltava entre
+        // alta e normal a cada 2 s e a limpeza repetia (3 vezes em 1 min), e cada uma deixa os apps lentos ao voltar
+        static DWORD ultimaLimpeza;
+        if (p.nivel > g_level && (p.nivel == 2 || !ultimaLimpeza || now - ultimaLimpeza >= 60000)) {
+            ultimaLimpeza = now | 1;
+            Purge(p.nivel == 2 ? L"pressão crítica" : L"pressão alta");
+        }
         if (p.nivel == 2 && shell::Setting(L"aviso_memoria", L"1") != L"0" && (!g_lastForceQuit || now - g_lastForceQuit > 600000)) { g_lastForceQuit = now; shell::OpenForceQuit(true); }
         g_level = p.nivel;
     }
@@ -307,6 +397,7 @@ namespace memoria {
 void Start() {
     g_startedAt = GetTickCount();
     g_level = MedirPressao().nivel;
+    ProtegeShell();
     SetTimer(nullptr, T_MEM, 2000, Tick);
     g_ev = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     Log(L"memoria: ligado (pressão %ls; soneca de apps %ls)", g_level == 2 ? L"crítica" : g_level == 1 ? L"alta" : L"normal", NapOn() ? L"ligada" : L"desligada");
@@ -317,6 +408,10 @@ void Stop() {
     int n = 0;
     for (auto& [pid, p] : g_procs) if (p.napped) { SetThrottle(pid, false, p); p.napped = false; n++; }
     g_procs.clear();
+    for (auto& [_, m] : g_audioMan) m->Release();
+    g_audioMan.clear();
+    g_audioDevsAt = 0;
+    g_exeCache.clear();
     if (g_mm) { g_mm->Release(); g_mm = nullptr; }
     if (n) Log(L"memoria: %d apps acordados ao sair", n);
 }

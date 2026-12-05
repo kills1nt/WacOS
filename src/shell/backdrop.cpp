@@ -22,16 +22,20 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Graphics.Effects.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Composition.Desktop.h>
 #include <windows.ui.composition.interop.h>
+#include <windows.graphics.interop.h>
 #include <windows.graphics.effects.interop.h>
 #include <d3d11_4.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
+#include "../comum/gpu.h"
 #include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <windows.graphics.capture.interop.h>
@@ -41,6 +45,7 @@
 #include <atomic>
 #include <random>
 #include <map>
+#include <chrono>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -197,6 +202,8 @@ struct Entry {
     int surfW = 0, surfH = 0;
     bool real = false;                       // esta peça está usando o vidro real agora
     std::vector<backdrop::Piece> pieces;     // várias peças numa janela (módulos da Central)
+    // sem o vidro real, o fosco de cada peça (pares fosco + tinta, recortados no formato da peça; PecasSemReal)
+    std::vector<wuc::SpriteVisual> pecasFosco;
     D2D1_COLOR_F pieceTint{};
     float pieceFrost = 0;                    // desfoque mínimo das peças (DIP): blocos com texto (Central)
     RECT lastRect{};
@@ -221,8 +228,15 @@ backdrop::Style g_style;
 // halo. Se o desfoque extra também for recusado, cai para só a vibrância e, por fim, para o fundo puro.
 std::vector<wuc::CompositionEffectFactory> g_frostFx;
 int g_frostOk = -1;  // índice da receita que funciona; -2 = nenhuma (fundo puro)
+bool g_leveFosco = false;  // modo leve (leve.cpp) valendo para o fosco: sem o desfoque extra
 
+// Issue #335: com a Economia de energia do Windows ligada (notebook na bateria) ou "Efeitos de transparência" desligado,
+// o Windows não entrega o fundo desfocado: o fosco ficava preto (Dock, barra de menus, widgets). Como o "Reduzir
+// transparência" do Mac, vira um cinza sólido no tema claro ou escuro.
+bool g_semTransp = false;  // o que valia no último Reload
+winrt::Windows::UI::Color Col(float r, float g, float b, float a);  // mais abaixo
 wuc::CompositionBrush MakeFrost() {
+    if (g_semTransp) return g_comp.CreateColorBrush(ui::Dark() ? Col(0.14f, 0.14f, 0.15f, 1) : Col(0.92f, 0.92f, 0.93f, 1));
     if (g_frostFx.empty() && g_frostOk == -1) {
         auto src = [] { return wuc::CompositionEffectSourceParameter(L"fundo"); };
         auto add = [&](IGraphicsEffect fx) {
@@ -234,19 +248,22 @@ wuc::CompositionBrush MakeFrost() {
         add(winrt::make<SatFx>(src()));
     }
     if (g_frostOk != -2) {
-        for (int i = std::max(g_frostOk, 0); i < (int)g_frostFx.size(); i++) {
+        // modo leve: só a vibrância (receita 2). O fundo do DWM já vem desfocado; o gaussiano a mais é refeito pela GPU
+        // em cada peça a cada quadro em que o fundo muda (a Central do Tahoe tem uma peça por controle)
+        int ini = std::max(g_frostOk, 0);
+        if (g_leveFosco) ini = std::max(ini, 2);
+        for (int i = ini; i < (int)g_frostFx.size(); i++) {
             if (!g_frostFx[i]) continue;
             try {
                 auto b = g_frostFx[i].CreateBrush();
                 b.SetSourceParameter(L"fundo", g_comp.CreateHostBackdropBrush());
-                if (g_frostOk != i) Log(L"liquid glass: vidro com a receita %d (0 = fosco + vibrância)", i);
-                g_frostOk = i;
+                if (g_frostOk != i && !g_leveFosco) { Log(L"liquid glass: vidro com a receita %d (0 = fosco + vibrância)", i); g_frostOk = i; }
                 return b;
             } catch (winrt::hresult_error const& e) {
                 Log(L"liquid glass: receita %d falhou (0x%08X %ls)", i, (unsigned)e.code(), e.message().c_str());
             }
         }
-        g_frostOk = -2;
+        if (!g_leveFosco) g_frostOk = -2;
     }
     return g_comp.CreateHostBackdropBrush();
 }
@@ -292,6 +309,91 @@ void SetLiquidVisible(Entry& e, bool on) {
 
 namespace rg { void Use(Entry& e, bool want); void Redraw(Entry& e); void SetActive(bool on); extern bool active; extern bool semCaptura; }  // vidro real (mais abaixo)
 
+// Geometria de entalhe (Notch da Ilha Dinâmica): orelhas côncavas no topo (rt) e cantos arredondados na base (rb).
+ID2D1PathGeometry* NotchPath(ID2D1Factory* f, D2D1_RECT_F p, float rt, float rb) {
+    ID2D1PathGeometry* g = nullptr;
+    if (!f || FAILED(f->CreatePathGeometry(&g))) return nullptr;
+    float L = p.left, R = p.right, T = p.top, B = p.bottom;
+    rt = std::clamp(rt, 0.f, std::max(0.f, (R - L) / 4));
+    rb = std::clamp(rb, 0.f, std::min(std::max(0.f, B - T - rt), std::max(0.f, (R - L - 2 * rt) / 2)));
+    ID2D1GeometrySink* s = nullptr;
+    if (FAILED(g->Open(&s)) || !s) { g->Release(); return nullptr; }
+    s->BeginFigure({ L, T }, D2D1_FIGURE_BEGIN_FILLED);
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ L + rt, T }, { L + rt, T + rt }));
+    s->AddLine({ L + rt, B - rb });
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ L + rt, B }, { L + rt + rb, B }));
+    s->AddLine({ R - rt - rb, B });
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ R - rt, B }, { R - rt, B - rb }));
+    s->AddLine({ R - rt, T + rt });
+    s->AddQuadraticBezier(D2D1::QuadraticBezierSegment({ R - rt, T }, { R, T }));
+    s->EndFigure(D2D1_FIGURE_END_CLOSED);
+    s->Close(); s->Release();
+    return g;
+}
+
+struct D2DGeoSource : winrt::implements<D2DGeoSource, winrt::Windows::Graphics::IGeometrySource2D, ABI::Windows::Graphics::IGeometrySource2DInterop> {
+    ID2D1Geometry* g = nullptr;
+    explicit D2DGeoSource(ID2D1Geometry* geo) : g(geo) { if (g) g->AddRef(); }
+    ~D2DGeoSource() { if (g) g->Release(); }
+    HRESULT __stdcall GetGeometry(ID2D1Geometry** out) noexcept override {
+        if (!out) return E_POINTER;
+        *out = g;
+        if (g) g->AddRef();
+        return g ? S_OK : E_FAIL;
+    }
+    HRESULT __stdcall TryGetGeometryUsingFactory(ID2D1Factory*, ID2D1Geometry** out) noexcept override {
+        return GetGeometry(out);
+    }
+};
+
+// Sem o vidro real (modo jogo, VM, captura recusada) e com várias peças, o fosco era um só, do tamanho da janela: o
+// Spotlight do Golden Gate virava um retângulo grande em volta da barra e do painel, que deviam flutuar separados
+// (22/11/2026). Aqui cada peça ganha o seu fosco e a sua tinta, recortados nos cantos dela. ativo = false: esconde.
+void PecasSemReal(Entry& e, bool ativo) {
+    if (!ativo) {
+        for (auto& v : e.pecasFosco) v.IsVisible(false);
+        if (e.blur) e.blur.IsVisible(true);
+        return;
+    }
+    auto kids = e.root.Children();
+    while (e.pecasFosco.size() < e.pieces.size() * 2) {
+        auto v = g_comp.CreateSpriteVisual();
+        kids.InsertAbove(v, e.pecasFosco.empty() ? e.blur : e.pecasFosco.back());
+        e.pecasFosco.push_back(v);
+    }
+    D2D1_COLOR_F pt = backdrop::AdjustTint(e.pieceTint);
+    for (size_t i = 0; i < e.pecasFosco.size(); i++) {
+        auto& v = e.pecasFosco[i];
+        size_t k = i / 2;
+        if (k >= e.pieces.size()) { v.IsVisible(false); continue; }
+        const auto& pc = e.pieces[k];
+        float pw = pc.r.right - pc.r.left, ph = pc.r.bottom - pc.r.top;
+        v.Offset({ pc.r.left, pc.r.top, 0 });
+        v.Size({ pw, ph });
+        bool clipped = false;
+        if (pc.notch && ui::d2d) {
+            if (ID2D1PathGeometry* pg = NotchPath(ui::d2d, D2D1::RectF(0, 0, pw, ph), pc.notchRt, pc.notchRb)) {
+                try {
+                    auto src = winrt::make<D2DGeoSource>(pg);
+                    v.Clip(g_comp.CreateGeometricClip(g_comp.CreatePathGeometry(wuc::CompositionPath(src))));
+                    clipped = true;
+                } catch (...) {}
+                pg->Release();
+            }
+        }
+        if (!clipped) {
+            auto geo = g_comp.CreateRoundedRectangleGeometry();
+            geo.Size({ pw, ph });
+            geo.CornerRadius({ pc.radius, pc.radius });
+            v.Clip(g_comp.CreateGeometricClip(geo));
+        }
+        if (i % 2 == 0) v.Brush(e.blur.Brush());                                     // o fosco
+        else v.Brush(g_comp.CreateColorBrush(Col(pt.r, pt.g, pt.b, pt.a)));          // a tinta da peça
+        v.IsVisible(true);
+    }
+    e.blur.IsVisible(false);  // o fosco da janela inteira some
+}
+
 void Apply(Entry& e) {
     if (!e.hasSet) return;
     const auto& st = g_style;
@@ -304,7 +406,15 @@ void Apply(Entry& e) {
     e.tintBrush.Color(Col(t.r, t.g, t.b, t.a));
 
     bool liquid = st.liquid && !st.reduce && !e.plain && !ui::ArkeUI();  // Arke design: plain frosted layers, no lens
-    if (!liquid) { SetLiquidVisible(e, false); rg::Use(e, false); return; }
+    PecasSemReal(e, false);
+    if (!liquid) {
+        SetLiquidVisible(e, false); rg::Use(e, false);
+        // issue #71: no fosco (Sequoia, Leopard, "Reduzir transparência") as peças também ganham o fosco e a tinta só
+        // nelas; antes o fosco cobria a janela inteira (a folga do brilho da Siri virava um retângulo)
+        if (!e.pieces.empty() && !std::any_of(e.pieces.begin(), e.pieces.end(), [](const backdrop::Piece& p) { return p.goo; }))
+            PecasSemReal(e, true);
+        return;
+    }
     BuildLiquid(e);
     SetLiquidVisible(e, true);
     // vidro real (captura + refração) quando ligado; senão fica o fosco do MakeFrost
@@ -317,14 +427,14 @@ void Apply(Entry& e) {
         // Sem o vidro real (captura de janelas indisponível: VM, área remota) e com uma peça só do tamanho da
         // janela (alertas, progresso): o fosco ganha os cantos e a tinta da peça. Sem isto era um retângulo
         // reto e sem tinta (visto na VM em 11/11/2026).
-        if (!e.real && e.pieces.size() == 1 && !e.pieces[0].goo) {
+        if (!e.real && e.pieces.size() == 1 && !e.pieces[0].goo && !e.pieces[0].notch) {
             const auto& p = e.pieces[0];
             if (p.r.left <= 1 && p.r.top <= 1 && p.r.right >= e.w - 1 && p.r.bottom >= e.h - 1) {
                 e.geo.CornerRadius({ p.radius, p.radius });
                 D2D1_COLOR_F pt = backdrop::AdjustTint(e.pieceTint);
                 e.tintBrush.Color(Col(pt.r, pt.g, pt.b, pt.a));
-            }
-        }
+            } else PecasSemReal(e, true);
+        } else if (!e.real && !std::any_of(e.pieces.begin(), e.pieces.end(), [](const backdrop::Piece& p) { return p.goo; })) PecasSemReal(e, true);
         return;
     }
 
@@ -433,6 +543,7 @@ std::atomic<bool> capDirty{ false };  // chegou quadro novo ou janela mexeu: mon
 // janela mexeu/mudou de ordem, peça nova: monta e redesenha todas as áreas. Só quadro novo de uma janela:
 // só as áreas (e as peças) que ficam na frente dela
 std::atomic<bool> allDirty{ true };
+bool g_fingeMesaPreta = false;  // teste: mensagem ShellVidroMesaPreta (w = 1 liga, 0 desliga; só na memória)
 std::atomic<bool> frameDirty{ false };  // só chegou quadro novo (conteúdo): monta no máximo a cada 15 ms (30 por segundo ficava lento de ver)
 double lastFrameCompose = 0;
 std::vector<RECT> lastDirty;  // áreas montadas na última vez (as peças nelas são redesenhadas)
@@ -452,13 +563,30 @@ void Poll(bool refresh = true);  // refresh: relê a lista de janelas (só quand
 std::mutex areasMx;
 std::vector<RECT> areasSnap;
 std::atomic<int> st_frames, st_composes, st_redraws, st_skipped;  // contagem a cada 10 s (diagnóstico de CPU)
+std::atomic<int> st_fora;  // quadros de janelas que não passam atrás de nenhuma peça (limitadas a 4/s)
+std::atomic<bool> g_semRitmo{ false };  // ajuste escondido vidro_ritmo=0: as capturas sem limite de quadros (backdrop::Reload)
+double st_msSoma, st_msMax;  // tempo das montagens (com os redesenhos das peças) nesses 10 s, na thread da interface
 std::map<std::wstring, int> st_frameBy;               // quadros por classe de janela atrás das peças
 // quadro novo de uma janela que não é o papel de parede (Progman/WorkerW/SequoiaMesa). Só o papel de parede animado
 // mudando (Lively: ~58 quadros/s, o tempo todo) remonta o vidro a 30/s, não a 60: o vidro parado sobre um papel de
 // parede animado custava uma montagem a cada quadro da tela e roubava a fluidez das animações
 std::atomic<bool> st_nonDesk{ true };
+// Issue #276: com um papel de parede animado (Wallpaper Engine) a placa de vídeo fica ocupada, e cada montagem do
+// vidro real esperava por ela: 6 travadas de mais de 1 s em 4 min (até 5 s; medido por quem reportou). Quando só o
+// papel de parede mudou, o ritmo se ajusta sozinho: a montagem demorou, a próxima espera mais (até 1 s); voltou a
+// ser rápida, o ritmo sobe de novo até 30/s. Janela mexendo ou conteúdo de app atrás do vidro seguem a 60/s.
+double g_papelGap = 33;     // ms entre montagens quando só o papel de parede mudou
+bool g_pollSoPapel = false; // a montagem pedida agora é só pelo papel de parede
+// Issues #348/#350 (build-60): o ritmo que se ajusta valia também para a nossa mesa (widgets arrastados, a Central de
+// Notificações rolando por cima dela): depois de uma montagem lenta o vidro esperava até 1 s e ficava para trás. Agora
+// só vale com um papel de parede animado de verdade (a mesa transparente, ou quadros da mesa do Explorador).
+std::atomic<bool> st_deskExplorer{ false };  // o último quadro "só papel de parede" veio da Progman/WorkerW
+bool PapelVivo() { return mesa::PapelAnimado() || st_deskExplorer.load(); }
+double PapelGap() { return PapelVivo() ? g_papelGap : 33.0; }
 std::mutex st_mx;
 void Dump();
+double CapturasMb(size_t& n);  // memória de vídeo segura pelas capturas (2 quadros por janela)
+std::wstring Ritmos();          // quantas capturas em cada ritmo de quadros
 
 // esconde (ou mostra) da captura todas as janelas do Shell que ficam por cima; a mesa (papel de parede) não
 void ApplyAffinity() {
@@ -483,27 +611,30 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static UINT capVis = RegisterWindowMessageW(L"ShellCapturaVisivel");
     static UINT dumpMsg = RegisterWindowMessageW(L"ShellVidroFoto");
     if (m == dumpMsg && dumpMsg) { Dump(); return 1; }  // diagnóstico: grava o fundo montado e cada janela em bin\vidro-*.bmp
+    static UINT fingePreta = RegisterWindowMessageW(L"ShellVidroMesaPreta");  // teste do issue #31: a mesa capturada preta
+    if (m == fingePreta && fingePreta) { g_fingeMesaPreta = w != 0; allDirty = true; capDirty = true; return 1; }
     if (m == WM_RG_FRAME) {  // quadro novo, ou janela apareceu/sumiu/mudou de ordem: monta o fundo já
         posted = false;
         // janela mexendo: até 60 por segundo; só conteúdo mudando (vídeo, texto rolando atrás do Dock): também até 60 (30 deixava o vidro atrasado)
         // (frameDirty, ver Poll)
         if (w == 1) frameDirty = true; else capDirty = true;
         static double last = 0;
-        bool soPapel = w == 1 && !capDirty && !st_nonDesk.load();  // só o papel de parede animado: 30 por segundo
+        bool soPapel = w == 1 && !capDirty && !st_nonDesk.load();  // só o papel de parede animado: até 30 por segundo
         // windows moving behind the glass: once per refresh of the display (6 ms at 165 Hz; it was 15.5, ~64/s)
         static double frameMs = 0, frameAt = -1e9;
         if (anim::Now() - frameAt > 2000) { frameAt = anim::Now(); frameMs = std::max(4.0, vsync::FrameMs() - 0.6); }
-        double gap = soPapel ? 42.0 : frameMs;  // wallpaper only, seen blurred through the glass: 24/s is enough
-        if (anim::Now() - last >= gap) { last = anim::Now(); st_nonDesk = false; Poll(w != 1); }
-        else if (soPapel) SetTimer(h, T_RG + 1, 42, nullptr); else vsync::Set(h, T_RG + 1, 16);  // cedo demais: monta no próximo tique (uma vez só)
+        double gap = soPapel ? PapelGap() : frameMs;
+        if (anim::Now() - last >= gap) { last = anim::Now(); g_pollSoPapel = soPapel; st_nonDesk = false; Poll(w != 1); }
+        else if (soPapel) SetTimer(h, T_RG + 1, (UINT)PapelGap(), nullptr); else vsync::Set(h, T_RG + 1, 16);  // cedo demais: monta no próximo tique (uma vez só)
         return 0;
     }
     // o que ficou pendente; o temporizador só existe enquanto há algo (antes acordava 60 vezes/s sempre)
     if (m == WM_TIMER && w == T_RG + 1) {
         vsync::Kill(h, T_RG + 1);
+        g_pollSoPapel = !capDirty && !st_nonDesk.load();
         st_nonDesk = false;
         Poll(false);
-        if (frameDirty || capDirty) vsync::Set(h, T_RG + 1, 16);
+        if (frameDirty || capDirty) { if (g_pollSoPapel && !capDirty) SetTimer(h, T_RG + 1, (UINT)PapelGap(), nullptr); else vsync::Set(h, T_RG + 1, 16); }
         return 0;
     }
     if (m == WM_TIMER && w == T_RG && g_busy) return 0;
@@ -519,8 +650,21 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (tick % 40 == 0) {  // a cada 10 s: o que o vidro fez (diagnóstico de CPU)
             std::wstring by;
             { std::lock_guard<std::mutex> lk(st_mx); for (auto& [k, v] : st_frameBy) by += k + L"=" + std::to_wstring(v) + L" "; st_frameBy.clear(); }
-            Log(L"vidro real: 10 s: %d quadros (atrás das peças: %ls; %d ignorados, mudança longe do vidro), %d montagens, %d redesenhos de peça",
-                st_frames.exchange(0), by.c_str(), st_skipped.exchange(0), st_composes.exchange(0), st_redraws.exchange(0));
+            int nm = st_composes.exchange(0);
+            Log(L"vidro real: 10 s: %d quadros (atrás das peças: %ls; %d ignorados, mudança longe do vidro), %d montagens (média %.2f ms, máx %.1f ms), %d redesenhos de peça; capturas: %ls; %d quadros de janelas fora do vidro",
+                st_frames.exchange(0), by.c_str(), st_skipped.exchange(0), nm, nm ? st_msSoma / nm : 0.0, st_msMax, st_redraws.exchange(0), Ritmos().c_str(), st_fora.exchange(0));
+            st_msSoma = st_msMax = 0;
+            if (tick % 240 == 0) {  // a cada minuto: quanto de memória de vídeo as capturas seguram (2 quadros por janela)
+                size_t nCaps = 0;
+                double capMb = CapturasMb(nCaps);
+                double usoMb = -1;
+                winrt::com_ptr<IDXGIDevice> dx; winrt::com_ptr<IDXGIAdapter> ad; winrt::com_ptr<IDXGIAdapter3> a3;
+                if (d3d && SUCCEEDED(d3d->QueryInterface(IID_PPV_ARGS(dx.put()))) && SUCCEEDED(dx->GetAdapter(ad.put())) && (a3 = ad.try_as<IDXGIAdapter3>())) {
+                    DXGI_QUERY_VIDEO_MEMORY_INFO vi{};
+                    if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vi))) usoMb = vi.CurrentUsage / (1024.0 * 1024);
+                }
+                Log(L"vidro real: %zu capturas segurando ~%.0f MB; memória de vídeo do Shell nesta placa: %.0f MB", nCaps, capMb, usoMb);
+            }
         }
         Poll(true);  // a lista de janelas, 4 vezes/s: abrir, fechar, mexer e trocar de ordem já avisam na hora (OnWinChange)
         for (auto& [hh, e] : g_entries) {
@@ -552,15 +696,39 @@ struct WinCap {
     RECT rect{};                                   // onde estava na última montagem
     std::atomic<bool> relevant{ true };            // está atrás de alguma peça de vidro (senão quadro novo não monta nada)
     std::atomic<bool> fresh{ true };               // chegou quadro desde a última montagem
+    bool mesa = false;                             // é a mesa (nossa ou a do Windows): o papel de parede
+    int preto = -1;                                // mesa: o quadro veio todo preto? (-1 = ainda não conferido)
+    // Fecha numa thread à parte: o GraphicsCaptureSession::Close espera uma trava interna da captura do Windows, e com o
+    // compositor encrencado ela demora segundos ou não volta (22/11/2026, pilha do travamento: rg::RefreshWindows ->
+    // WinCap::Close -> GraphicsCapture!...EnterCriticalSection). Na thread da interface, o vigia via o Shell parado por
+    // 5 s e o reiniciava, de novo e de novo.
+    int ritmo = 0;                                 // intervalo mínimo entre quadros pedido à captura, ms (ver FrameArrived)
+    ULONGLONG toqueAt = GetTickCount64();          // último quadro que mudou atrás de alguma peça
     void Close() {
-        try { if (session) session.Close(); if (pool) pool.Close(); } catch (...) {}
-        std::lock_guard<std::mutex> lk(m);
-        try { if (frame) frame.Close(); } catch (...) {}
-        frame = nullptr;
+        wgc::GraphicsCaptureSession s{ nullptr }; wgc::Direct3D11CaptureFramePool p{ nullptr };
+        wgc::Direct3D11CaptureFrame f{ nullptr };
+        { std::lock_guard<std::mutex> lk(m); s = std::move(session); p = std::move(pool); session = nullptr; pool = nullptr; f = std::move(frame); frame = nullptr; }
+        if (!s && !p && !f) return;
+        std::thread([s = std::move(s), p = std::move(p), f = std::move(f)]() mutable {
+            try { if (s) s.Close(); } catch (...) {}
+            try { if (p) p.Close(); } catch (...) {}
+            try { if (f) f.Close(); } catch (...) {}
+        }).detach();
     }
 };
 std::vector<std::shared_ptr<WinCap>> caps;  // de baixo para cima
 std::map<HWND, DWORD> capFailed;            // janelas que a captura recusa (de administrador): tenta de novo depois
+std::wstring Ritmos() {  // quantas capturas em cada ritmo (para o log de 10 s)
+    int cheio = 0, dez = 0, quatro = 0;
+    for (auto& c : caps) (c->ritmo == 0 ? cheio : c->ritmo == 100 ? dez : quatro)++;
+    return std::to_wstring(cheio) + L" cheio, " + std::to_wstring(dez) + L" a 10/s, " + std::to_wstring(quatro) + L" a 4/s";
+}
+double CapturasMb(size_t& n) {
+    double mb = 0;
+    for (auto& c : caps) mb += 2.0 * c->size.Width * c->size.Height * 4 / (1024 * 1024);
+    n = caps.size();
+    return mb;
+}
 ID2D1Bitmap1* target;                       // tex como alvo de desenho da montagem
 
 bool Cloaked(HWND h) { DWORD c = 0; DwmGetWindowAttribute(h, DWMWA_CLOAKED, &c, sizeof(c)); return c != 0; }
@@ -573,6 +741,10 @@ RECT Bounds(HWND h) {
 std::shared_ptr<WinCap> StartCap(HWND h) {
     auto c = std::make_shared<WinCap>();
     c->h = h;
+    {
+        wchar_t cl[48] = {}; GetClassNameW(h, cl, 48);
+        c->mesa = !wcscmp(cl, L"SequoiaMesa") || !wcscmp(cl, L"Progman") || !wcscmp(cl, L"WorkerW");
+    }
     try {
         auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         winrt::check_hresult(interop->CreateForWindow(h, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(c->item)));
@@ -596,6 +768,23 @@ std::shared_ptr<WinCap> StartCap(HWND h) {
                 c->size = cs;
                 try { pl.Recreate(wdev, FMT, 2, cs); } catch (...) {}
             }
+            // Quantos quadros desta janela o DWM entrega (Windows 11 24H2+, MinUpdateInterval). Antes era cada quadro dela: um
+            // vídeo no Chrome maximizado (que encosta na barra e no Dock) mandava ~58 por segundo e 471 de 581 em 10 s eram jogados
+            // fora por mudar longe do vidro (23/11/2026). Agora: mudando perto de uma peça, ritmo cheio; 1 s seguido mudando só
+            // longe dela, 10 por segundo (o primeiro quadro que toca o vidro chega em até 0,1 s e volta o ritmo cheio); fora de
+            // trás de qualquer peça (coberta, longe da barra e do Dock), 4 por segundo. Trocado aqui (thread da captura), não na
+            // da interface: chamar a captura de lá faz o COM processar mensagens.
+            auto ritmo = [&c](int ms) {
+                if (g_semRitmo) ms = 0;  // vidro_ritmo=0: sem limite (como antes)
+                if (ms == c->ritmo) return;
+                wgc::GraphicsCaptureSession s{ nullptr };
+                { std::lock_guard<std::mutex> lk(c->m); s = c->session; }  // a chamada fica fora da trava (a montagem a usa)
+                if (!s) return;
+                try { s.MinUpdateInterval(std::chrono::milliseconds(ms)); } catch (...) {}
+                c->ritmo = ms;
+            };
+            const ULONGLONG agora = GetTickCount64();
+            if (!c->relevant) { ritmo(250); st_fora++; }
             // vídeo tocando numa janela longe da barra e do Dock: quadro novo não muda o vidro
             st_frames++;
             if (c->relevant) {  // a parte que mudou passa atrás de alguma peça? (sem a informação: assume que sim)
@@ -615,12 +804,15 @@ std::shared_ptr<WinCap> StartCap(HWND h) {
                         }
                     }
                 } catch (...) {}
+                if (touches) c->toqueAt = agora;
+                ritmo(agora - c->toqueAt < 1000 ? 0 : 100);
                 if (!touches) { st_skipped++; return; }  // o quadro fica guardado (a próxima montagem já usa o mais novo)
             }
             c->fresh = true;
             if (c->relevant) {
                 wchar_t cl[48] = {}; GetClassNameW(c->h, cl, 48);
                 if (wcscmp(cl, L"Progman") && wcscmp(cl, L"WorkerW") && wcscmp(cl, L"SequoiaMesa")) st_nonDesk = true;
+                else st_deskExplorer = wcscmp(cl, L"SequoiaMesa") != 0;
                 std::lock_guard<std::mutex> lk(st_mx); st_frameBy[cl]++;
             }
             if (c->relevant && !posted.exchange(true)) PostMessageW(msgWnd, WM_RG_FRAME, 1, 0);
@@ -645,12 +837,18 @@ std::mutex readyMx;
 std::vector<std::pair<HWND, std::shared_ptr<WinCap>>> ready;  // abertas pela thread (nullptr = recusada)
 std::vector<HWND> pending;
 
+winrt::com_ptr<ID2D1Bitmap1> g_papel;  // o papel de parede da mesa, por baixo do fundo (issue #31; Compose)
+std::vector<RECT> GlassAreas();
 bool capJaFuncionou = false;  // alguma montagem já teve janela com quadro (a captura funciona neste PC)
+bool appRecusada = false;     // a captura de uma janela de app (não a mesa nem a barra do Windows) foi recusada
 
 void RefreshWindows() {
     {   // sem captura nenhuma (todas recusadas, nenhuma aberta) por 3 s: também desiste
+        // Com o papel de parede por baixo (g_papel) o fundo não fica preto: logo ao iniciar, sem app aberto, as únicas
+        // janelas são a mesa e a barra do Windows (recusadas sempre), e o vidro desistia até reiniciar num PC em que a
+        // captura funciona (issue #52, GTX 1080 Ti). Aí espera uma janela de app de verdade ser recusada.
         static DWORD semCaps = 0;
-        if (!caps.empty() || capFailed.empty()) semCaps = 0;
+        if (!caps.empty() || capFailed.empty() || (g_papel && !appRecusada)) semCaps = 0;
         else if (!semCaps) semCaps = GetTickCount();
         else if (GetTickCount() - semCaps > 3000 && !capJaFuncionou) semCaptura = true;
     }
@@ -662,7 +860,9 @@ void RefreshWindows() {
             if (!capFailed.count(h)) { wchar_t cl[64] = {}; GetClassNameW(h, cl, 64); Log(L"vidro real: captura recusada para %ls", cl); }
             {   // a mesa (o papel de parede) é o fundo de quase tudo: sem ela o vidro fica preto onde não há janela atrás
                 wchar_t cl[64] = {}; GetClassNameW(h, cl, 64);
-                if (!capJaFuncionou && (!wcscmp(cl, L"SequoiaMesa") || !wcscmp(cl, L"Progman") || !wcscmp(cl, L"WorkerW"))) semCaptura = true;
+                if (wcscmp(cl, L"SequoiaMesa") && wcscmp(cl, L"Progman") && wcscmp(cl, L"WorkerW") && wcscmp(cl, L"Shell_TrayWnd") &&
+                    wcscmp(cl, L"Shell_SecondaryTrayWnd")) appRecusada = true;
+                if (!capJaFuncionou && !g_papel && (!wcscmp(cl, L"SequoiaMesa") || !wcscmp(cl, L"Progman") || !wcscmp(cl, L"WorkerW"))) semCaptura = true;
             }
             capFailed[h] = GetTickCount();
         }
@@ -671,8 +871,13 @@ void RefreshWindows() {
     bool anyGlass = false;
     for (auto& [hh, e] : g_entries) if (e.real && IsWindowVisible(e.hwnd)) { anyGlass = true; break; }
     if (anyGlass) {
-        struct Ctx { std::vector<HWND>* out; DWORD me; HRGN covered; HRGN tmp; HRGN screen; bool afterMesa; } cx{ &want, GetCurrentProcessId(),
-            CreateRectRgn(0, 0, 0, 0), CreateRectRgn(0, 0, 0, 0), CreateRectRgnIndirect(&mon), false };
+        // Cada captura segura 2 quadros do tamanho da janela na memória de vídeo (numa tela 3440x1440, ~40 MB por janela
+        // maximizada; com 10 janelas, ~400 MB, que no vídeo integrado saem da RAM). As 6 de cima ficam sempre (o Alt+Tab traz
+        // uma delas e o vidro já tem o quadro); das outras, só as que aparecem atrás de alguma peça de vidro (não estão
+        // cobertas ali pelas janelas opacas de cima).
+        auto areas = GlassAreas();
+        struct Ctx { std::vector<HWND>* out; DWORD me; HRGN covered; HRGN tmp; HRGN screen; bool afterMesa; const std::vector<RECT>* areas; } cx{ &want, GetCurrentProcessId(),
+            CreateRectRgn(0, 0, 0, 0), CreateRectRgn(0, 0, 0, 0), CreateRectRgnIndirect(&mon), false, &areas };
         EnumWindows([](HWND h, LPARAM lp) -> BOOL {
             auto* cx = (Ctx*)lp;
             if (!IsWindowVisible(h) || IsIconic(h) || Cloaked(h)) return TRUE;
@@ -698,6 +903,22 @@ void RefreshWindows() {
             if ((ex & WS_EX_TRANSPARENT) || ((ex & WS_EX_LAYERED) && (ex & WS_EX_NOACTIVATE))) return TRUE;
             RECT r = Bounds(h), x;
             if (r.right - r.left < 2 || r.bottom - r.top < 2 || !IntersectRect(&x, &r, &mon)) return TRUE;
+            if (!mesa && cx->out->size() >= 6) {  // além das 6 de cima: só se alguma parte dela aparece atrás de uma peça
+                RECT b = r; OffsetRect(&b, -mon.left, -mon.top);
+                bool aparece = false;
+                for (auto& a : *cx->areas) {
+                    RECT y;
+                    if (!IntersectRect(&y, &b, &a)) continue;
+                    OffsetRect(&y, mon.left, mon.top);
+                    SetRectRgn(cx->tmp, y.left, y.top, y.right, y.bottom);
+                    if (CombineRgn(cx->tmp, cx->tmp, cx->covered, RGN_DIFF) != NULLREGION) { aparece = true; break; }  // não está toda coberta
+                }
+                if (!aparece) return TRUE;
+            }
+            if (!(ex & WS_EX_LAYERED)) {  // opaca: cobre as de baixo (camadas podem ter partes transparentes)
+                SetRectRgn(cx->tmp, r.left, r.top, r.right, r.bottom);
+                CombineRgn(cx->covered, cx->covered, cx->tmp, RGN_OR);
+            }
             // janelas cobertas também: no Alt+Tab a de trás vem para a frente e o vidro já tem o quadro dela
             // (sem isso o vidro mostrava a janela antiga por alguns quadros, até a captura nova abrir)
             cx->out->push_back(h);
@@ -771,6 +992,22 @@ bool CoveredByFullscreen(HWND piece) {
     for (HWND w = GetWindow(piece, GW_HWNDPREV); w; w = GetWindow(w, GW_HWNDPREV)) if (w == fg) { lastRes = true; break; }  // o app está acima
     return lastRes;
 }
+// Margem da montagem em volta de uma janela de vidro: o que as peças dela leem fora de si (desfoque 3σ + a lente,
+// as mesmas contas do DrawPiece), no máximo os 64 de antes. A barra de menus de vidro (fina) lia 64 px abaixo dela, e
+// qualquer mudança na faixa das abas do navegador maximizado remontava a barra inteira; agora ~30 px (22/11/2026).
+LONG MarginFor(const Entry& e, const RECT& r) {
+    float px = GetDpiForWindow(e.hwnd) / 96.f;
+    if (px <= 0) px = 1;
+    float H = (float)std::min(r.right - r.left, r.bottom - r.top);
+    if (!e.pieces.empty()) {  // várias peças: a maior lente entre elas
+        H = 0;
+        for (auto& p : e.pieces) H = std::max(H, std::min(p.r.right - p.r.left, p.r.bottom - p.r.top));
+    }
+    const float k = std::clamp(g_style.refraction, 0.f, 1.f);
+    const float dmax = std::min(H * 0.8f, 60 * px) * (0.4f + 1.0f * k);
+    const float sigma = std::max(0.6f + 11.f * g_style.tintK, e.pieceFrost) * px;
+    return std::clamp((LONG)std::ceil(3 * sigma + dmax + 4), (LONG)8, COMPOSE_MARGIN);
+}
 std::vector<RECT> GlassAreas() {
     std::vector<RECT> v;
     RECT all{ 0, 0, (LONG)texW, (LONG)texH };
@@ -778,7 +1015,8 @@ std::vector<RECT> GlassAreas() {
         if (!e.real || !IsWindowVisible(e.hwnd) || CoveredByFullscreen(e.hwnd)) continue;
         RECT r; GetWindowRect(e.hwnd, &r);
         OffsetRect(&r, -mon.left, -mon.top);
-        InflateRect(&r, COMPOSE_MARGIN, COMPOSE_MARGIN);
+        const LONG mg = MarginFor(e, r);
+        InflateRect(&r, mg, mg);
         if (!IntersectRect(&r, &r, &all)) continue;
         bool merged = false;  // sobrepostas viram uma só
         for (auto& o : v) { RECT x; if (IntersectRect(&x, &o, &r)) { UnionRect(&o, &o, &r); merged = true; break; } }
@@ -799,7 +1037,52 @@ bool Composed(HWND h) {
     return IsRectEmpty(&r) || Inside(r, composed);
 }
 
-// Monta o fundo em tex: preto, a mesa e as janelas na ordem (só na área das peças).
+// Issue #31 (Intel Iris Xe, Windows Insider 26400): as janelas apareciam no vidro e o papel de parede vinha PRETO. A
+// camada da mesa pode faltar (captura recusada, nenhum quadro) ou chegar preta. Então o fundo começa pela imagem do
+// papel de parede que a mesa já tem (em vez de preto), e o quadro da mesa que chega todo preto não é desenhado.
+RECT g_papelTela{};
+void* g_papelKey = nullptr;
+void PapelAtual() {
+    int w = 0, h = 0;
+    std::vector<BYTE> px;
+    void* key = g_papelKey;
+    RECT tela{};
+    if (!mesa::Papel(key, w, h, tela, px)) { g_papel = nullptr; g_papelKey = nullptr; return; }
+    g_papelTela = tela;
+    if (key == g_papelKey && g_papel) return;
+    g_papel = nullptr;
+    auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (SUCCEEDED(util->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4, &bp, g_papel.put()))) {
+        g_papelKey = key;
+        allDirty = true;  // monta de novo com ele (nesta mesma montagem)
+        Log(L"vidro real: papel de parede da mesa por baixo do fundo (%dx%d)", w, h);
+    } else g_papelKey = nullptr;
+}
+// 9 pontos do quadro da mesa (cópia mínima para a CPU): todos quase pretos = a captura veio preta
+bool QuadroPreto(ID3D11Texture2D* t, UINT w, UINT h) {
+    if (!t || w < 8 || h < 8) return false;
+    D3D11_TEXTURE2D_DESC d{}; t->GetDesc(&d);
+    D3D11_TEXTURE2D_DESC s{}; s.Width = 9; s.Height = 1; s.MipLevels = 1; s.ArraySize = 1; s.Format = d.Format;
+    s.SampleDesc.Count = 1; s.Usage = D3D11_USAGE_STAGING; s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    winrt::com_ptr<ID3D11Texture2D> st;
+    if (FAILED(d3d->CreateTexture2D(&s, nullptr, st.put()))) return false;
+    for (UINT i = 0; i < 9; i++) {
+        UINT x = w * (1 + i % 3 * 2) / 6, y = h * (1 + i / 3 * 2) / 6;
+        D3D11_BOX b{ x, y, 0, x + 1, y + 1, 1 };
+        ctx->CopySubresourceRegion(st.get(), 0, i, 0, 0, t, 0, &b);
+    }
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx->Map(st.get(), 0, D3D11_MAP_READ, 0, &m))) return false;
+    bool preto = true;
+    for (UINT i = 0; i < 9 && preto; i++) {
+        const BYTE* p = (const BYTE*)m.pData + i * 4;
+        preto = p[0] < 6 && p[1] < 6 && p[2] < 6;
+    }
+    ctx->Unmap(st.get(), 0);
+    return preto;
+}
+
+// Monta o fundo em tex: o papel de parede, a mesa e as janelas na ordem (só na área das peças).
 void Compose() {
     if (!target) return;
     std::vector<RECT> areas = GlassAreas();
@@ -844,6 +1127,7 @@ void Compose() {
     util->BeginDraw();
     util->SetTransform(D2D1::Matrix3x2F::Identity());
     std::vector<winrt::com_ptr<ID2D1Bitmap1>> keep;
+    PapelAtual();
     bool all = allDirty.exchange(false);
     lastDirty.clear();
     for (auto& area : areas) {
@@ -860,6 +1144,11 @@ void Compose() {
     lastDirty.push_back(area);
     util->PushAxisAlignedClip(D2D1::RectF((float)area.left, (float)area.top, (float)area.right, (float)area.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
     util->Clear(D2D1::ColorF(0, 0, 0, 1));
+    if (g_papel) {
+        auto sz = g_papel->GetPixelSize();
+        float x = (float)(g_papelTela.left - mon.left), y = (float)(g_papelTela.top - mon.top);
+        util->DrawBitmap(g_papel.get(), D2D1::RectF(x, y, x + sz.width, y + sz.height), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    }
     for (auto& c : caps) {
         if (!c->frame) continue;
         {  // janela fora da área das peças: não precisa desenhar
@@ -871,10 +1160,21 @@ void Compose() {
             auto access = c->frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             winrt::com_ptr<IDXGISurface> sf;
             winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(sf.put())));
+            auto cs = c->frame.ContentSize();
+            if (c->mesa && g_papel) {  // a mesa: confere o quadro novo uma vez; todo preto, fica o papel de parede
+                if (c->fresh || c->preto < 0) {
+                    int antes = c->preto;
+                    c->preto = sf.try_as<ID3D11Texture2D>() ? (QuadroPreto(sf.as<ID3D11Texture2D>().get(), cs.Width, cs.Height) ? 1 : 0) : 0;
+                    if (c->preto != antes && c->preto == 1) {
+                        wchar_t cl[48] = {}; GetClassNameW(c->h, cl, 48);
+                        Log(L"vidro real: a captura de %ls veio preta; vale o papel de parede", cl);
+                    }
+                }
+                if (c->preto == 1 || g_fingeMesaPreta) { c->rect = Bounds(c->h); continue; }
+            }
             winrt::com_ptr<ID2D1Bitmap1> bmp;
             auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
             winrt::check_hresult(util->CreateBitmapFromDxgiSurface(sf.get(), &bp, bmp.put()));
-            auto cs = c->frame.ContentSize();
             RECT wr; GetWindowRect(c->h, &wr);
             RECT at = wr;  // o quadro é a janela inteira, ou só a parte visível (sem a borda invisível)
             if (cs.Width != wr.right - wr.left || cs.Height != wr.bottom - wr.top) at = Bounds(c->h);
@@ -896,6 +1196,7 @@ void Compose() {
         // Só desiste se a captura NUNCA funcionou: com ela já funcionando, um fundo vazio é passageiro (a Captura
         // de Tela, um jogo em tela cheia ou o bloqueio cobrindo tudo) e antes desligava o vidro até reiniciar.
         if (!keep.empty()) { vazio = 0; capJaFuncionou = true; }
+        else if (g_papel && !appRecusada) vazio = 0;  // o papel de parede está por baixo: o fundo não é preto (issue #52)
         else if (!vazio) vazio = GetTickCount();
         else if (GetTickCount() - vazio > 3000 && !capJaFuncionou) semCaptura = true;
     }
@@ -976,7 +1277,8 @@ void Poll(bool refresh) {
         for (auto& a : GlassAreas()) if (!Inside(a, composed)) { capDirty = true; allDirty = true; break; }
     }
     bool go = capDirty.exchange(false);
-    if (!go && frameDirty && anim::Now() - lastFrameCompose >= 15) go = true;
+    const bool soPapel = !go && g_pollSoPapel;
+    if (!go && frameDirty && anim::Now() - lastFrameCompose >= (soPapel ? PapelGap() - 1 : 15)) go = true;
     if (!go) return;
     frameDirty = false;
     lastFrameCompose = anim::Now();
@@ -992,7 +1294,19 @@ void Poll(bool refresh) {
     }
     static int slow = 0;
     double ms = anim::Now() - t0;
+    st_msSoma += ms; st_msMax = std::max(st_msMax, ms);
     if (ms > 12 && slow++ < 20) Log(L"vidro real: montagem lenta, %.1f ms", ms);
+    if (!PapelVivo()) g_papelGap = 33;  // sem papel de parede animado: nada de ritmo lento guardado
+    else if (soPapel) {  // issue #276: o ritmo do papel de parede animado segue o tempo da montagem
+        double antes = g_papelGap;
+        if (ms > 25) g_papelGap = std::min(1000.0, std::max(g_papelGap * 2, ms * 4));
+        else if (ms < 10) g_papelGap = std::max(33.0, g_papelGap * 0.85);
+        static DWORD ultimoLog = 0;
+        if ((antes < 200) != (g_papelGap < 200) && GetTickCount() - ultimoLog > 60000) {
+            ultimoLog = GetTickCount();
+            Log(L"vidro real: papel de parede animado %ls (montagem %.0f ms, uma a cada %.0f ms)", g_papelGap >= 200 ? L"em ritmo lento" : L"em ritmo normal", ms, g_papelGap);
+        }
+    } else if (ms > 250) g_papelGap = std::max(g_papelGap, 250.0);  // a placa está engasgada: o papel de parede espera (só com ele animado)
 }
 
 bool Init() {
@@ -1001,8 +1315,23 @@ bool Init() {
     tried = true; lastTry = GetTickCount();
     try {
         if (!wgc::GraphicsCaptureSession::IsSupported()) { Log(L"vidro real: captura de janelas indisponível"); return false; }
+        // Issue #337: em alguns Windows (26H2) o IsBorderRequired(false) só vale depois de pedir a captura sem borda;
+        // sem o pedido aparecia a borda amarela em volta das janelas atrás do vidro. Fora da thread da interface (o
+        // .get() não pode esperar numa STA); as capturas abertas depois já saem sem borda.
+        static bool pediu = false;
+        if (!pediu) {
+            pediu = true;
+            std::thread([] {
+                try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
+                try {
+                    auto st = wgc::GraphicsCaptureAccess::RequestAccessAsync(wgc::GraphicsCaptureAccessKind::Borderless).get();
+                    Log(L"vidro real: captura sem borda %ls", st == winrt::Windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus::Allowed ? L"permitida" : L"recusada pelo Windows");
+                } catch (...) { Log(L"vidro real: pedido de captura sem borda indisponível neste Windows"); }
+            }).detach();
+        }
         if (!d3d) {
-            HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, &ctx);
+            // a placa da tela: os quadros capturados vêm do DWM; noutra placa cada um seria copiado entre as duas (comum/gpu.h)
+            HRESULT hr = gpu::CriarNaTela(D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &d3d, &ctx);
             if (FAILED(hr)) { Log(L"vidro real: D3D11 0x%08X", (unsigned)hr); return false; }
             if (ID3D11Multithread* mt = nullptr; SUCCEEDED(d3d->QueryInterface(IID_PPV_ARGS(&mt)))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
             winrt::com_ptr<IDXGIDevice> dx; d3d->QueryInterface(IID_PPV_ARGS(dx.put()));
@@ -1320,6 +1649,8 @@ void Redraw(Entry& e) {
                 std::vector<D2D1_ELLIPSE> cs = p.circ;
                 for (auto& c : cs) { c.point.x += off.x; c.point.y += off.y; }
                 g = vidro::Gosma(f, D2D1::RectF(off.x + p.cap.left, off.y + p.cap.top, off.x + p.cap.right, off.y + p.cap.bottom), p.capR, cs.data(), (int)cs.size(), p.broken);
+            } else if (p.notch) {  // Ilha Dinâmica em estilo Notch: orelhas côncavas em cima e cantos redondos embaixo
+                g = NotchPath(f, D2D1::RectF(off.x + p.r.left, off.y + p.r.top, off.x + p.r.right, off.y + p.r.bottom), p.notchRt, p.notchRb);
             } else {
                 ID2D1RoundedRectangleGeometry* rg = nullptr;
                 f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(off.x + p.r.left, off.y + p.r.top, off.x + p.r.right, off.y + p.r.bottom), p.radius, p.radius), &rg);
@@ -1377,11 +1708,22 @@ void Use(Entry& e, bool want) {
 
 const backdrop::Style& backdrop::Current() { return g_style; }
 bool backdrop::Liquid() { return g_style.liquid && !g_style.reduce && !ui::ArkeUI(); }  // Arke design: no lens anywhere
+bool backdrop::SemTransparencia() {
+    DWORD v = 1, n = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency",
+                     RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS && v == 0) return true;
+    SYSTEM_POWER_STATUS ps{};
+    return GetSystemPowerStatus(&ps) && ps.SystemStatusFlag == 1;  // Economia de energia ligada
+}
 
 void backdrop::Restart() {
     Log(L"vidro real: reiniciado pelo usuário (estava %ls%ls)", rg::active ? L"ligado" : L"desligado", rg::semCaptura ? L", desistido" : L"");
     rg::semCaptura = false;
     rg::capJaFuncionou = false;
+    // issue #140: as janelas recusadas antes (e o "um app recusou") ficavam guardadas; logo depois do reinício, ainda sem
+    // nenhuma captura aberta, o vidro via só recusas e desistia de novo em 3 s ("aparece por um segundo e volta o sólido")
+    rg::capFailed.clear();
+    rg::appRecusada = false;
     if (rg::active) rg::SetActive(false);  // fecha todas as capturas; o Reload abre de novo
     Reload();
 }
@@ -1399,7 +1741,39 @@ void backdrop::Reload() {
     s.tintK = std::clamp(s.tintK, 0.f, 1.f);
     s.real = s.liquid && !s.reduce && shell::Setting(L"vidro_real", L"1") == L"1" && !rg::semCaptura;  // aparece nas gravações (montado pelas janelas)
     // modo jogo (jogo.cpp): o vidro real remontava o fundo a cada quadro do jogo atrás das peças; fica o vidro comum
-    if (jogo::Ativo()) s.real = false;
+    if (jogo::VidroPausado()) s.real = false;
+    rg::g_semRitmo = shell::Setting(L"vidro_ritmo", L"1") == L"0";
+    // modo leve (leve.cpp: PC fraco ou na bateria): também sem o vidro real, e o fosco sem o desfoque extra (MakeFrost)
+    leve::Atualizar();
+    bool leveMudou = g_leveFosco != leve::Ativo();
+    {   // issue #335: transparência do Windows ligou ou desligou (Economia de energia): o fosco é refeito
+        bool st = backdrop::SemTransparencia();
+        if (st != g_semTransp) { leveMudou = true; Log(L"vidro: transparência do Windows %ls", st ? L"desligada (economia de energia ou ajuste): fosco em cinza sólido" : L"de volta"); }
+        g_semTransp = st;
+    }
+    g_leveFosco = leve::Ativo();
+    if (g_leveFosco) s.real = false;
+    // issue #31: o log só dizia "estava desligado" e parecia defeito; agora diz quem segurou o vidro real
+    {
+        bool pedido = s.liquid && !s.reduce && shell::Setting(L"vidro_real", L"1") == L"1";
+        static int ultimo = -1;
+        int motivo = !pedido || s.real ? 0 : rg::semCaptura ? 1 : jogo::VidroPausado() ? 2 : 3;
+        if (motivo != ultimo && motivo)
+            Log(L"vidro real: ligado nos ajustes, mas fica fosco (%ls)",
+                motivo == 1 ? L"a captura de janelas falhou nesta sessão" : motivo == 2 ? L"modo jogo" : L"modo leve ligado");
+        ultimo = motivo;
+    }
+    {   // issues #138 e #140: com "Efeitos de transparência" do Windows desligado, o desfoque do DWM (HostBackdropBrush) vira
+        // uma cor sólida: o fosco do Dock, da barra, das notificações e dos painéis fica sólido, e parecia defeito do vidro
+        DWORD v = 1, n = sizeof(v);
+        bool semTransp = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                      L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS && v == 0;
+        static int ultimoT = -1;
+        if ((int)semTransp != ultimoT && semTransp) Log(L"vidro: \"Efeitos de transparência\" do Windows está desligado: o fosco fica sólido");
+        ultimoT = semTransp;
+    }
+    if (leveMudou && g_comp)  // o fosco é refeito com a receita nova (Apply põe na peça)
+        for (auto& [h, e] : g_entries) if (e.liquidBuilt) { try { e.baseBrush = MakeFrost(); } catch (...) {} }
     g_style = s;
     if (g_comp) rg::SetActive(s.real);
     // menus (barra de menus, Dock, Central): mais opacos que os painéis, para ler bem
@@ -1427,6 +1801,10 @@ void backdrop::Reload() {
 
 float backdrop::AdjustAlpha(float a) {
     const auto& st = g_style;
+    // Sem tinta pedida (a janela das peças, a folga do brilho da Siri): continua sem tinta. Com a tinta no máximo ou
+    // "Reduzir transparência", o 0 virava 70-97 % e a janela inteira ficava um retângulo preto (issue #71, Sequoia,
+    // reduzir=1, tinta 1.00).
+    if (a <= 0.001f) return 0.f;
     // tinta do vidro: 0 = mais transparente, 0,5 = a de cada janela, 1 = bem mais opaco
     // 0 = totalmente transparente (17/11/2026, o usuário: "deixe o slider fazer ele ficar totalmente transparente");
     // antes o mínimo ainda deixava 35 % da tinta
@@ -1551,6 +1929,7 @@ void backdrop::Fade(HWND h, float opacity, float scale, float cx, float cy) {
     auto it = g_entries.find(h);
     if (it == g_entries.end()) return;
     auto& e = it->second;
+    try { e.root.StopAnimation(L"Opacity"); e.root.StopAnimation(L"Scale"); } catch (...) {}  // uma de FadeAnim ainda andando
     e.root.Opacity(std::clamp(opacity, 0.f, 1.f));
     e.root.CenterPoint({ cx, cy, 0 });
     e.root.Scale({ scale, scale, 1 });
@@ -1561,6 +1940,46 @@ void backdrop::SetPlain(HWND h, bool plain) {
     if (it == g_entries.end() || it->second.plain == plain) return;
     it->second.plain = plain;
     try { Apply(it->second); } catch (...) {}
+}
+
+// a mola inteira pela Composição (quadros-chave a cada passoMs, retos entre eles): o DWM toca no ritmo da tela, e a
+// thread da interface ocupada (o gênio do Dock, um menu) não faz o painel pular quadros
+void backdrop::FadeAnim(HWND h, float cx, float cy, const std::vector<float>& escala, const std::vector<float>& opac, float passoMs) {
+    auto it = g_entries.find(h);
+    if (it == g_entries.end() || escala.size() < 2 || opac.size() < 2) return;
+    auto& e = it->second;
+    try {
+        e.root.CenterPoint({ cx, cy, 0 });
+        auto lin = g_comp.CreateLinearEasingFunction();
+        auto o = g_comp.CreateScalarKeyFrameAnimation();
+        auto sv = g_comp.CreateVector3KeyFrameAnimation();
+        size_t n = std::min(escala.size(), opac.size());
+        for (size_t i = 0; i < n; i++) {
+            float p = (float)i / (float)(n - 1);
+            o.InsertKeyFrame(p, std::clamp(opac[i], 0.f, 1.f), lin);
+            sv.InsertKeyFrame(p, { escala[i], escala[i], 1 }, lin);
+        }
+        auto dur = std::chrono::milliseconds(std::max(1, (int)std::lround((n - 1) * passoMs)));
+        o.Duration(dur); sv.Duration(dur);
+        e.root.StartAnimation(L"Opacity", o);
+        e.root.StartAnimation(L"Scale", sv);
+    } catch (...) {
+        Fade(h, opac.back(), escala.back(), cx, cy);
+    }
+}
+
+// some sozinho na Composição (o DWM anima): vale mesmo que esta thread fique ocupada (a ação escolhida no menu)
+void backdrop::FadeOutAnim(HWND h, int ms) {
+    auto it = g_entries.find(h);
+    if (it == g_entries.end()) return;
+    try {
+        auto a = g_comp.CreateScalarKeyFrameAnimation();
+        a.InsertKeyFrame(1.f, 0.f, g_comp.CreateCubicBezierEasingFunction({ 0.3f, 0.f }, { 0.6f, 1.f }));
+        a.Duration(std::chrono::milliseconds(std::max(1, ms)));
+        it->second.root.StartAnimation(L"Opacity", a);
+    } catch (...) {
+        it->second.root.Opacity(0);
+    }
 }
 
 void backdrop::Set(HWND h, float w, float hgt, float radius, D2D1_COLOR_F tint) {
@@ -1647,7 +2066,8 @@ void backdrop::SetPieces(HWND h, float w, float hgt, const std::vector<Piece>& p
     bool same = e.hasSet && e.w == w && e.h == hgt && e.pieces.size() == pieces.size() && !memcmp(&e.pieceTint, &tint, sizeof(tint)) &&
                 std::equal(pieces.begin(), pieces.end(), e.pieces.begin(), [](const Piece& a, const Piece& b) {
                     return !memcmp(&a.r, &b.r, sizeof(a.r)) && a.radius == b.radius && a.goo == b.goo && !memcmp(&a.cap, &b.cap, sizeof(a.cap)) &&
-                           a.capR == b.capR && a.broken == b.broken && a.circ.size() == b.circ.size() &&
+                           a.capR == b.capR && a.broken == b.broken && a.notch == b.notch && a.notchRt == b.notchRt && a.notchRb == b.notchRb &&
+                           a.circ.size() == b.circ.size() &&
                            (a.circ.empty() || !memcmp(a.circ.data(), b.circ.data(), a.circ.size() * sizeof(D2D1_ELLIPSE)));
                 });
     if (same) {

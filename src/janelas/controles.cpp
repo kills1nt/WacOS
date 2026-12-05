@@ -7,7 +7,9 @@
 // Cada controle é subclassificado e desenhado por nós (Direct2D num DC, com antisserrilhado); o
 // comportamento continua o do Windows. Desfazer (o Shell sai): tudo volta ao original.
 #define NOMINMAX
+#define SEMAFORO_SEM_ESPERA  // antes dos includes, igual nos dois .cpp da DLL (semaforo.h)
 #include <windows.h>
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <windowsx.h>
 #include <commctrl.h>
 #include <uxtheme.h>
@@ -167,7 +169,7 @@ struct Canvas {
               DWRITE_FONT_WEIGHT w = DWRITE_FONT_WEIGHT_NORMAL, bool wrap = false) {
         if (!g_dw || s.empty()) return;
         IDWriteTextFormat* tf = nullptr;
-        if (FAILED(g_dw->CreateTextFormat(g_face.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) return;
+        if (FAILED(cjk::Format(g_dw, g_face.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) return;
         if (!wrap) {  // a SF Pro é mais larga que a fonte do Windows: encolhe até 85% para caber no controle
             IDWriteTextLayout* lay = nullptr;
             if (SUCCEEDED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, 10000, 1000, &lay))) {
@@ -176,7 +178,7 @@ struct Canvas {
                 if (m.widthIncludingTrailingWhitespace > avail && avail > 0) {
                     float k = std::max(0.85f, avail / m.widthIncludingTrailingWhitespace);
                     tf->Release(); tf = nullptr;
-                    if (FAILED(g_dw->CreateTextFormat(g_face.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * k, L"pt-br", &tf))) return;
+                    if (FAILED(cjk::Format(g_dw, g_face.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size * k, L"pt-br", &tf))) return;
                 }
             }
         }
@@ -368,7 +370,7 @@ void PaintTab(HWND h, HDC dc) {
         names[i] = t;
         // largura aproximada pelo DirectWrite
         IDWriteTextFormat* tf = nullptr; IDWriteTextLayout* lay = nullptr; float w = 40 * s;
-        if (g_dw && SUCCEEDED(g_dw->CreateTextFormat(g_face.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fs, L"pt-br", &tf))) {
+        if (g_dw && SUCCEEDED(cjk::Format(g_dw, g_face.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fs, L"pt-br", &tf))) {
             if (SUCCEEDED(g_dw->CreateTextLayout(t.c_str(), (UINT32)t.size(), tf, 2000, 100, &lay))) { DWRITE_TEXT_METRICS m; lay->GetMetrics(&m); w = m.widthIncludingTrailingWhitespace; lay->Release(); }
             tf->Release();
         }
@@ -535,7 +537,7 @@ void PaintGroups(HWND dlg, HDC dc) {
         if (!t.empty()) {
             float tw = 0;
             IDWriteTextFormat* tf = nullptr; IDWriteTextLayout* lay = nullptr;
-            if (g_dw && SUCCEEDED(g_dw->CreateTextFormat(g_face.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fs * 0.92f, L"pt-br", &tf))) {
+            if (g_dw && SUCCEEDED(cjk::Format(g_dw, g_face.c_str(), nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, fs * 0.92f, L"pt-br", &tf))) {
                 if (SUCCEEDED(g_dw->CreateTextLayout(t.c_str(), (UINT32)t.size(), tf, 2000, 100, &lay))) { DWRITE_TEXT_METRICS m; lay->GetMetrics(&m); tw = m.width; lay->Release(); }
                 tf->Release();
             }
@@ -583,6 +585,15 @@ struct Alert {
     SIZE before{};                          // tamanho do cliente original (para desfazer)
 };
 std::map<HWND, Alert> g_alerts;
+// Tira o alerta da lista e solta o ícone grande do app (SHDefExtractIcon/ExtractIconEx criam um ícone novo a cada
+// caixa de mensagem; sem o DestroyIcon, cada alerta deixava um objeto USER para trás dentro do programa)
+bool EraseAlert(HWND h) {
+    auto it = g_alerts.find(h);
+    if (it == g_alerts.end()) return false;
+    if (it->second.app) DestroyIcon(it->second.app);
+    g_alerts.erase(it);
+    return true;
+}
 
 const float AW = 260, APAD = 20, AICON = 64, ABTN = 28, AGAP = 8;
 // Leopard (alerta do 10.5): 420 de largura, ícone de 64 em (24, 15), o texto a 104 da borda (negrito 13 e 11 embaixo),
@@ -591,7 +602,7 @@ const float LW = 420, LTX = 104, LTOP = 15, LBTN = 21;
 float TextWidthD(const std::wstring& s, float size) {
     if (s.empty() || !g_dw) return 0;
     IDWriteTextFormat* tf = nullptr; IDWriteTextLayout* lay = nullptr; float w = 0;
-    if (SUCCEEDED(g_dw->CreateTextFormat(g_face.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) {
+    if (SUCCEEDED(cjk::Format(g_dw, g_face.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) {
         if (SUCCEEDED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, 4000, 400, &lay))) { DWRITE_TEXT_METRICS m; lay->GetMetrics(&m); w = m.widthIncludingTrailingWhitespace; lay->Release(); }
         tf->Release();
     }
@@ -618,7 +629,7 @@ bool IsMessageBox(HWND dlg) {
 float TextHeight(const std::wstring& s, float size, DWRITE_FONT_WEIGHT w, float width) {
     if (s.empty() || !g_dw) return 0;
     IDWriteTextFormat* tf = nullptr; IDWriteTextLayout* lay = nullptr; float h = 0;
-    if (SUCCEEDED(g_dw->CreateTextFormat(g_face.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) {
+    if (SUCCEEDED(cjk::Format(g_dw, g_face.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf))) {
         tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         if (SUCCEEDED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), tf, width, 4000, &lay))) { DWRITE_TEXT_METRICS m; lay->GetMetrics(&m); h = m.height; lay->Release(); }
         tf->Release();
@@ -702,6 +713,7 @@ void MakeAlert(HWND dlg) {
     AdjustWindowRectExForDpi(&want, GetWindowLongW(dlg, GWL_STYLE), FALSE, GetWindowLongW(dlg, GWL_EXSTYLE), GetDpiForWindow(dlg));
     int ww = want.right - want.left, wh = want.bottom - want.top;
     int cx = (wr.left + wr.right) / 2, cy = (wr.top + wr.bottom) / 2;
+    EraseAlert(dlg);  // montado de novo: o ícone anterior sai
     g_alerts[dlg] = a;
     SetWindowPos(dlg, nullptr, cx - ww / 2, cy - wh / 2, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -775,7 +787,7 @@ LRESULT CALLBACK CtlProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR
     int type = (int)ref;
     switch (m) {
     case WM_SETFONT: return DefSubclassProc(h, m, (WPARAM)MacFont((HFONT)w), l);  // o diálogo põe a fonte depois de criar
-    case WM_NCDESTROY: RemoveWindowSubclass(h, CtlProc, SUB_ID); g_segments.erase(h); g_alerts.erase(h); break;
+    case WM_NCDESTROY: RemoveWindowSubclass(h, CtlProc, SUB_ID); g_segments.erase(h); EraseAlert(h); break;
     }
     if (type == 0) return DefSubclassProc(h, m, w, l);  // texto fixo, controle deslizante...: só a fonte
     if (type == T_DIALOG) {
@@ -913,7 +925,7 @@ void controles::Unstyle(HWND top) {
         SetWindowPos(c, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     };
     RemovePropW(top, L"MacCtl");
-    if (g_alerts.erase(top)) {  // alerta: os textos do Windows voltam (o tamanho fica)
+    if (EraseAlert(top)) {  // alerta: os textos do Windows voltam (o tamanho fica)
         if (HWND t = GetDlgItem(top, 0xFFFF)) ShowWindow(t, SW_SHOW);
         if (HWND i = GetDlgItem(top, 20)) ShowWindow(i, SW_SHOW);
     }

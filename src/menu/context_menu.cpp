@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include "../comum/fonte_cjk.h" // a reserva para coreano, japonês e chinês
 #include <windowsx.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -19,12 +20,15 @@
 #include <cstdarg>
 #include <cmath>
 #include "context_menu.h"
+#include "../comum/semaforo.h"  // semaforo::Leopard(): a fonte do tema Mac OS X
 #include <d3d11.h>
+#include "../comum/gpu.h"
 #include <d2d1_1.h>
 #include <d2d1effects.h>
 #include <DispatcherQueue.h>
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.System.h>
@@ -159,6 +163,8 @@ struct MItem {
     std::vector<MItem> sub;
     wchar_t icon = 0;
     UINT32 swatch = 0;    // amostra de cor na coluna do ícone (ctxmenu::Item::swatch)
+    std::vector<BYTE> imgPx;  // imagem na coluna do ícone (ctxmenu::Item::imgPx)
+    UINT img = 0;
     std::vector<ctxmenu::Dot> dots;
     HMENU src = nullptr;  // submenu original, relido ao abrir (extensões que completam depois)
     bool search = false;  // WacOS design: the "Find a command" field at the top of menu bar menus
@@ -405,6 +411,8 @@ struct Level {
     wuc::Desktop::DesktopWindowTarget target{ nullptr };
     wuc::ContainerVisual root{ nullptr };
     wuc::CompositionDrawingSurface contentS{ nullptr }, shadowS{ nullptr };
+    wuc::SpriteVisual backV{ nullptr };  // o desfoque do Windows atrás do desenho
+    bool ext = false;  // o Shell pôs o Liquid Glass do Dock atrás deste menu (menu_vidro=1): sem desfoque próprio
 };
 
 struct Session {
@@ -508,7 +516,8 @@ static bool Golden() { bool t = Tahoe(); return t && !Wac() && (g_glassSet ? g_g
 // vai de uma borda à outra, sem cantos (como no 10.5)
 static bool Leopard() { bool t = Tahoe(); return !t && (g_glassSet ? g_glass.leopard : g_fileLeopard); }
 static bool GoldenIcon(const std::wstring& l) {
-    // macOS 27: o menu da Apple tem símbolo nestes
+    // macOS 27: o menu da Apple tem símbolo nestes. (O if estava no fim do comentário da linha do for: o laço
+    // devolvia false no 1º item e nenhum item ganhava símbolo no Golden Gate.)
     for (const wchar_t* k : { L"Ajustes", L"Settings", L"System Settings", L"Preferências", L"Preferences", L"Sobre Este", L"About This", L"App Store", L"Microsoft Store" })
         if (l.rfind(k, 0) == 0) return true;
     return false;
@@ -628,6 +637,28 @@ static bool g_wcTried, g_wcOk;
 const float CARD_R_TAHOE = 12;  // raio do canto do menu (DIP)
 #define CARD_R (Wac() ? 12.f : Golden() ? 11.f : CARD_R_TAHOE)  // Arke: floating surfaces r_12  // macOS 27: 11 (medido)
 
+// Dispositivos D3D/D2D do vidro do menu criados numa thread (o aquecimento do Shell): o D3D11CreateDevice passa pelo
+// driver, e o da NVIDIA (captura do ShadowPlay) grava em disco ao criar; com o disco ocupado a interface do Shell
+// parou 17,6 s aqui e o vigia reiniciou o Shell (pilhas de 22/11/2026 20:01, issue #32). O compositor continua na
+// thread da janela (CompReady); só o dispositivo vem pronto.
+static std::atomic<int> g_preEstado{ 0 };  // 0 nada, 1 criando, 2 pronto, 3 falhou
+static ID2D1Device* g_preD2d;
+static void PreparaDispositivo() {
+    if (g_preEstado.exchange(1)) return;
+    std::thread([] {
+        ID3D11Device* d3d = nullptr; IDXGIDevice* dx = nullptr; ID2D1Factory1* f1 = nullptr; ID2D1Device* d2 = nullptr;
+        if (SUCCEEDED(gpu::CriarNaTela(D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &d3d, nullptr)) &&  // a placa da tela (comum/gpu.h)
+            SUCCEEDED(d3d->QueryInterface(IID_PPV_ARGS(&dx))) &&
+            SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, (void**)&f1)))
+            f1->CreateDevice(dx, &d2);
+        if (f1) f1->Release();
+        if (dx) dx->Release();
+        if (d3d) d3d->Release();
+        g_preD2d = d2;
+        g_preEstado = d2 ? 2 : 3;
+    }).detach();
+}
+
 static bool CompReady() {
     if (g_wcTried) return g_wcOk;
     g_wcTried = true;
@@ -637,13 +668,16 @@ static bool CompReady() {
             winrt::check_hresult(CreateDispatcherQueueController(o, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(winrt::put_abi(g_wdq))));
         }
         g_wc = wuc::Compositor();
+        if (g_preEstado == 2 && g_preD2d) { g_wd2d = g_preD2d; g_preD2d = nullptr; }  // veio pronto da thread
+        else {
         ID3D11Device* d3d = nullptr;
-        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr));
+        winrt::check_hresult(gpu::CriarNaTela(D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &d3d, nullptr));
         IDXGIDevice* dx = nullptr; d3d->QueryInterface(IID_PPV_ARGS(&dx));
         ID2D1Factory1* f1 = nullptr;
         winrt::check_hresult(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), nullptr, (void**)&f1));
         winrt::check_hresult(f1->CreateDevice(dx, &g_wd2d));
         dx->Release(); d3d->Release(); f1->Release();
+        }
         auto ci = g_wc.as<ABI::Windows::UI::Composition::ICompositorInterop>();
         winrt::check_hresult(ci->CreateGraphicsDevice(g_wd2d, reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(g_wgfx))));
         g_wcOk = true;
@@ -738,6 +772,7 @@ static bool SetupComp(Level& L) {
         auto content = g_wc.CreateSpriteVisual();
         content.Size({ L.mw, L.mh });
         content.Brush(g_wc.CreateSurfaceBrush(L.contentS));
+        L.backV = back;
         card.Children().InsertAtTop(back);
         card.Children().InsertAtTop(content);
         L.root.Children().InsertAtTop(shadowV);
@@ -790,7 +825,7 @@ static float TextWidth(IDWriteTextFormat* tf, const std::wstring& s) {
 
 static IDWriteTextFormat* MakeFormat(float size, DWRITE_FONT_WEIGHT w) {
     IDWriteTextFormat* tf = nullptr;
-    g_dw->CreateTextFormat(g_font.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
+    cjk::Format(g_dw, g_font.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf);
     tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     IDWriteInlineObject* ell = nullptr;
@@ -802,6 +837,35 @@ static IDWriteTextFormat* MakeFormat(float size, DWRITE_FONT_WEIGHT w) {
 }
 
 static void DrawLevel(Session& s, int li);
+
+// ---- Liquid Glass do Shell atrás do menu (Ajustes > Transparência e Efeitos > "Menus de vidro", menu_vidro=1)
+// O vidro real (refração, o mesmo do Dock) só existe no Shell: ele põe uma janela de vidro logo atrás deste menu e o
+// menu tira o desfoque próprio, ficando só com uma tinta leve. Protocolo em shell/menus.cpp (menus::VidroMsg).
+// Sem o Shell, com a opção desligada ou sem resposta: o vidro de sempre.
+static int g_fadeMs = 160;
+static UINT VidroMsgId() { static UINT m = RegisterWindowMessageW(L"WacOSMenuVidro"); return m; }
+static LPARAM VidroParam(const Level& L, int code, bool dark) {
+    ULONG_PTR r = (ULONG_PTR)(code & 3) | (dark ? 4 : 0) | ((ULONG_PTR)(L.margin & 0xFFF) << 4) |
+                  ((ULONG_PTR)((int)lroundf(CARD_R * L.scale) & 0xFFF) << 16);
+    if (sizeof(ULONG_PTR) >= 8) r |= (ULONG_PTR)(g_fadeMs & 0xFFF) << 16 << 12;
+    return (LPARAM)r;
+}
+static bool AskShellGlass(const Level& L, bool dark) {
+    if (!L.comp || !Tahoe() || sizeof(ULONG_PTR) < 8 || !VidroMsgId()) return false;
+    HWND sh = FindWindowW(L"ShellMensagens", nullptr);
+    if (!sh) return false;
+    DWORD_PTR r = 0;
+    return SendMessageTimeoutW(sh, VidroMsgId(), (WPARAM)L.hwnd, VidroParam(L, 1, dark), SMTO_ABORTIFHUNG, 250, &r) && r == 1;
+}
+static void TellShellGlass(const Level& L, int code) {
+    if (!L.ext) return;
+    HWND sh = FindWindowW(L"ShellMensagens", nullptr);
+    if (!sh) return;
+    // menu do próprio Shell (Dock, mesa): na hora, sem fila. Postado, o aviso só era lido depois da ação escolhida
+    // (que roda nesta mesma thread), e o vidro ficava na tela sem o menu enquanto ela rodava.
+    if (GetWindowThreadProcessId(sh, nullptr) == GetCurrentThreadId()) SendMessageW(sh, VidroMsgId(), (WPARAM)L.hwnd, VidroParam(L, code, false));
+    else PostMessageW(sh, VidroMsgId(), (WPARAM)L.hwnd, VidroParam(L, code, false));
+}
 
 // Abre um nível. Raiz: no ponteiro. Submenu: ao lado do item pai (parentWin/itemTop em pixels de tela).
 static LARGE_INTEGER g_tShow;  // início do ctxmenu::Show / ShowItems (medição)
@@ -824,7 +888,11 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
             d = { wr.left + (LONG)(pk & 0xFFFF), wr.top + (LONG)((pk >> 16) & 0xFFFF), wr.left + (LONG)((pk >> 16 >> 16) & 0xFFFF), wr.top + (LONG)((pk >> 16 >> 16 >> 16) & 0xFFFF) };
             if (IntersectRect(&x, &d, &mi.rcMonitor) && EqualRect(&x, &d)) {  // na tela (oculto: fica fora dela)
                 int gap = (int)(4 * sc);
+                // issue #362: menu da barra de menus (raiz aberta logo abaixo do topo da tela) fica embaixo do título,
+                // como no Mac, por cima do Dock do lado. Andando para o lado do Dock, a maçã abria longe do ícone
+                bool daBarra = !parentWin && anchor.y - mi.rcMonitor.top < (LONG)(60 * sc);
                 if (d.right - d.left >= d.bottom - d.top) { if (d.top > (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2) wa.bottom = std::min<LONG>(wa.bottom, d.top - gap); }
+                else if (daBarra) {}
                 else if (d.left < (mi.rcMonitor.left + mi.rcMonitor.right) / 2) wa.left = std::max<LONG>(wa.left, d.right + gap);
                 else wa.right = std::min<LONG>(wa.right, d.left - gap);
                 if (wa.bottom - wa.top < 200 || wa.right - wa.left < 200) wa = mi.rcWork;  // não sobra lugar: como antes
@@ -835,18 +903,18 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
     L.tf = MakeFormat(M::FONT * sc, DWRITE_FONT_WEIGHT_NORMAL);
     L.tfHdr = MakeFormat(M::HDR_FONT * sc, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     if (Tahoe() && !g_plain)
-        for (auto& m : *items) if (!m.sep && !m.header && !m.search && !m.icon && !m.swatch && m.dots.empty() && (!Golden() || GoldenIcon(m.label))) m.icon = ctxmenu::AutoIcon(m.label);
+        for (auto& m : *items) if (!m.sep && !m.header && !m.search && !m.icon && !m.img && !m.swatch && m.dots.empty() && (!Golden() || GoldenIcon(m.label))) m.icon = ctxmenu::AutoIcon(m.label);
     bool hasCheck = false, hasSub = false, hasIcon = false;
     float maxW = 0, maxShort = 0;
     for (auto& m : *items) {
-        hasCheck |= m.checked; hasSub |= HasSub(m); hasIcon |= m.icon != 0 || m.swatch != 0;  // a amostra usa a coluna do ícone
+        hasCheck |= m.checked; hasSub |= HasSub(m); hasIcon |= m.icon != 0 || m.img != 0 || m.swatch != 0;  // a amostra usa a coluna do ícone
         if (!m.sep) maxW = std::max(maxW, TextWidth(m.header ? L.tfHdr : L.tf, m.label));
         if (!m.dots.empty()) maxW = std::max(maxW, (m.dots.size() * DOT_PITCH + 4) * sc);
         if (!m.shortcut.empty()) maxShort = std::max(maxShort, TextWidth(L.tf, m.shortcut));
     }
     if (maxShort > 0) maxW += maxShort + 28 * sc;  // atalhos alinhados à direita, como na barra de menus do Mac
     if (hasIcon) {  // ícones do Tahoe: coluna de ícones à esquerda, texto depois dela
-        g_dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (Wac() ? 15.f : 13.f) * sc, L"", &L.tfIcon);
+        cjk::Format(g_dw, L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (Wac() ? 15.f : 13.f) * sc, L"", &L.tfIcon);
         if (L.tfIcon) { L.tfIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); L.tfIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     }
     bool hasSearch = !items->empty() && (*items)[0].search;
@@ -900,6 +968,10 @@ static void OpenLevel(Session& s, std::vector<MItem>* items, POINT anchor, const
                                  WS_POPUP, x, top, w, h, s.owner, nullptr, g_inst, nullptr);
     }
     if (!L.comp) ApplyEffects(L.hwnd, s.dark);  // antes de mostrar: aplicar depois deixava o menu em branco às vezes
+    if (L.comp && AskShellGlass(L, s.dark)) {  // o vidro do Shell já está atrás: o desfoque do Windows sai
+        L.ext = true;
+        try { if (L.backV) L.backV.IsVisible(false); } catch (...) {}
+    }
     s.levels.push_back(L);
     if (L.comp) DrawLevel(s, (int)s.levels.size() - 1);  // desenha antes de aparecer
     ShowWindow(L.hwnd, SW_SHOWNOACTIVATE);
@@ -922,6 +994,7 @@ static void CloseLevelsAfter(Session& s, int li) {
         if (L.tf) L.tf->Release();
         if (L.tfHdr) L.tfHdr->Release();
         if (L.tfIcon) L.tfIcon->Release();
+        TellShellGlass(L, 0);
         DestroyWindow(L.hwnd);
         s.levels.pop_back();
     }
@@ -1017,8 +1090,16 @@ static void OnMouseMove(Session& s, int li, POINT pt) {
     }
 }
 
+// O soltar do mesmo clique que abriu o menu (quem abre no apertar: os Ajustes) não escolhe nada. Perto da borda de
+// baixo da tela o menu abre para cima, por cima do ponteiro, e o soltar escolhia o item que ficou embaixo dele: o menu
+// "abria e fechava" sem dar para escolher (Cantos Ativos, issue #40). Como no Mac: só vale se o ponteiro andou.
+static DWORD g_openTick; static POINT g_openPt;
 static void OnButtonUp(Session& s, int li, POINT pt) {
     Level& L = s.levels[li];
+    if (li == 0 && GetTickCount() - g_openTick < 500 && abs(pt.x - g_openPt.x) <= 3 && abs(pt.y - g_openPt.y) <= 3) {
+        Log(L"  soltar do clique que abriu o menu: ignorado");
+        return;
+    }
     int i = HitItem(L, pt);
     Log(L"  clique solto no nível %d, item %d", li, i);
     if (i < 0) return;
@@ -1114,8 +1195,9 @@ static void DrawLevel(Session& s, int li) {
     if (Tahoe()) bg = dk ? D2D1::ColorF(0.165f, 0.165f, 0.172f, 0.85f) : D2D1::ColorF(0.96f, 0.96f, 0.965f, 0.77f);
     if (g_glass.alpha) bg.a = g_glass.alpha(bg.a);
     // macOS 27 Golden Gate: o menu de contexto é vidro fosco (leitoso), não o Liquid Glass transparente do Dock
-    // more see-through than before (0.88): on the Mac the blurred content shows clearly behind the menu
-    if (Golden()) { bg = dk ? D2D1::ColorF(0.19f, 0.185f, 0.185f, 0.66f) : D2D1::ColorF(0.96f, 0.955f, 0.95f, 0.66f); }
+    if (Golden()) { bg = dk ? D2D1::ColorF(0.17f, 0.165f, 0.165f, 0.88f) : D2D1::ColorF(0.95f, 0.945f, 0.94f, 0.84f); }
+    // Liquid Glass do Shell atrás (menu_vidro=1): a tinta forte fica no vidro, aqui só um véu para o texto
+    if (L.ext) bg = dk ? D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.26f) : D2D1::ColorF(0.98f, 0.98f, 0.985f, 0.30f);
     const bool leo = Leopard();
     if (leo) bg = D2D1::ColorF(1, 1, 1, 0.94f);  // Leopard: sempre claro (o 10.5 não tinha modo escuro)
     ID2D1SolidColorBrush *text, *dim, *sep, *hdr, *accent, *white;
@@ -1230,6 +1312,15 @@ static void DrawLevel(Session& s, int li) {
             wchar_t g[2] = { m.icon, 0 };
             rt->DrawTextW(g, 1, L.tfIcon, D2D1::RectF((IconCx() - 10) * sc, r.top, (IconCx() + 10) * sc, r.bottom), ark && iconBr && !m.disabled ? iconBr : fg);  // Arke: icons muted
         }
+        if (m.img && !m.checked) {  // imagem (ícone do app): 16 pt na coluna do ícone
+            ID2D1Bitmap* bm = nullptr;
+            D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(m.img, m.img), m.imgPx.data(), m.img * 4, bp, &bm))) {
+                rt->DrawBitmap(bm, D2D1::RectF((IconCx() - 8) * sc, cy - 8 * sc, (IconCx() + 8) * sc, cy + 8 * sc),
+                               m.disabled ? 0.4f : 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                bm->Release();
+            }
+        }
         if (m.swatch && !m.checked) {  // amostra de cor: quadradinho de 12 com canto 3 e contorno fino
             D2D1_ROUNDED_RECT sw{ D2D1::RectF((IconCx() - 6) * sc, cy - 6 * sc, (IconCx() + 6) * sc, cy + 6 * sc), 3 * sc, 3 * sc };
             ID2D1SolidColorBrush* c = nullptr;
@@ -1294,8 +1385,6 @@ static void DrawLevel(Session& s, int li) {
 }
 
 // Animação de saída no estilo macOS: o item escolhido pisca uma vez e o menu some em fade.
-static int g_fadeMs = 160;
-
 static void Blink(Session& s) {
     for (int li = (int)s.levels.size() - 1; li >= 0; li--) {
         Level& L = s.levels[li];
@@ -1320,7 +1409,8 @@ static void FreeLevel(Level& L) {
     if (L.tf) L.tf->Release();
     if (L.tfHdr) L.tfHdr->Release();
     if (L.tfIcon) L.tfIcon->Release();
-    L.target = nullptr; L.root = nullptr; L.contentS = nullptr; L.shadowS = nullptr;
+    TellShellGlass(L, 0);
+    L.target = nullptr; L.root = nullptr; L.contentS = nullptr; L.shadowS = nullptr; L.backV = nullptr;
     if (IsWindow(L.hwnd)) DestroyWindow(L.hwnd);
 }
 
@@ -1346,6 +1436,7 @@ static bool FadeOutAsync(Session& s) {
             a.InsertKeyFrame(1.f, 0.f, g_wc.CreateCubicBezierEasingFunction({ 0.3f, 0.f }, { 0.6f, 1.f }));
             a.Duration(std::chrono::milliseconds(g_fadeMs));
             L.root.StartAnimation(L"Opacity", a);
+            TellShellGlass(L, 2);  // o vidro do Shell some junto
             SetWindowLongPtrW(L.hwnd, GWL_EXSTYLE, GetWindowLongPtrW(L.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT);  // cliques passam
             SetTimer(L.hwnd, T_DYING, g_fadeMs + 30, nullptr);
             g_dying.push_back(L);
@@ -1363,6 +1454,7 @@ static void FadeOut(Session& s) {
                 a.InsertKeyFrame(1.f, 0.f, g_wc.CreateCubicBezierEasingFunction({ 0.3f, 0.f }, { 0.6f, 1.f }));
                 a.Duration(std::chrono::milliseconds(g_fadeMs));
                 L.root.StartAnimation(L"Opacity", a);
+                TellShellGlass(L, 2);
             }
             PumpFor(g_fadeMs + 16);
         } catch (...) {}
@@ -1477,6 +1569,7 @@ static MItem* RunMenu(HWND owner, std::vector<MItem>& items, POINT pt) {
     if (s.search) { MItem f; f.search = true; items.insert(items.begin(), f); }
     s.base = &items; s.anchor = pt;
     g_ses = &s;
+    g_openTick = GetTickCount(); GetCursorPos(&g_openPt);
     OpenLevel(s, &items, pt, nullptr, 0);
     if (g_demo) { s.levels[0].hover = 2; Invalidate(s.levels[0]); }
     MSG msg;
@@ -1567,8 +1660,10 @@ static void PickFont() {
     IDWriteFontCollection* fc = nullptr;
     if (FAILED(g_dw->GetSystemFontCollection(&fc))) return;
     static const wchar_t* const macFams[] = { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI", nullptr };
+    // issue #283: no tema Mac OS X (Leopard), Lucida (a do Windows: Lucida Sans Unicode), não a SF do macOS novo
+    static const wchar_t* const leoFams[] = { L"Lucida Sans Unicode", L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI", nullptr };
     static const wchar_t* const arkeFams[] = { L"Segoe UI Variable Text", L"Segoe UI", nullptr };  // Arke's type
-    for (const wchar_t* const* p = Wac() ? arkeFams : macFams; *p; p++) {  // SF Pro só se instalada
+    for (const wchar_t* const* p = Wac() ? arkeFams : semaforo::Leopard() ? leoFams : macFams; *p; p++) {  // SF Pro só se instalada
         const wchar_t* f = *p;
         UINT32 idx; BOOL exists = FALSE;
         fc->FindFamilyName(f, &idx, &exists);
@@ -1618,12 +1713,20 @@ void ctxmenu::Warmup(HWND owner, const std::wstring& folder, const std::wstring&
 
 // O mesmo, numa thread própria: as extensões (DLLs) ficam carregadas no processo sem travar a janela por
 // ~0,4-0,9 s; o primeiro botão direito depois disso já sai em ~70 ms.
+static void CALLBACK TerminaVidro(HWND, UINT, UINT_PTR id, DWORD) {
+    if (g_preEstado == 1) return;  // a thread ainda está criando o dispositivo
+    KillTimer(nullptr, id);
+    if (g_wcTried) return;  // um menu já abriu e montou tudo
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+    bool ok = CompReady();
+    QueryPerformanceCounter(&b);
+    Log(L"vidro do menu pronto em %d ms na interface (%ls)", (int)((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart), ok ? L"ok" : L"sem composição");
+}
+
 void ctxmenu::WarmupAsync(const std::wstring& folder, const std::wstring& file) {
-    if (Tahoe()) {  // vidro do menu (D3D, D2D, composição): criado aqui, na thread da janela, e não no 1º menu
-        LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
-        bool ok = CompReady();
-        QueryPerformanceCounter(&b);
-        Log(L"vidro do menu pronto em %d ms (%ls)", (int)((b.QuadPart - a.QuadPart) * 1000 / f.QuadPart), ok ? L"ok" : L"sem composição");
+    if (Tahoe() && !g_wcTried) {  // vidro do menu (D3D, D2D, composição) antes do 1º menu: o dispositivo numa thread, o resto aqui
+        PreparaDispositivo();
+        SetTimer(nullptr, 0, 100, TerminaVidro);
     }
     std::thread([folder, file] {
         if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
@@ -1638,6 +1741,11 @@ void ctxmenu::WarmupAsync(const std::wstring& folder, const std::wstring& file) 
 
 ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
                               const std::vector<std::wstring>& paths, bool full) {
+    return Show(owner, pt, folder, paths, full, false);
+}
+
+ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
+                              const std::vector<std::wstring>& paths, bool full, bool interceptUninstall) {
     Result res;
     bool bg = paths.empty();
     ShellMenu sm;
@@ -1676,12 +1784,12 @@ ctxmenu::Result ctxmenu::Show(HWND owner, POINT pt, const std::wstring& folder,
         res.chosen = true;
         res.verb = VerbOf(sm, r->cmd);
         if (res.verb == L"rename" && !bg) res.rename = true;
-        else res.hr = InvokeCmd(owner, sm, r->cmd, pt, folder);
+        else if (!interceptUninstall || res.verb != L"uninstall") res.hr = InvokeCmd(owner, sm, r->cmd, pt, folder);
         Log(L"Executado: %ls (id %u) → %ls 0x%08X", res.verb.empty() ? L"(sem verbo)" : res.verb.c_str(), r->cmd,
             SUCCEEDED(res.hr) ? L"OK" : L"erro", (unsigned)res.hr);
     }
     g_active = nullptr;
-    if (showAll) return Show(owner, pt, folder, paths, true);  // menu novo: há extensões que só preenchem submenus uma vez
+    if (showAll) return Show(owner, pt, folder, paths, true, interceptUninstall);  // menu novo: há extensões que só preenchem submenus uma vez
     return res;
 }
 
@@ -1730,6 +1838,7 @@ static std::vector<MItem> ToMItems(const std::vector<ctxmenu::Item>& in) {
         m.shortcut = it.shortcut;
         m.icon = it.icon;
         m.swatch = it.swatch;
+        if (it.img && it.imgPx.size() == (size_t)it.img * it.img * 4) { m.img = it.img; m.imgPx = it.imgPx; }
         m.dots = it.dots;
         m.sub = ToMItems(it.sub);
         out.push_back(std::move(m));
