@@ -243,7 +243,7 @@ void Button(D2D1_RECT_F r, const std::wstring& label, bool primary, bool enabled
     if (primary && enabled) Fill(r, hover ? Rgb(20, 120, 245) : Rgb(0, 122, 255), rad);
     else {
         Fill(r, p.btn, rad);
-        br->SetColor(p.border); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad, rad), br, 1);
+        SetC(p.border); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad, rad), br, 1);
     }
     D2D1_COLOR_F c = primary && enabled ? Rgb(255, 255, 255) : enabled ? p.btnText : p.text2;
     Text(label, g_tfBtn, r, c);
@@ -255,7 +255,7 @@ void Paint() {
     if (!BeginPaint()) return;
     Pal p = P();
     Layout l = L();
-    rt->Clear(p.bg);
+    ClearBg(p.bg);
     if (g_memory) {
         Text(Tr(L"Seu sistema ficou sem memória para aplicativos."), g_tfBold, D2D1::RectF(l.head.left, l.head.top, l.head.right, l.head.top + 22), p.text);
         Text(Tr(L"Para evitar problemas com o computador, encerre os aplicativos que não estiver usando."), g_tfBody, D2D1::RectF(l.head.left, l.head.top + 24, l.head.right, l.head.bottom), p.text);
@@ -287,7 +287,7 @@ void Paint() {
         if (a.hung) Text(Tr(L"(Não Respondendo)"), g_tfRow, D2D1::RectF(tx + nw + 5, rr.top, right, rr.bottom), sel ? Rgb(255, 210, 205) : p.red);
     }
     rt->PopAxisAlignedClip();
-    br->SetColor(p.border);
+    SetC(p.border);
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l.list.left + 0.5f, l.list.top + 0.5f, l.list.right - 0.5f, l.list.bottom - 0.5f), GG ? 0.f : 5.f, GG ? 0.f : 5.f), br, 1);
     // rodapé
     Text(Tr(L"Você pode abrir esta janela pressionando Ctrl\u00A0+\u00A0Alt\u00A0+\u00A0Esc."), g_tfSmall, l.note, p.text2);
@@ -298,7 +298,7 @@ void Paint() {
         Fill(D2D1::RectF(0, 0, s.width, s.height), p.dim);
         D2D1_RECT_F sh = l.sheet;
         Fill(D2D1::RectF(sh.left, sh.top - 10, sh.right, sh.bottom), Dark() ? Rgb(58, 58, 60) : Rgb(246, 246, 246), 10);
-        br->SetColor(p.border); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(sh.left + 0.5f, sh.top - 10, sh.right - 0.5f, sh.bottom - 0.5f), 10, 10), br, 1);
+        SetC(p.border); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(sh.left + 0.5f, sh.top - 10, sh.right - 0.5f, sh.bottom - 0.5f), 10, 10), br, 1);
         if (ID2D1Bitmap* b = Icon(g_target.path)) { float cx = (sh.left + sh.right) / 2; rt->DrawBitmap(b, D2D1::RectF(cx - 24, sh.top + 14, cx + 24, sh.top + 62), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR); }
         std::wstring title, info;
         if (g_sheet == 1) {

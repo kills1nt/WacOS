@@ -191,7 +191,7 @@ void PaintGolden2(D2D1_SIZE_F sz, bool dark) {
     g_gh.clear();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
     D2D1_COLOR_F accent = Rgb(0, 136, 255), sep = dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.09f);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     Layout();
     g_scroll = std::clamp(g_scroll, 0.f, std::max(0.f, g_total - (sz.height - TB)));
     float X0 = SB;
@@ -232,7 +232,7 @@ void PaintGolden2(D2D1_SIZE_F sz, bool dark) {
             }
             if (it.video) Glyph(0xE714, D2D1::RectF(ir.left + 4, ir.bottom - 22, ir.left + 24, ir.bottom - 2), Rgb(255, 255, 255));
             if (g_fav.count(it.path)) Text(L"♥", g_tfBadge, D2D1::RectF(ir.left + 4, ir.bottom - 22, ir.left + 24, ir.bottom - 2), Rgb(255, 255, 255));
-            if (c.idx == g_sel) { br->SetColor(accent); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ir.left - 2, ir.top - 2, ir.right + 2, ir.bottom + 2), 10, 10), br, 3); }
+            if (c.idx == g_sel) { SetC(accent); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ir.left - 2, ir.top - 2, ir.right + 2, ir.bottom + 2), 10, 10), br, 3); }
         }
     }
     for (auto& hd : g_heads) {  // Anos / Meses
@@ -315,7 +315,7 @@ void PaintGolden2(D2D1_SIZE_F sz, bool dark) {
         R -= 16;
         D2D1_RECT_F z = group(73);
         D2D1_RECT_F a = D2D1::RectF(z.left, z.top, z.left + 36.5f, z.bottom), b = D2D1::RectF(z.left + 36.5f, z.top, z.right, z.bottom);
-        br->SetColor(text);
+        SetC(text);
         rt->DrawLine({ a.left + 11, cy }, { a.right - 11, cy }, br, 1.6f);
         IconPlus({ (b.left + b.right) / 2, cy }, text, 7);
         Fill(D2D1::RectF(z.left + 36.25f, cy - 9, z.left + 36.75f, cy + 9), sep);
@@ -355,7 +355,7 @@ void Paint() {
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
     if (EdOn()) { PaintEditor(sz, dark); EndPaint(); return; }  // editando uma foto
     if (BAR > 0) { PaintGolden2(sz, dark); EndPaint(); return; }
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     Layout();
     g_scroll = std::clamp(g_scroll, 0.f, std::max(0.f, g_total - (sz.height - TB)));
     // grade
@@ -380,7 +380,7 @@ void Paint() {
             }
             if (it.video) { wchar_t v[2] = { 0xE714, 0 }; Text(v, g_tfBadge, D2D1::RectF(r.left + 4, r.bottom - 22, r.left + 24, r.bottom - 2), Rgb(255, 255, 255)); }
             if (g_fav.count(it.path)) Text(L"♥", g_tfBadge, D2D1::RectF(r.left + 4, r.bottom - 22, r.left + 24, r.bottom - 2), Rgb(255, 255, 255));
-            if (c.idx == g_sel) { br->SetColor(Rgb(10, 132, 255)); rt->DrawRectangle(D2D1::RectF(r.left + 1.5f, r.top + 1.5f, r.right - 1.5f, r.bottom - 1.5f), br, 3); }
+            if (c.idx == g_sel) { SetC(Rgb(10, 132, 255)); rt->DrawRectangle(D2D1::RectF(r.left + 1.5f, r.top + 1.5f, r.right - 1.5f, r.bottom - 1.5f), br, 3); }
         }
     }
     for (auto& h : g_heads) {
@@ -536,7 +536,7 @@ void EditSave() {
 void PaintEditor(D2D1_SIZE_F sz, bool dark) {
     g_ehits.clear();
     D2D1_COLOR_F text = Rgb(245, 245, 247), gray = Rgb(152, 152, 157), yellow = Rgb(255, 204, 0);
-    rt->Clear(Rgb(18, 18, 18));
+    ClearBg(Rgb(18, 18, 18));
     const float PANEL = 270;
     // a foto
     float aw = sz.width - PANEL - 40, ah = sz.height - 90;
@@ -551,7 +551,7 @@ void PaintEditor(D2D1_SIZE_F sz, bool dark) {
             D2D1_COLOR_F dim = Rgb(0, 0, 0, 0.55f); D2D1_RECT_F ir = g_ed.imgRect;
             Fill(D2D1::RectF(ir.left, ir.top, ir.right, c.top), dim); Fill(D2D1::RectF(ir.left, c.bottom, ir.right, ir.bottom), dim);
             Fill(D2D1::RectF(ir.left, c.top, c.left, c.bottom), dim); Fill(D2D1::RectF(c.right, c.top, ir.right, c.bottom), dim);
-            br->SetColor(yellow); rt->DrawRectangle(c, br, 2);
+            SetC(yellow); rt->DrawRectangle(c, br, 2);
         }
     }
     // topo: Cancelar / nome / Salvar Cópia

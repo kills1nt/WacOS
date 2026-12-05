@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include "../comum/idioma.h"
+#include "../comum/semaforo.h"  // WacOS design (Arke): no iCloud wording
 
 namespace store {
 std::vector<std::unique_ptr<Note>> notes;
@@ -294,7 +295,7 @@ NFolder* store::FindFolder(const std::wstring& id) {
 }
 std::wstring store::FolderName(const std::wstring& id) {
     if (id == L"apagadas") return Tr(L"Apagadas Recentemente");
-    if (id == L"todas") return Tr(L"Todo o iCloud");
+    if (id == L"todas") return Tr(semaforo::Wac() && !semaforo::Leopard() ? L"Todas as notas" : L"Todo o iCloud");
     if (NFolder* f = FindFolder(id)) return Tr(f->name);
     return Tr(L"Notas");
 }

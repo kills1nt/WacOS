@@ -148,7 +148,7 @@ void PaintGolden() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     float S0 = g_hideSide ? 0.f : SB;
     if (!g_hideSide) {
         Fill(D2D1::RectF(0, 0, SB, sz.height), dark ? Rgb(43, 41, 40) : Rgb(237, 237, 236));
@@ -157,12 +157,12 @@ void PaintGolden() {
         GlassButton(nl, dark); GlassButton(tg, dark);
         {   // nova lista: a lista com o "+" no canto
             float cx = 289, cy = 26;
-            br->SetColor(text);
+            SetC(text);
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 8, cy - 7, cx + 7, cy + 7), 2.5f, 2.5f), br, 1.4f);
             rt->DrawEllipse(D2D1::Ellipse({ cx - 4, cy - 2.5f }, 1.2f, 1.2f), br, 1.1f); rt->DrawLine({ cx - 1.5f, cy - 2.5f }, { cx + 4, cy - 2.5f }, br, 1.3f);
             rt->DrawEllipse(D2D1::Ellipse({ cx - 4, cy + 2.5f }, 1.2f, 1.2f), br, 1.1f); rt->DrawLine({ cx - 1.5f, cy + 2.5f }, { cx + 2, cy + 2.5f }, br, 1.3f);
             Circle({ cx + 6, cy + 5.5f }, 4.6f, text, true);
-            br->SetColor(dark ? Rgb(60, 58, 57) : Rgb(245, 245, 245));
+            SetC(dark ? Rgb(60, 58, 57) : Rgb(245, 245, 245));
             rt->DrawLine({ cx + 3.6f, cy + 5.5f }, { cx + 8.4f, cy + 5.5f }, br, 1.3f); rt->DrawLine({ cx + 6, cy + 3.1f }, { cx + 6, cy + 7.9f }, br, 1.3f);
         }
         IconSidebar({ 333, 26 }, text);
@@ -175,13 +175,28 @@ void PaintGolden() {
             float x = i % 2 ? 186.5f : 17.5f, y = 53.5f + (i / 2) * 66.f;
             D2D1_RECT_F r = D2D1::RectF(x, y, x + 162.5f, y + 59);
             auto col = [](UINT32 c) { return Rgb((c >> 16) & 255, (c >> 8) & 255, c & 255); };
+            if (app2d::Arke()) {  // Arke: a flat card, the list's color only on its glyph; the chosen one in the accent wash
+                const arke::Look& k = AK();
+                bool on = g_sel == tiles[i].sel;
+                D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 8, 8), edge = D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 7.5f, 7.5f);
+                br->SetColor(k.dark ? k.overlay : k.surface); rt->FillRoundedRectangle(rr, br);
+                if (on) { br->SetColor(k.signalWash); rt->FillRoundedRectangle(rr, br); }
+                br->SetColor(on ? k.signalLine : k.line); rt->DrawRoundedRectangle(edge, br, 1);
+                wchar_t g[2] = { tiles[i].glyph, 0 };
+                bool gray = tiles[i].sel == S_ALL || tiles[i].sel == S_DONE;  // the gray lists: muted ink, not a darker gray
+                Text(g, g_tfIcon, D2D1::RectF(x + 8, y + 6, x + 32, y + 30), gray ? k.muted : col(tiles[i].bot));
+                Text(std::to_wstring(Count(tiles[i].sel)), g_tfCardNumG, D2D1::RectF(x, y + 6, x + 162.5f - 12, y + 32), arke::Alpha(k.ink, ARKE_MAPPED));
+                Text(tiles[i].sel == S_ALL ? TrPick(L"Todos", L"All") : Tr(tiles[i].name), g_tfCardG, D2D1::RectF(x + 10, y + 28, x + 158, y + 52), k.muted);
+                g_hits.push_back({ 1, tiles[i].sel, r });
+                continue;
+            }
             D2D1_GRADIENT_STOP st[2] = { { 0, col(tiles[i].top) }, { 1, col(tiles[i].bot) } };
             ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
             if (SUCCEEDED(rt->CreateGradientStopCollection(st, 2, &gs)) && SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({ r.left, r.top }, { r.right, r.bottom }), gs, &lb)))
                 rt->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), lb);
             if (lb) lb->Release();
             if (gs) gs->Release();
-            if (g_sel == tiles[i].sel) { br->SetColor(Rgb(255, 255, 255, 0.85f)); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), 9, 9), br, 2); }
+            if (g_sel == tiles[i].sel) { SetC(Rgb(255, 255, 255, 0.85f)); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), 9, 9), br, 2); }
             wchar_t g[2] = { tiles[i].glyph, 0 };
             Text(g, g_tfIcon, D2D1::RectF(x + 8, y + 6, x + 32, y + 30), Rgb(255, 255, 255));
             Text(std::to_wstring(Count(tiles[i].sel)), g_tfCardNumG, D2D1::RectF(x, y + 6, x + 162.5f - 12, y + 32), Rgb(255, 255, 255));
@@ -196,7 +211,7 @@ void PaintGolden() {
             bool on = g_sel == l.id;
             if (on) Fill(r, dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.075f), 10);
             Circle({ 38, y + 18 }, 12, ListColor(l.color), true);
-            br->SetColor(Rgb(255, 255, 255));
+            SetC(Rgb(255, 255, 255));
             for (int k = -1; k <= 1; k++) { rt->FillEllipse(D2D1::Ellipse({ 33.5f, y + 18 + k * 4.f }, 1.2f, 1.2f), br); rt->DrawLine({ 36, y + 18 + k * 4.f }, { 43.5f, y + 18 + k * 4.f }, br, 1.4f); }
             Text(l.name, on ? g_tfListBoldG : g_tfListG, D2D1::RectF(63, r.top, r.right - 40, r.bottom), text);
             Text(std::to_wstring(Count(l.id)), g_tfInfoRG, D2D1::RectF(r.right - 60, r.top, r.right - 14, r.bottom), gray);
@@ -218,7 +233,7 @@ void PaintGolden() {
     D2D1_RECT_F grp = D2D1::RectF(srch.left - 7 - 110, 8, srch.left - 7, 44);
     GlassButton(grp, dark); GlassButton(srch, dark);
     BarButton(grp); BarButton(srch);
-    br->SetColor(text);
+    SetC(text);
     {   // compartilhar
         float cx = grp.left + 20, cy = 27;
         rt->DrawLine({ cx - 2.5f, cy - 3 }, { cx - 6, cy - 3 }, br, 1.4f); rt->DrawLine({ cx - 6, cy - 3 }, { cx - 6, cy + 8 }, br, 1.4f);
@@ -307,7 +322,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     // ---- barra lateral
     Fill(D2D1::RectF(0, 0, SB, sz.height), SidebarColor());
     Fill(D2D1::RectF(SB - 1, 0, SB, sz.height), dark ? Rgb(0, 0, 0, 0.5f) : Rgb(0, 0, 0, 0.08f));

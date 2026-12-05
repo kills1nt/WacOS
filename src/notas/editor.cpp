@@ -64,8 +64,9 @@ const StyleM SM[5] = {
     { 12, 16.5f, 0, DWRITE_FONT_WEIGHT_NORMAL },   // Monoespaçado
 };
 
-D2D1_COLOR_F TextColor() { return dark ? D2D1::ColorF(1, 1, 1, 0.88f) : D2D1::ColorF(0.11f, 0.11f, 0.12f); }
-D2D1_COLOR_F Text2() { return dark ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(0, 0, 0, 0.45f); }
+bool Arke() { return semaforo::Wac() && !semaforo::Leopard(); }  // Arke's ink (12/2026)
+D2D1_COLOR_F TextColor() { if (Arke()) return arke::Get(dark ? 1 : 0).ink; return dark ? D2D1::ColorF(1, 1, 1, 0.88f) : D2D1::ColorF(0.11f, 0.11f, 0.12f); }
+D2D1_COLOR_F Text2() { if (Arke()) return arke::Get(dark ? 1 : 0).muted; return dark ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(0, 0, 0, 0.45f); }
 
 // realces do Sequoia: roxo, rosa, laranja, menta, azul (texto na cor, fundo claro da mesma cor)
 D2D1_COLOR_F HiText(int h) {

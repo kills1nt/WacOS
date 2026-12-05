@@ -8,6 +8,7 @@
 // conteúdo D2D usa. Nada é gravado no sistema: tudo são atributos da própria janela.
 #include "finder.h"
 #include "../comum/squircle.h"  // canto contínuo (o mesmo da WacOSWindow.dll)
+#include "../comum/arke.h"      // WacOS design = Arke's look (12/2026): accent, no wallpaper tint, corner 8
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -161,6 +162,7 @@ bool tahoe::Reduced() { return g_reduce; }
 // No escuro um tom mais claro (como o Mac faz nos ícones da barra lateral e no texto selecionado).
 D2D1_COLOR_F tahoe::Accent(bool dark) {
     if (!g_read) Reload();
+    if (g_wac && !g_leopard) return arke::Get(dark ? 1 : 0).signal;
     static const std::pair<const wchar_t*, UINT32> cols[] = {
         { L"azul", 0x007AFF }, { L"roxo", 0x953D96 }, { L"rosa", 0xF74F9E }, { L"vermelho", 0xE0383E },
         { L"laranja", 0xF7821B }, { L"amarelo", 0xFCB827 }, { L"verde", 0x62BA46 }, { L"grafite", 0x8C8C8C }, { L"lavanda", 0x98A8D9 } };  // lavanda: a 10ª cor do macOS 27
@@ -179,7 +181,7 @@ D2D1_COLOR_F tahoe::Tint(D2D1_COLOR_F base) {
     static std::wstring lastWp;
     static float dr, dg, db;
     static bool have;
-    if (!g_on || !g_tint) return base;
+    if (!g_on || !g_tint || (g_wac && !g_leopard)) return base;
     wchar_t wp[MAX_PATH] = {};
     if (!SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, wp, 0) || !wp[0]) return base;
     if (lastWp != wp) {
@@ -320,7 +322,7 @@ void tahoe::SetPanel(HWND h, D2D1_RECT_F r, float radius) {
 
 float tahoe::Radius(HWND h) { return IsZoomed(h) ? 0 : WindowR(); }
 // macOS 27 Golden Gate: todas as janelas com o mesmo canto, 16 pt (medido nas capturas do 512 Pixels), bem menos redondo que os 26 pt do Tahoe
-float tahoe::WindowR() { if (!g_read) Reload(); return g_golden ? 16.f : 26.f; }
+float tahoe::WindowR() { if (!g_read) Reload(); return g_wac && !g_leopard ? 8.f : g_golden ? 16.f : 26.f; }  // Arke: 8
 bool tahoe::Golden() { if (!g_read) Reload(); return g_golden; }
 bool tahoe::Leopard() { if (!g_read) Reload(); return g_leopard; }
 int tahoe::FolderColor() { if (!g_read) Reload(); return g_on ? g_folderColor : -1; }

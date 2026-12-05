@@ -184,9 +184,14 @@ void Paint() {
     bool dark = ui::Dark();
     // o vidro primeiro, já no tamanho certo (antes aparecia uma caixa vazia fora do lugar no começo)
     int bodyPx = (int)std::lround((PH() - ARROW) * sc);
-    if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)bodyPx), R * sc } },
+    // Arke (12/2026): an opaque floating layer (overlay, corner 12, hairline), no glass behind
+    const bool ak = ui::ArkeUI();
+    const arke::Look& K = ui::K();
+    const float rr = ak ? 12.f : R;
+    if (g_glass && ak) backdrop::Set(g_back, 0, 0, 0, D2D1::ColorF(0, 0, 0, 0));
+    else if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)bodyPx), R * sc } },
                                      dark ? D2D1::ColorF(0.13f, 0.13f, 0.14f, 0.55f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.50f), 24.f);
-    ID2D1DeviceContext* dc = g_glass ? backdrop::ContentBegin(g_back, wpx, hpx, sc) : nullptr;
+    ID2D1DeviceContext* dc = g_glass && !ak ? backdrop::ContentBegin(g_back, wpx, hpx, sc) : nullptr;
     g_inGlass = dc != nullptr;
     if (!dc) dc = ui::GpuBegin(g_s, wpx, hpx, sc);
     if (!dc) return;
@@ -194,8 +199,9 @@ void Paint() {
     dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), &br);
     if (!br) { if (g_inGlass) backdrop::ContentEnd(g_back); else ui::GpuEnd(g_s); return; }
     const float BODY = PH() - ARROW;
-    if (!g_glass) { br->SetColor(dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.92f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.92f)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, PW(), BODY), R, R), br); }
-    if (liquid::On()) liquid::Rim(dc, D2D1::RectF(0, 0, PW(), BODY), R, dark);
+    if (!g_glass || ak) { br->SetColor(ak ? K.overlay : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.92f) : D2D1::ColorF(0.95f, 0.95f, 0.96f, 0.92f)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, PW(), BODY), rr, rr), br); }
+    if (ak) { br->SetColor(K.lineStrong); dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, PW() - 0.5f, BODY - 0.5f), rr - 0.5f, rr - 0.5f), br, 1); }
+    else if (liquid::On()) liquid::Rim(dc, D2D1::RectF(0, 0, PW(), BODY), R, dark);
     else {  // contorno fino, como os painéis do Sequoia
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.12f));
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, PW() - 0.5f, BODY - 0.5f), R, R), br, 1);
@@ -209,14 +215,14 @@ void Paint() {
             sk->BeginFigure({ ax - ARROW, BODY - 0.5f }, D2D1_FIGURE_BEGIN_FILLED);
             sk->AddLine({ ax, BODY + ARROW - 1 }); sk->AddLine({ ax + ARROW, BODY - 0.5f });
             sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
-            br->SetColor(dark ? D2D1::ColorF(0.20f, 0.20f, 0.21f, 0.92f) : D2D1::ColorF(0.90f, 0.90f, 0.91f, 0.95f));
+            br->SetColor(ak ? K.overlay : dark ? D2D1::ColorF(0.20f, 0.20f, 0.21f, 0.92f) : D2D1::ColorF(0.90f, 0.90f, 0.91f, 0.95f));
             dc->FillGeometry(tri, br);
             tri->Release();
         }
         if (fac) fac->Release();
     }
-    D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.85f);
-    br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.5f));  // título pequeno, cinza, no meio
+    D2D1_COLOR_F text = ak ? K.ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.85f);
+    br->SetColor(ak ? K.muted : dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.5f));  // título pequeno, cinza, no meio
     dc->DrawTextW(L"Downloads", 9, g_tfTitle, D2D1::RectF(0, 7, PW(), HEAD), br);
     {
         std::lock_guard<std::mutex> l(g_mx);
@@ -228,8 +234,8 @@ void Paint() {
             auto& f = g_files[i];
             D2D1_RECT_F c = CellRect(i);
             if (i == g_hover) {
-                br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f));
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.left + 4, c.top + 2, c.right - 4, c.bottom - 2), 10, 10), br);
+                br->SetColor(ak ? K.wash : dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.left + 4, c.top + 2, c.right - 4, c.bottom - 2), ak ? 8.f : 10.f, ak ? 8.f : 10.f), br);
             }
             float cx = (c.left + c.right) / 2;
             D2D1_RECT_F ir{ cx - ICON / 2, c.top + 8, cx + ICON / 2, c.top + 8 + ICON };
@@ -245,7 +251,7 @@ void Paint() {
         }
     }
     D2D1_RECT_F b = BtnRect();  // rodapé: "Abrir no Finder", um link discreto como no Mac (azul com o mouse em cima)
-    br->SetColor(g_hover == -1 ? D2D1::ColorF(0.25f, 0.56f, 1.f, 1.f) : (dark ? D2D1::ColorF(1, 1, 1, 0.62f) : D2D1::ColorF(0, 0, 0, 0.55f)));
+    br->SetColor(ak ? (g_hover == -1 ? K.signal : K.muted) : g_hover == -1 ? D2D1::ColorF(0.25f, 0.56f, 1.f, 1.f) : (dark ? D2D1::ColorF(1, 1, 1, 0.62f) : D2D1::ColorF(0, 0, 0, 0.55f)));
     std::wstring btn = std::wstring(Tr(L"Abrir no Arke")) + L"  \u203A";
     dc->DrawTextW(btn.c_str(), (UINT32)btn.size(), g_tfBtn, b, br);
     br->Release();
@@ -278,6 +284,8 @@ void PaintFan() {
     dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), &br);
     if (!br) { ui::GpuEnd(g_s); return; }
     bool dark = ui::Dark();
+    const bool ak = ui::ArkeUI();  // Arke: square overlay tiles and labels, the accent on the hovered one
+    const arke::Look& K = ui::K();
     D2D1_POINT_2F from{ g_arrowX, FanH() + 10 };  // o ícone no Dock, logo abaixo
     std::lock_guard<std::mutex> l(g_mx);
     int n = (int)g_files.size();
@@ -295,9 +303,13 @@ void PaintFan() {
         bool hot = i == g_hover || (i == n && g_hover == -1);
         if (i == n) {  // topo: "Abrir no Finder" (círculo com a seta)
             name = Tr(L"Abrir no Arke");
-            br->SetColor(dark ? D2D1::ColorF(0.30f, 0.30f, 0.32f, 0.95f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.98f));
-            dc->FillEllipse(D2D1::Ellipse(c, 17, 17), br);
-            br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.9f) : D2D1::ColorF(0, 0, 0, 0.75f));
+            br->SetColor(ak ? K.overlay : dark ? D2D1::ColorF(0.30f, 0.30f, 0.32f, 0.95f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.98f));
+            if (ak) {
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 17, c.y - 17, c.x + 17, c.y + 17), 8, 8), br);
+                br->SetColor(K.lineStrong);
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 16.5f, c.y - 16.5f, c.x + 16.5f, c.y + 16.5f), 7.5f, 7.5f), br, 1);
+            } else dc->FillEllipse(D2D1::Ellipse(c, 17, 17), br);
+            br->SetColor(ak ? K.ink : dark ? D2D1::ColorF(1, 1, 1, 0.9f) : D2D1::ColorF(0, 0, 0, 0.75f));
             dc->DrawLine({ c.x - 5, c.y + 5 }, { c.x + 5, c.y - 5 }, br, 2);
             dc->DrawLine({ c.x - 2, c.y - 5 }, { c.x + 5, c.y - 5 }, br, 2);
             dc->DrawLine({ c.x + 5, c.y - 5 }, { c.x + 5, c.y + 2 }, br, 2);
@@ -314,9 +326,10 @@ void PaintFan() {
         }
         // etiqueta com o nome, à esquerda (escura e arredondada, como no Mac; azul com o mouse em cima)
         D2D1_RECT_F lr = FanLabel(dc, name, c);
-        br->SetColor(hot ? D2D1::ColorF(0.04f, 0.48f, 1.f, 0.95f) : D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.82f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(lr, 11, 11), br);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
+        br->SetColor(ak ? (hot ? K.signal : K.overlay) : hot ? D2D1::ColorF(0.04f, 0.48f, 1.f, 0.95f) : D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.82f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(lr, ak ? 8.f : 11.f, ak ? 8.f : 11.f), br);
+        if (ak && !hot) { br->SetColor(K.lineStrong); dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(lr.left + 0.5f, lr.top + 0.5f, lr.right - 0.5f, lr.bottom - 0.5f), 7.5f, 7.5f), br, 1); }
+        br->SetColor(ak ? (hot ? K.onSignal : K.ink) : D2D1::ColorF(1, 1, 1, 0.95f));
         dc->DrawTextW(name.c_str(), (UINT32)name.size(), g_tfBtn, D2D1::RectF(lr.left + 10, lr.top, lr.right - 8, lr.bottom), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         dc->PopLayer();
         dc->SetTransform(D2D1::Matrix3x2F::Identity());

@@ -614,9 +614,41 @@ void Frame() {
     }
 }
 
+// Guard (12/2026, "minimizing sometimes leaves a light rectangle where the window was"): every 2 s, with no animation
+// running, none of the genie's layers may still be on screen. A leftover one is hidden and logged, so the log says which.
+const UINT_PTR T_GUARD = 0x4757;
+void Guard() {
+    static int seen[3], stuck;
+    if (g_running) {
+        seen[0] = seen[1] = seen[2] = 0;
+        // an animation lasts under a second; one still "running" 4-6 s later is stuck with its layer on screen
+        if (++stuck >= 3) {
+            stuck = 0;
+            Log(L"gênio: animação presa há mais de 4 s: terminada");
+            if (comp::g_active) comp::FinishComp(); else Finish();
+        }
+        return;
+    }
+    stuck = 0;
+    // only a layer seen on two ticks in a row counts (never races an animation that is just starting)
+    auto check = [](HWND w, const wchar_t* name, int k) {
+        if (!w || !IsWindowVisible(w)) { seen[k] = 0; return false; }
+        if (++seen[k] < 2) return false;
+        seen[k] = 0;
+        RECT r; GetWindowRect(w, &r);
+        Log(L"gênio: camada '%ls' ainda na tela sem animação (%ld,%ld %ldx%ld): escondida", name, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        return true;
+    };
+    if (check(g_ov, L"miniaturas", 0)) { for (auto t : g_a.strips) if (t) DwmUnregisterThumbnail(t); for (auto t : g_a.replica) if (t) DwmUnregisterThumbnail(t);
+                                     g_a.strips.clear(); g_a.replica.clear(); ShowWindow(g_ov, SW_HIDE); }
+    if (check(comp::g_cap, L"foto", 1)) comp::HideCap();
+    if (!comp::g_active && check(comp::g_wnd, L"compositor", 2)) { comp::Clear(); ShowWindow(comp::g_wnd, SW_HIDE); }
+}
+
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (m == WM_GN_FRAME) { if (g_running) Frame(); return 0; }
+    if (m == WM_TIMER && w == T_GUARD) { Guard(); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -816,6 +848,7 @@ void genio::Create(HINSTANCE hi) {
     static bool compIniciado;
     if (!compIniciado && shell::Setting(L"genio_motor", L"composicao") == L"composicao") { comp::Init(hi); compIniciado = true; }
     g_ligado = true;
+    SetTimer(g_ov, T_GUARD, 2000, nullptr);
     g_hook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr, OnMinimize, 0, 0, WINEVENT_OUTOFCONTEXT | shell::SemProprio());
     Log(L"gênio: ligado (animação do Windows %ls)", g_changedAnim ? L"desligada nesta sessão" : L"já estava desligada");
 }

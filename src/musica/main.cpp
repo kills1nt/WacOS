@@ -317,7 +317,7 @@ void PaintBarGolden(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_F g
     g_hits.push_back({ 20, 0, f });
     D2D1_RECT_F b = D2D1::RectF(f.left - 8 - 36, 8, f.left - 8, 44);
     GlassButton(b, dark);
-    br->SetColor(text);
+    SetC(text);
     for (int i = 0; i < 3; i++) { float w = 7.f - i * 2; rt->DrawLine({ (b.left + b.right) / 2 - w, 21.f + i * 5 }, { (b.left + b.right) / 2 + w, 21.f + i * 5 }, br, 1.4f); }
     BarButton(b); BarButton(f);
     g_hits.push_back({ 21, 0, b });
@@ -327,11 +327,11 @@ void PaintPlayerGolden(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_
     float cx = (SB + sz.width) / 2, w = std::min(702.f, sz.width - SB - 40);
     D2D1_RECT_F cap = D2D1::RectF(cx - w / 2, sz.height - 18 - 56, cx + w / 2, sz.height - 18);
     for (int k = 4; k >= 1; k--) {  // sombra
-        br->SetColor(D2D1::ColorF(0, 0, 0, dark ? 0.12f : 0.035f));
+        SetC(D2D1::ColorF(0, 0, 0, dark ? 0.12f : 0.035f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cap.left - k, cap.top + k * 0.8f, cap.right + k, cap.bottom + k * 1.6f), 28.f + k, 28.f + k), br);
     }
     Fill(cap, dark ? Rgb(44, 44, 46, 0.96f) : Rgb(252, 252, 252, 0.97f), 28);
-    br->SetColor(dark ? Rgb(255, 255, 255, 0.12f) : Rgb(0, 0, 0, 0.07f));
+    SetC(dark ? Rgb(255, 255, 255, 0.12f) : Rgb(0, 0, 0, 0.07f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cap.left + 0.25f, cap.top + 0.25f, cap.right - 0.25f, cap.bottom - 0.25f), 27.75f, 27.75f), br, 0.5f);
     float cy = (cap.top + cap.bottom) / 2;
     bool has = g_pos >= 0 && g_pos < (int)g_queue.size();
@@ -379,7 +379,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139), pink = Rgb(250, 45, 72), line = dark ? Rgb(255, 255, 255, 0.07f) : Rgb(0, 0, 0, 0.06f);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     std::lock_guard<std::mutex> lk(g_mx);
     const bool gg = BAR > 0;
     float X = SB + 20, W = sz.width - 20;

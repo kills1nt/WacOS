@@ -2799,6 +2799,13 @@ std::vector<SideItem>& SidebarItems() {
         { L"Experimental", 0xE945, C_ORANGE, Experimental, 6, L"experimental teste beta barra de título botões shell login", L"experimental" },
         { L"Conta", 0xE77B, C_GRAY, Conta, 9, L"conta usuário perfil", L"conta" },
     };
+    // WacOS design (Arke): the sidebar names what each page is on Windows (the pages' own titles already do)
+    if (tahoe::Wac()) for (auto& it : items) {
+        if (it.name == L"Apple Intelligence e Siri") it.name = L"Assistente e Fala";
+        else if (it.name == L"Touch ID e Senha") it.name = L"Windows Hello e Senha";
+        else if (it.name == L"Game Center") it.name = L"Jogos";
+        else if (it.name == L"iCloud") it.name = L"OneDrive";
+    }
     return items;
 }
 

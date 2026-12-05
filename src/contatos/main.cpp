@@ -89,6 +89,11 @@ void PaintGolden() {
     auto mix = [](D2D1_COLOR_F a, D2D1_COLOR_F b, float k) { return D2D1::ColorF(a.r + (b.r - a.r) * k, a.g + (b.g - a.g) * k, a.b + (b.b - a.b) * k, 1); };
     D2D1_COLOR_F neutral = dark ? Rgb(52, 49, 46) : Rgb(126, 118, 106);
     D2D1_COLOR_F top = mix(base, neutral, 0.78f), bottom = mix(base, dark ? Rgb(40, 38, 36) : Rgb(150, 143, 132), 0.85f);
+    if (app2d::Arke()) {  // Arke: the paper, with only a breath of the contact's color at the top
+        const arke::Look& k = AK();
+        top = arke::Alpha(c ? mix(k.surface, base, 0.10f) : k.surface, ARKE_MAPPED); bottom = arke::Alpha(k.surface, ARKE_MAPPED);
+        top.a = bottom.a = 1;
+    }
     {
         D2D1_GRADIENT_STOP st[2] = { { 0, top }, { 1, bottom } };
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
@@ -98,6 +103,7 @@ void PaintGolden() {
         if (gs) gs->Release();
     }
     D2D1_COLOR_F white = Rgb(255, 255, 255), white2 = Rgb(255, 255, 255, 0.72f), card = Rgb(255, 255, 255, dark ? 0.10f : 0.16f);
+    if (app2d::Arke()) { white = arke::Alpha(AK().ink, ARKE_MAPPED); white2 = AK().muted; card = AK().card; }
     {   // a cor do campo de edição por cima dos cartões
         D2D1_COLOR_F e = mix(top, Rgb(255, 255, 255), dark ? 0.10f : 0.16f);
         g_editBg = RGB((int)(e.r * 255), (int)(e.g * 255), (int)(e.b * 255));
@@ -149,7 +155,7 @@ void PaintGolden() {
             Fill(D2D1::RectF(L, y, R, y + h), card, 10);
             Text(Tr(L"Notas"), g_tfSmallL, D2D1::RectF(L + 12, y + 8, R - 12, y + 22), white2);
             D2D1_RECT_F vr = D2D1::RectF(L + 12, y + 24, R - 12, y + h - 6);
-            ID2D1SolidColorBrush* b = br; b->SetColor(c->f[F_NOTES].empty() ? Rgb(255, 255, 255, 0.45f) : white);
+            ID2D1SolidColorBrush* b = br; SetC(c->f[F_NOTES].empty() ? Rgb(255, 255, 255, 0.45f) : white);
             std::wstring nt = c->f[F_NOTES].empty() ? std::wstring(Tr(L"adicionar")) : c->f[F_NOTES];
             rt->DrawTextW(nt.c_str(), (UINT32)nt.size(), g_tfWrap, vr, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             g_hits.push_back({ 2, F_NOTES, D2D1::RectF(vr.left, vr.top, vr.right, vr.top + 22) });
@@ -213,7 +219,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139), line = dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.10f);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     Fill(D2D1::RectF(0, 0, SB, sz.height), SidebarColor());
     // busca e +
     D2D1_RECT_F sr = D2D1::RectF(10, 10, SB - 44, 36);

@@ -11,6 +11,7 @@ namespace {
 
 std::map<HWND, std::unique_ptr<sombra::Sombra>> g_s;
 HWINEVENTHOOK g_hooks[4];
+UINT_PTR g_sweep;
 
 // issue #136: jogos que mexem na própria janela (Rhythm Doctor, Windowkill) deixavam a sombra para trás: no Modo Jogo
 // o gancho de posição sai, e ela parava de seguir. Janela de jogo não ganha a sombra do Shell (as mesmas regras da DLL
@@ -79,6 +80,13 @@ void UpdateAll() {
 void CALLBACK OnEvent(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG child, DWORD, DWORD) {
     if (obj != OBJID_WINDOW || child != CHILDID_SELF || !h) return;
     if (ev == EVENT_SYSTEM_FOREGROUND) { Handle(h); UpdateAll(); return; }  // ativa/inativa e a ordem mudaram
+    // Minimizing: at MINIMIZESTART the window may not be iconic yet, so Eligible() still said yes and the shadow stayed
+    // where the window had been (12/2026, "a trace is left after minimizing"). Drop it right away.
+    if (ev == EVENT_SYSTEM_MINIMIZESTART) {
+        auto it = g_s.find(h);
+        if (it != g_s.end()) { it->second->Destroy(); g_s.erase(it); }
+        return;
+    }
     if (ev == EVENT_OBJECT_DESTROY) {
         auto it = g_s.find(h);
         if (it != g_s.end()) { it->second->Destroy(); g_s.erase(it); }
@@ -97,12 +105,21 @@ void sombras::Start() {
     g_hooks[1] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnEvent, 0, 0, f);
     g_hooks[2] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, OnEvent, 0, 0, f);  // destruir, mostrar, esconder
     jogo::GanchoPosicao(OnEvent, f);  // sai no modo jogo (jogo.cpp)
+    // sweep: a shadow whose window is gone, hidden or minimized goes away even if its event was missed (game mode
+    // removes the position hook)
+    if (!g_sweep) g_sweep = SetTimer(nullptr, 0, 1500, [](HWND, UINT, UINT_PTR, DWORD) {
+        for (auto it = g_s.begin(); it != g_s.end();) {
+            HWND w = it->first;
+            if (!IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) { it->second->Destroy(); it = g_s.erase(it); } else ++it;
+        }
+    });
     EnumWindows([](HWND h, LPARAM) -> BOOL { Handle(h); return TRUE; }, 0);
 }
 
 void sombras::Stop() {
     for (auto& hk : g_hooks) if (hk) { UnhookWinEvent(hk); hk = nullptr; }
     jogo::SoltarPosicao(OnEvent);
+    if (g_sweep) { KillTimer(nullptr, g_sweep); g_sweep = 0; }
     for (auto& [h, s] : g_s) s->Destroy();
     g_s.clear();
 }

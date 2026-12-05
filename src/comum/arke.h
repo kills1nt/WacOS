@@ -9,6 +9,7 @@
 #include <d2d1.h>
 #include <string>
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdint>
 #include <cwchar>
@@ -193,6 +194,33 @@ inline const Look& Get(int forceDark = -1) {
     }
     have = true; lastForce = forceDark;
     return cache;
+}
+
+// A macOS color (as the WacOS apps were written) turned into this look's: system blue and the Music red become the
+// accent, neutral grays move onto Arke's ramp, translucent white/black become ink with the same alpha, real colors stay.
+inline D2D1_COLOR_F FromMac(const Look& k, D2D1_COLOR_F c) {
+    auto is = [&](int r, int g, int b) { return std::fabs(c.r * 255 - r) < 4 && std::fabs(c.g * 255 - g) < 4 && std::fabs(c.b * 255 - b) < 4; };
+    // macOS system blue (the apps' accent) and the Music app's red: Arke's accent
+    if (is(10, 132, 255) || is(0, 122, 255) || is(0, 136, 255) || is(0, 100, 224) || is(250, 45, 85) || is(250, 45, 72) || is(252, 60, 68) || is(255, 45, 85)) return Alpha(k.signal, c.a);
+    float hi = std::max({ c.r, c.g, c.b }), lo = std::min({ c.r, c.g, c.b });
+    if (hi - lo > 0.07f) return c;  // real colors (calendars, weather, photos, charts) stay
+    float v = (c.r + c.g + c.b) / 3;
+    if (c.a < 0.999f) {  // translucent neutrals: white over dark / black over light = washes, hairlines, secondary text
+        if (k.dark == (v > 0.5f)) return Alpha(k.ink, c.a);
+        return c;  // shadows
+    }
+    // opaque neutrals: the macOS gray ramp onto Arke's (ground < surface < overlay ... ink)
+    auto mix = [](D2D1_COLOR_F a, D2D1_COLOR_F b, float t) { return Mix(a, b, std::clamp(t, 0.f, 1.f)); };
+    float g = v * 255;
+    if (k.dark) {
+        if (g <= 8) return c;  // black (video, photo letterbox)
+        if (g <= 30) return mix(k.ground, k.surface, (g - 8) / 22);
+        if (g <= 58) return mix(k.surface, k.overlay, (g - 30) / 28);
+        return mix(k.overlay, k.ink, (g - 58) / 197);
+    }
+    if (g >= 250) return k.surface;
+    if (g >= 236) return mix(k.ground, k.surface, (g - 236) / 14);
+    return mix(k.ink, k.ground, g / 236);
 }
 
 // Type and sizes (Arke: Segoe UI Variable Text 14 body, 12 details, 15/20/24 semibold titles; radii 4/8/12)

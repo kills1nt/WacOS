@@ -384,6 +384,10 @@ void Paint() {
     auto* dc = ui::GpuBegin(g_s, (int)W(), (int)H(), sc);
     if (!dc) return;
     float Wd = W() / sc, Hd = H() / sc;
+    // Arke (12/2026): the accent instead of the macOS blue, square overlay labels and cards with a hairline
+    const bool ak = ui::ArkeUI() && !liquid::Leopard();
+    const arke::Look& K = ui::K();
+    auto blue = [&](float a) { return ak ? arke::Alpha(K.signal, a) : D2D1::ColorF(0.04f, 0.52f, 1, a); };
     // fundo: o papel de parede, escurecendo um pouco (no fechar, clareia de volta)
     float dim = g_closing ? 1 - Progress() : anim::EaseOut((float)((anim::Now() - g_openAt) / ANIM_MS));
     if (g_comp) dim = 1;
@@ -449,7 +453,7 @@ void Paint() {
                 l2->Release(); rg->Release(); f->Release();
             }
             if (i == g_cur) {
-                br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1, a));
+                br->SetColor(blue(a));
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 2.5f, r.top - 2.5f, r.right + 2.5f, r.bottom + 2.5f), 8, 8), br, 3);
             }
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * a));
@@ -458,11 +462,19 @@ void Paint() {
         // X da Mesa sob o mouse (só com mais de uma): círculo escuro com borda clara
         if (g_hoverDesk >= 0 && g_hoverDesk < (int)g_desks.size() && g_desks.size() > 1 && !g_closing) {
             D2D1_POINT_2F c = CloseCenter(g_hoverDesk, sc);
+            if (ak) {  // Arke: a square on the overlay, danger when hot
+                br->SetColor(g_hoverX ? arke::Alpha(K.danger, a) : arke::Alpha(K.overlay, a));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 11, c.y - 11, c.x + 11, c.y + 11), 6, 6), br);
+                br->SetColor(arke::Alpha(K.lineStrong, K.lineStrong.a * a));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 10.5f, c.y - 10.5f, c.x + 10.5f, c.y + 10.5f), 5.5f, 5.5f), br, 1);
+                br->SetColor(g_hoverX ? D2D1::ColorF(1, 1, 1, a) : arke::Alpha(K.ink, a));
+            } else {
             br->SetColor(g_hoverX ? D2D1::ColorF(0.30f, 0.30f, 0.31f, a) : D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.95f * a));
             dc->FillEllipse(D2D1::Ellipse(c, 11, 11), br);
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.35f * a));
             dc->DrawEllipse(D2D1::Ellipse(c, 10.5f, 10.5f), br, 1);
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * a));
+            }
             float k = 3.6f;
             dc->DrawLine({ c.x - k, c.y - k }, { c.x + k, c.y + k }, br, 1.8f);
             dc->DrawLine({ c.x - k, c.y + k }, { c.x + k, c.y - k }, br, 1.8f);
@@ -490,12 +502,13 @@ windows:
         D2D1_RECT_F title{ r.left, r.bottom + 5, r.right, r.bottom + 24 };
         if (card) {
             bool dark = ui::Dark();
-            br->SetColor(dark ? D2D1::ColorF(0.12f, 0.13f, 0.15f, 0.98f) : D2D1::ColorF(0.92f, 0.93f, 0.95f, 0.98f));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), br);
-            br->SetColor(D2D1::ColorF(dark ? 0xA0A4AB : 0x525863, 0.75f));
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10, 10), br);
+            float cr = ak ? 8.f : 10.f;
+            br->SetColor(ak ? K.surface : dark ? D2D1::ColorF(0.12f, 0.13f, 0.15f, 0.98f) : D2D1::ColorF(0.92f, 0.93f, 0.95f, 0.98f));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), br);
+            br->SetColor(ak ? K.lineStrong : D2D1::ColorF(dark ? 0xA0A4AB : 0x525863, 0.75f));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(r, cr, cr), br);
             title = { r.left + 10, (r.top + r.bottom) / 2 - 10, r.right - 10, (r.top + r.bottom) / 2 + 10 };
-            br->SetColor(D2D1::ColorF(dark ? 0xFFFFFF : 0x1A1D20));
+            br->SetColor(ak ? K.ink : D2D1::ColorF(dark ? 0xFFFFFF : 0x1A1D20));
         } else br->SetColor(D2D1::ColorF(1, 1, 1, 0.90f));
         dc->DrawTextW(w.title.c_str(), (UINT32)w.title.size(), g_tfTitle, title, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
@@ -505,8 +518,8 @@ windows:
         D2D1_RECT_F c = Current(g_wins[g_hover]);
         D2D1_RECT_F d = { c.left / sc, c.top / sc, c.right / sc, c.bottom / sc };
         if (g_wins[g_hover].placeholder || IsIconic(g_wins[g_hover].h)) {
-            br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1.f));
-            dc->DrawRoundedRectangle(D2D1::RoundedRect(d, 10, 10), br, 3.f);
+            br->SetColor(blue(1));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(d, ak ? 8.f : 10.f, ak ? 8.f : 10.f), br, 3.f);
             goto hoverDone;
         }
         if (liquid::Leopard()) {  // Leopard: a janela clareia um pouco e o título vem numa pílula escura no meio dela
@@ -521,16 +534,17 @@ windows:
             dc->DrawTextW(t2.c_str(), (UINT32)t2.size(), g_tfTitle, D2D1::RectF(tr.left + 15, tr.top, tr.right - 15, tr.bottom), br);
             goto hoverDone;
         }
-        br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1, 1));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(d.left - 3, d.top - 3, d.right + 3, d.bottom + 3), 10, 10), br, 3.5f);
+        br->SetColor(blue(1));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(d.left - 3, d.top - 3, d.right + 3, d.bottom + 3), ak ? 10.f : 10.f, ak ? 10.f : 10.f), br, ak ? 2.f : 3.5f);
         std::wstring t2 = g_wins[g_hover].title;
         float tw = std::min(ui::TextWidth(g_tfTitle, t2) + 24, d.right - d.left + 80);
         float cx = (d.left + d.right) / 2;
         D2D1_RECT_F tr = { cx - tw / 2, d.bottom + 10, cx + tw / 2, d.bottom + 36 };
         if (tr.bottom > Hd - (dock::Posicao() == 0 ? dock::ReservedHeight() : 0) / sc) { tr.top = d.bottom - 34; tr.bottom = d.bottom - 8; }
-        br->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.82f));
+        br->SetColor(ak ? K.overlay : D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.82f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 8, 8), br);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
+        if (ak) { br->SetColor(K.lineStrong); dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left + 0.5f, tr.top + 0.5f, tr.right - 0.5f, tr.bottom - 0.5f), 7.5f, 7.5f), br, 1); }
+        br->SetColor(ak ? K.ink : D2D1::ColorF(1, 1, 1, 0.95f));
         dc->DrawTextW(t2.c_str(), (UINT32)t2.size(), g_tfTitle, D2D1::RectF(tr.left + 12, tr.top, tr.right - 12, tr.bottom), br);
     }
 hoverDone:
@@ -846,6 +860,18 @@ void DrawX() {
         if (br) {
             // cinza da Apple (systemGray5/4 no claro) com o X cinza-escuro, um pouco mais escuro com o mouse em cima
             float c = n / 2.f, r = c - 2.f * sc, k = 5.2f * sc;
+            if (ui::ArkeUI() && !liquid::Leopard()) {  // Arke: a square on the overlay, danger when hot
+                const arke::Look& K = ui::K();
+                D2D1_RECT_F q = D2D1::RectF(c - r, c - r, c + r, c + r);
+                br->SetColor(g_xHot ? K.danger : K.overlay); rt->FillRoundedRectangle(D2D1::RoundedRect(q, 6 * sc, 6 * sc), br);
+                br->SetColor(K.lineStrong); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(q.left + 0.5f, q.top + 0.5f, q.right - 0.5f, q.bottom - 0.5f), 6 * sc - 0.5f, 6 * sc - 0.5f), br, 1);
+                br->SetColor(g_xHot ? D2D1::ColorF(1, 1, 1, 1) : K.ink);
+                k = 4.f * sc;
+                rt->DrawLine({ c - k, c - k }, { c + k, c + k }, br, 1.4f * sc);
+                rt->DrawLine({ c - k, c + k }, { c + k, c - k }, br, 1.4f * sc);
+                br->Release(); br = nullptr;
+            }
+            if (br) {
             br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));  // sombra leve
             rt->FillEllipse(D2D1::Ellipse({ c, c + 1.f * sc }, r + 0.5f * sc, r + 0.5f * sc), br);
             br->SetColor(g_xHot ? D2D1::ColorF(0.82f, 0.82f, 0.84f, 1) : D2D1::ColorF(0.90f, 0.90f, 0.92f, 0.96f));
@@ -859,6 +885,7 @@ void DrawX() {
             rt->DrawLine({ c - k, c + k }, { c + k, c - k }, br, 2.2f * sc, round);
             if (round) round->Release();
             br->Release();
+            }
         }
         rt->EndDraw();
         rt->Release();

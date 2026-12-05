@@ -517,26 +517,40 @@ void DrawGolden(ID2D1RenderTarget* rt, float W, float H, bool dark, bool glass) 
     if (!br) return;
     ID2D1Factory* fac = nullptr; rt->GetFactory(&fac);  // a geometria tem que ser da fábrica do alvo (o vidro tem a dele)
     if (!fac) { br->Release(); return; }
-    const float RR = GG_R, M = 5;
+    // Arke (12/2026): an opaque floating layer (overlay, corner 12, one hairline), Arke's ink, square buttons
+    const bool ak = ui::ArkeUI();
+    const arke::Look& K = ui::K();
+    const float RR = ak ? 12.f : GG_R, M = 5;
     D2D1_RECT_F all = D2D1::RectF(0, 0, W, H);
-    if (!glass) {  // sem vidro (falhou): o fundo opaco na mesma cor
-        br->SetColor(dark ? D2D1::ColorF(0.17f, 0.165f, 0.165f, 1) : D2D1::ColorF(0.95f, 0.945f, 0.94f, 1));
+    if (!glass || ak) {  // sem vidro (falhou): o fundo opaco na mesma cor
+        br->SetColor(ak ? K.overlay : dark ? D2D1::ColorF(0.17f, 0.165f, 0.165f, 1) : D2D1::ColorF(0.95f, 0.945f, 0.94f, 1));
         rt->FillRoundedRectangle(D2D1::RoundedRect(all, RR, RR), br);
     }
+    if (ak) {
+        br->SetColor(K.lineStrong);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), RR - 0.5f, RR - 0.5f), br, 1);
+    } else {
     // borda: só o fio claro por dentro (o vidro é o próprio painel, sem gradiente) e um contorno bem leve
     br->SetColor(D2D1::ColorF(1, 1, 1, dark ? 0.16f : 0.6f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(1, 1, W - 1, H - 1), RR - 1, RR - 1), br, 1);
     br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.5f) : D2D1::ColorF(0, 0, 0, 0.12f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.25f, 0.25f, W - 0.25f, H - 0.25f), RR - 0.25f, RR - 0.25f), br, 0.5f);
+    }
     // cores da captura: texto (67,62,56), ícones (61,51,48), botões redondos (89,70,50) sobre o vidro
-    D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.9f) : D2D1::ColorF(0, 0, 0, 0.76f);
-    D2D1_COLOR_F text2 = dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.5f);
-    D2D1_COLOR_F icon = dark ? D2D1::ColorF(1, 1, 1, 0.82f) : D2D1::ColorF(0, 0, 0, 0.74f);
+    D2D1_COLOR_F text = ak ? K.ink : dark ? D2D1::ColorF(1, 1, 1, 0.9f) : D2D1::ColorF(0, 0, 0, 0.76f);
+    D2D1_COLOR_F text2 = ak ? K.muted : dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.5f);
+    D2D1_COLOR_F icon = ak ? K.muted : dark ? D2D1::ColorF(1, 1, 1, 0.82f) : D2D1::ColorF(0, 0, 0, 0.74f);
     const float cy = 19.5f;
     bool canFull = !g_isIcon;  // pasta e ícone: sem tela cheia (o nome vem logo depois do fechar)
     bool image = !g_isIcon && g_text.empty() && !g_px.empty() && !g_media;
     // fechar e tela cheia: círculos cheios de 13 com o símbolo vazado, a 18 e 38 da borda
     auto roundBtn = [&](D2D1_POINT_2F c, bool hot) {
+        if (ak) {  // Arke: a small square, the wash; the glyph in ink
+            br->SetColor(hot ? K.washStrong : K.wash);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 9, c.y - 9, c.x + 9, c.y + 9), 5, 5), br);
+            br->SetColor(K.ink);
+            return;
+        }
         br->SetColor(dark ? D2D1::ColorF(1, 1, 1, hot ? 0.75f : 0.6f) : D2D1::ColorF(0.30f, 0.23f, 0.16f, hot ? 0.95f : 0.82f));
         rt->FillEllipse(D2D1::Ellipse(c, 6.5f, 6.5f), br);
         br->SetColor(dark ? D2D1::ColorF(0.16f, 0.16f, 0.16f) : D2D1::ColorF(0.95f, 0.93f, 0.90f));
@@ -700,7 +714,8 @@ void DrawGolden(ID2D1RenderTarget* rt, float W, float H, bool dark, bool glass) 
 
 void PaintGolden(ID2D1RenderTarget* rt, RECT wr, int wpx, int hpx, float sc, bool dark) {
     float W = wpx / sc, H = hpx / sc;
-    if (g_glass) {
+    if (g_glass && ui::ArkeUI()) backdrop::Set(g_back, 0, 0, 0, D2D1::ColorF(0, 0, 0, 0));  // Arke: flat, no glass
+    else if (g_glass) {
         // o vidro dos menus de contexto: fosco, não segue o controle de transparência
         // vidro bem fosco e com tinta firme (a dos menus deixava o painel transparente demais): o fundo só aparece
         // como cor, sem dar para ler o que está atrás, como no Quick Look do macOS 27
@@ -1400,7 +1415,7 @@ void CloseNow() {
 void quicklook::Close() {
     if (!g_wnd) return;
     if (g_qlAnimOut) return;  // já fechando
-    if (IsWindowVisible(g_wnd) && g_glass && liquid::Golden()) {  // some animado; o vídeo para já
+    if (IsWindowVisible(g_wnd) && g_glass && liquid::Golden() && !ui::ArkeUI()) {  // some animado; o vídeo para já
         MediaStop();
         HandlerStop();
         dica::Esconde();
@@ -1416,7 +1431,7 @@ void quicklook::Toggle(const std::wstring& path, bool activate) {
     if (IsOpen() && !_wcsicmp(path.c_str(), g_path.c_str())) { Close(); return; }
     if (!Ensure()) return;
     bool opening = !IsOpen();
-    if (opening && g_glass && liquid::Golden()) { g_qlOp = 0; g_qlSc = 0.94f; }  // a primeira pintura já sai do começo da animação
+    if (opening && g_glass && liquid::Golden() && !ui::ArkeUI()) { g_qlOp = 0; g_qlSc = 0.94f; }  // a primeira pintura já sai do começo da animação
     Load(path);
     Place();  // fechado: no meio do monitor do mouse; aberto: fica onde está, no tamanho da prévia nova
     // do Finder: não tira o foco dele (as setas trocam o arquivo e o espaço fecha, como no Mac)
@@ -1438,6 +1453,6 @@ void quicklook::Toggle(const std::wstring& path, bool activate) {
             Place(); Paint(); SyncBack();
         }
     }
-    if (opening && g_glass && liquid::Golden()) AnimStart(false);
+    if (opening && g_glass && liquid::Golden() && !ui::ArkeUI()) AnimStart(false);
     Log(L"quick look: %ls", path.c_str());
 }

@@ -214,8 +214,8 @@ void PaintWorldGolden(D2D1_SIZE_F sz, bool dark) {
         s->EndFigure(D2D1_FIGURE_END_CLOSED); ls->EndFigure(D2D1_FIGURE_END_OPEN);
         s->Close(); ls->Close(); s->Release(); ls->Release();
         rt->PushAxisAlignedClip(D2D1::RectF(0, top, sz.width, top + mapH), D2D1_ANTIALIAS_MODE_ALIASED);
-        br->SetColor(Rgb(0, 0, 0, 0.6f)); rt->FillGeometry(g, br);
-        br->SetColor(Rgb(255, 255, 255, 0.55f)); rt->DrawGeometry(line, br, 1);
+        SetC(Rgb(0, 0, 0, 0.6f)); rt->FillGeometry(g, br);
+        SetC(Rgb(255, 255, 255, 0.55f)); rt->DrawGeometry(line, br, 1);
         rt->PopAxisAlignedClip();
     }
     if (g) g->Release();
@@ -245,7 +245,7 @@ void PaintWorldGolden(D2D1_SIZE_F sz, bool dark) {
         bool day = t.wHour >= 6 && t.wHour < 18;
         D2D1_POINT_2F c{ x0 + 85, cy0 + 72 };
         Circle(c, 55, day ? Rgb(255, 255, 255) : Rgb(0, 0, 0), true);
-        if (!day) { br->SetColor(Rgb(255, 255, 255, 0.25f)); rt->DrawEllipse(D2D1::Ellipse(c, 55, 55), br, 0.75f); }
+        if (!day) { SetC(Rgb(255, 255, 255, 0.25f)); rt->DrawEllipse(D2D1::Ellipse(c, 55, 55), br, 0.75f); }
         D2D1_COLOR_F ink = day ? Rgb(0, 0, 0) : Rgb(255, 255, 255);
         for (int n = 1; n <= 12; n++) {
             double a = n * PI / 6;
@@ -253,10 +253,10 @@ void PaintWorldGolden(D2D1_SIZE_F sz, bool dark) {
             Text(std::to_wstring(n), g_tfDial, D2D1::RectF(nx - 10, ny - 8, nx + 10, ny + 8), ink);
         }
         double hm = (t.wHour % 12 + t.wMinute / 60.0) * PI / 6, mm = (t.wMinute + t.wSecond / 60.0) * PI / 30, ss = t.wSecond * PI / 30;
-        br->SetColor(ink);
+        SetC(ink);
         rt->DrawLine(c, { c.x + (float)sin(hm) * 26, c.y - (float)cos(hm) * 26 }, br, 3.2f);
         rt->DrawLine(c, { c.x + (float)sin(mm) * 40, c.y - (float)cos(mm) * 40 }, br, 2.4f);
-        br->SetColor(Rgb(255, 149, 0));
+        SetC(Rgb(255, 149, 0));
         rt->DrawLine({ c.x - (float)sin(ss) * 8, c.y + (float)cos(ss) * 8 }, { c.x + (float)sin(ss) * 46, c.y - (float)cos(ss) * 46 }, br, 1);
         Circle(c, 3, Rgb(255, 149, 0), true);
         Circle(c, 1.4f, day ? Rgb(255, 255, 255) : Rgb(0, 0, 0), true);
@@ -282,7 +282,7 @@ void PaintWorldGolden(D2D1_SIZE_F sz, bool dark) {
                 float w1 = TextW(g_tfCardSub, a1), w2 = TextW(g_tfCardSub, a2), gap = 14, iw = 12;
                 float total = iw + 3 + w1 + gap + iw + 3 + w2, sx = x0 + 85 - total / 2, yy = cy0 + 178;
                 auto sun = [&](float x, bool up) {
-                    br->SetColor(g2);
+                    SetC(g2);
                     rt->DrawLine({ x, yy + 4 }, { x + iw, yy + 4 }, br, 1.1f);
                     rt->PushAxisAlignedClip(D2D1::RectF(x - 1, yy - 1, x + iw + 1, yy + 4), D2D1_ANTIALIAS_MODE_ALIASED);  // só a metade de cima do sol
                     rt->DrawEllipse(D2D1::Ellipse({ x + iw / 2, yy + 4 }, 3, 3), br, 1.1f);
@@ -332,7 +332,7 @@ void Paint() {
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
     D2D1_COLOR_F line = dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.10f);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     const bool gg = BAR > 0;
     if (gg) PaintTabsGolden(sz, dark);
     // abas

@@ -275,7 +275,7 @@ const float G_TITLE = 32, G_ROW_Y = 50, G_RULER0 = 68, G_RULER1 = 100;
 IDWriteTextFormat *g_tfTitleG, *g_tfCtl, *g_tfCtlB, *g_tfCtlI, *g_tfRuler;
 
 void Chevron(float x, float y, D2D1_COLOR_F c, bool updown) {  // ⌄ ou ⌃⌄
-    br->SetColor(c);
+    SetC(c);
     if (updown) {
         rt->DrawLine({ x - 3.5f, y - 1.5f }, { x, y - 5 }, br, 1.3f); rt->DrawLine({ x, y - 5 }, { x + 3.5f, y - 1.5f }, br, 1.3f);
         rt->DrawLine({ x - 3.5f, y + 1.5f }, { x, y + 5 }, br, 1.3f); rt->DrawLine({ x, y + 5 }, { x + 3.5f, y + 1.5f }, br, 1.3f);
@@ -284,7 +284,7 @@ void Chevron(float x, float y, D2D1_COLOR_F c, bool updown) {  // ⌄ ou ⌃⌄
     }
 }
 void AlignIcon(float cx, float cy, int kind, D2D1_COLOR_F c) {  // 0 esquerda 1 centro 2 direita 3 justificado
-    br->SetColor(c);
+    SetC(c);
     const float L[4] = { 16, 10, 16, 10 };
     for (int i = 0; i < 4; i++) {
         float w = (i % 2) ? (kind == 3 ? 16.f : 10.f) : 16.f, y = cy - 4.5f + i * 3;
@@ -301,13 +301,13 @@ void PaintGolden() {
     D2D1_COLOR_F bg = dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255);
     D2D1_COLOR_F text = dark ? Rgb(235, 235, 235) : Rgb(29, 29, 31), pill = dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.075f);
     D2D1_COLOR_F gray = dark ? Rgb(160, 160, 165) : Rgb(120, 120, 124), sep = dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.10f);
-    rt->Clear(bg);
+    ClearBg(bg);
     // título: ícone do documento e o nome
     {
         float x = LeftX(88), cy = 16;
         D2D1_RECT_F ic = D2D1::RectF(x, cy - 8, x + 12, cy + 8);
         Fill(ic, dark ? Rgb(230, 230, 230) : Rgb(250, 250, 250), 1.5f);
-        br->SetColor(dark ? Rgb(255, 255, 255, 0.4f) : Rgb(0, 0, 0, 0.35f)); rt->DrawRoundedRectangle(D2D1::RoundedRect(ic, 1.5f, 1.5f), br, 0.75f);
+        SetC(dark ? Rgb(255, 255, 255, 0.4f) : Rgb(0, 0, 0, 0.35f)); rt->DrawRoundedRectangle(D2D1::RoundedRect(ic, 1.5f, 1.5f), br, 0.75f);
         for (int i = 0; i < 4; i++) Fill(D2D1::RectF(x + 2.5f, cy - 4.5f + i * 3, x + 9.5f, cy - 3.8f + i * 3), Rgb(120, 120, 120));
         wchar_t t[512] = {}; GetWindowTextW(wnd, t, 512);
         Text(t, g_tfTitleG, D2D1::RectF(x + 18, 0, sz.width - CapsW() - 20, G_TITLE), dark ? Rgb(255, 255, 255, 0.55f) : Rgb(0, 0, 0, 0.55f));
@@ -341,16 +341,16 @@ void PaintGolden() {
         D2D1_RECT_F r = D2D1::RectF(99, y0, 118, y1);
         COLORREF cc = (cf.dwEffects & CFE_AUTOCOLOR) || !(cf.dwMask & CFM_COLOR) ? (dark ? RGB(235, 235, 235) : RGB(0, 0, 0)) : cf.crTextColor;
         Fill(r, Rgb(GetRValue(cc), GetGValue(cc), GetBValue(cc)), 5);
-        br->SetColor(sep); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 5, 5), br, 0.5f);
+        SetC(sep); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 5, 5), br, 0.5f);
         reg(B_COLOR, r);
     }
     // limpar a formatação: "A" cortado em vermelho
     {
         D2D1_RECT_F r = D2D1::RectF(123, y0, 144, y1);
         Fill(r, dark ? Rgb(255, 255, 255, 0.06f) : Rgb(255, 255, 255), 6);
-        br->SetColor(sep); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br, 0.75f);
+        SetC(sep); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br, 0.75f);
         Text(L"A", g_tfCtlI, r, gray);
-        br->SetColor(Rgb(255, 59, 48)); rt->DrawLine({ r.left + 5, r.bottom - 4 }, { r.right - 5, r.top + 4 }, br, 1.1f);
+        SetC(Rgb(255, 59, 48)); rt->DrawLine({ r.left + 5, r.bottom - 4 }, { r.right - 5, r.top + 4 }, br, 1.1f);
         reg(B_CLEAR, r);
     }
     auto popup = [&](int id, D2D1_RECT_F r, const std::wstring& label) {
@@ -370,7 +370,7 @@ void PaintGolden() {
     {
         D2D1_RECT_F r = D2D1::RectF(318, y0, 369, y1);
         Fill(r, dark ? Rgb(255, 255, 255, 0.06f) : Rgb(255, 255, 255), 6);
-        br->SetColor(dark ? Rgb(255, 255, 255, 0.18f) : Rgb(0, 0, 0, 0.16f)); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br, 0.75f);
+        SetC(dark ? Rgb(255, 255, 255, 0.18f) : Rgb(0, 0, 0, 0.16f)); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br, 0.75f);
         Text(std::to_wstring(cf.yHeight > 0 ? cf.yHeight / 20 : 12), g_tfCtl, D2D1::RectF(r.left + 6, r.top, r.right - 22, r.bottom), text);
         D2D1_RECT_F a = D2D1::RectF(r.right - 21, r.top + 3, r.right - 3, r.bottom - 3);
         Fill(a, pill, 4);
@@ -397,7 +397,7 @@ void PaintGolden() {
     {
         D2D1_RECT_F r = D2D1::RectF(475, y0, 520, y1);
         Fill(r, pnone(pf) ? pill : (dark ? Rgb(255, 255, 255, 0.22f) : Rgb(0, 0, 0, 0.14f)), 6);
-        br->SetColor(text);
+        SetC(text);
         for (int i = 0; i < 3; i++) {
             float y = G_ROW_Y - 4 + i * 4;
             rt->FillEllipse(D2D1::Ellipse({ r.left + 11, y }, 1.1f, 1.1f), br);
@@ -429,7 +429,7 @@ void PaintGolden() {
             Fill(D2D1::RectF(x, base, x + 0.75f, base + h), tick);
             if (k % 8 == 0) Text(std::to_wstring(k / 8), g_tfRuler, D2D1::RectF(x + 2, base + 1, x + 30, base + 11), text);
         }
-        br->SetColor(dark ? Rgb(150, 150, 150) : Rgb(110, 110, 110));
+        SetC(dark ? Rgb(150, 150, 150) : Rgb(110, 110, 110));
         for (int k = 1; x0 + k * 36 < sz.width - 20 && k <= 13; k++) {  // tabulações a cada meia polegada
             float x = x0 + k * 36 + 1, y = G_RULER0 + 10;
             ID2D1PathGeometry* g = nullptr; d2d->CreatePathGeometry(&g);
@@ -456,7 +456,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = app2d::Size();
     D2D1_COLOR_F text = dark ? Rgb(235, 235, 235) : Rgb(40, 40, 42), on = Rgb(10, 132, 255);
-    rt->Clear(dark ? Rgb(44, 44, 46) : Rgb(246, 246, 246));
+    ClearBg(dark ? Rgb(44, 44, 46) : Rgb(246, 246, 246));
     if (!g_plain) {
         CHARFORMAT2W cf = CurChar();
         PARAFORMAT2 pf = CurPara();

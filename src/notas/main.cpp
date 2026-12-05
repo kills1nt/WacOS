@@ -190,7 +190,14 @@ float ToolStart() { return g_sideHidden ? 128.f : SideW(); }  // onde começam o
 struct Pal { D2D1_COLOR_F side, list, editor, text, text2, text3, line, sel, selFocus, icon, iconOff, hover, field; };
 void DrawIa(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const Pal& pal);  // Ferramentas de Escrita com IA (mais abaixo)
 Pal ColorsNormal();
+// Arke (12/2026): with the WacOS design on, Notes takes Arke's look: folders on the frame, list and note on the paper,
+// the chosen note in the accent wash, Arke's theme and accent (from %APPDATA%\Arke\settings.json).
+bool ArkeLook() { return semaforo::Wac() && !semaforo::Leopard(); }
 Pal Colors() {
+    if (ArkeLook()) {
+        const arke::Look& k = arke::Get(g_dark ? 1 : 0);
+        return { k.ground, k.surface, k.surface, k.ink, k.muted, k.subtle, k.line, k.selection, k.signalWash, k.muted, k.disabled, k.wash, k.wash };
+    }
     // issue #8 (macOS 26/27): o acrílico do Windows sozinho deixava a lateral num cinza turvo (e chapado com a janela
     // inativa). Por cima dele vai um véu na cor medida na foto (claro 236,236,240; escuro 32,34,38) a 72 %: o papel de
     // parede ainda tinge a lateral, como no Mac, mas o vidro fica discreto. O resto da paleta vem do tema normal.
@@ -222,8 +229,8 @@ Pal ColorsNormal() {
 
 }  // namespace
 
-D2D1_COLOR_F Accent() { return g_dark ? D2D1::ColorF(1.0f, 0.80f, 0.04f) : D2D1::ColorF(0.98f, 0.74f, 0.0f); }
-D2D1_COLOR_F AccentText() { return g_dark ? D2D1::ColorF(1.0f, 0.79f, 0.16f) : D2D1::ColorF(0.86f, 0.60f, 0.0f); }
+D2D1_COLOR_F Accent() { if (ArkeLook()) return arke::Get(g_dark ? 1 : 0).signal; return g_dark ? D2D1::ColorF(1.0f, 0.80f, 0.04f) : D2D1::ColorF(0.98f, 0.74f, 0.0f); }
+D2D1_COLOR_F AccentText() { if (ArkeLook()) return arke::Get(g_dark ? 1 : 0).signal; return g_dark ? D2D1::ColorF(1.0f, 0.79f, 0.16f) : D2D1::ColorF(0.86f, 0.60f, 0.0f); }
 void RequestPaint() { Invalidate(); }
 
 // ---------------------------------------------------------------------------
@@ -299,8 +306,8 @@ void BuildSide() {
     std::vector<NFolder*> user;
     for (auto& f : store::folders) if (f.id != L"notas" && f.id != L"mac" && f.id != L"math" && f.id != L"rapidas") user.push_back(&f);
     std::sort(user.begin(), user.end(), [](NFolder* a, NFolder* b) { return _wcsicmp(a->name.c_str(), b->name.c_str()) < 0; });
-    header(Tr(L"iCloud"));
-    if (!mac26 || !user.empty() || g_folder == L"todas") item(L"todas", L"Todo o iCloud", L"folder");
+    header(ArkeLook() ? Tr(L"Este PC") : Tr(L"iCloud"));  // Arke: the notes live on this PC, there is no iCloud
+    if (!mac26 || !user.empty() || g_folder == L"todas") item(L"todas", ArkeLook() ? L"Todas as notas" : L"Todo o iCloud", L"folder");
     item(L"notas", store::FolderName(L"notas"), L"folder");
     for (auto* f : user) item(f->id, f->name, L"folder");
     if (CountIn(L"apagadas") > 0) item(L"apagadas", L"Apagadas Recentemente", L"trash");
@@ -688,6 +695,7 @@ void DrawToolbarButtons(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const 
             for (int id : ids) if (g_btn[id].shown) { float cx = (g_btn[id].r.left + g_btn[id].r.right) / 2; l = std::min(l, cx - pad); rgt = std::max(rgt, cx + pad); }
             if (l > rgt) return;
             D2D1_RECT_F r = D2D1::RectF(l, TOOL_CY - 18, rgt, TOOL_CY + 18);
+            if (ArkeLook()) { br->SetColor(pal.hover); dc->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), br); return; }  // Arke: flat wash, no glass
             br->SetColor(D2D1::ColorF(0, 0, 0, g_dark ? 0.22f : 0.045f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top + 1, r.right, r.bottom + 1.5f), 18, 18), br);
             br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0.962f, 0.965f, 0.972f, 0.94f));
@@ -709,7 +717,7 @@ void DrawToolbarButtons(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const 
             float cx = (g_btn[id].r.left + g_btn[id].r.right) / 2;
             D2D1_RECT_F r = D2D1::RectF(cx - 18, TOOL_CY - 18, cx + 18, TOOL_CY + 18);
             bool overSide = !g_sideHidden && cx < SideW();
-            if (!overSide) { cap(id, id); continue; }
+            if (!overSide || ArkeLook()) { cap(id, id); continue; }
             br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(1, 1, 1, 0.38f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(r, 18, 18), br);
             br->SetColor(g_dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(1, 1, 1, 0.65f));
@@ -1797,7 +1805,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (l && !wcscmp((const wchar_t*)l, L"ImmersiveColorSet")) {
             DWORD v = 1, cb = sizeof(v);
             RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
-            g_dark = v == 0 && !semaforo::Leopard();
+            g_dark = (ArkeLook() ? arke::Get(-1).dark : v == 0) && !semaforo::Leopard();
             BOOL dm = g_dark; DwmSetWindowAttribute(h, 20, &dm, sizeof(dm));
             COLORREF border = g_dark ? RGB(88, 88, 92) : RGB(196, 196, 200); DwmSetWindowAttribute(h, 34, &border, sizeof(border));
             editor::SetDark(g_dark);
@@ -2541,7 +2549,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     ctxmenu::Init(hi, g_log);
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
-    g_dark = forceDark >= 0 ? forceDark == 1 : v == 0;
+    g_dark = forceDark >= 0 ? forceDark == 1 : ArkeLook() ? arke::Get(-1).dark : v == 0;
     if (semaforo::Leopard()) g_dark = false;  // o 10.5 não tinha modo escuro
     editor::SetDark(g_dark);
     store::Load();
@@ -2600,7 +2608,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     DwmExtendFrameIntoClientArea(g_hwnd, &margins);
     BOOL dm = g_dark; DwmSetWindowAttribute(g_hwnd, 20, &dm, sizeof(dm));
     COLORREF border = g_dark ? RGB(88, 88, 92) : RGB(196, 196, 200); DwmSetWindowAttribute(g_hwnd, 34, &border, sizeof(border));
-    int backdrop = 3;  // DWMSBT_TRANSIENTWINDOW: acrílico (a barra lateral é transparente)
+    int backdrop = ArkeLook() ? 1 : 3;  // DWMSBT_TRANSIENTWINDOW: acrílico (a barra lateral é transparente); Arke: none, flat
     DwmSetWindowAttribute(g_hwnd, 38, &backdrop, sizeof(backdrop));
     SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (!gfx::Init(g_hwnd)) { MessageBoxW(nullptr, Tr(L"Não foi possível iniciar o Direct2D. Veja notas.log."), Tr(L"Notas"), MB_ICONERROR); return 1; }

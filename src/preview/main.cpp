@@ -116,12 +116,17 @@ std::wstring g_jobPath; int g_jobGen = -1; bool g_quit = false;
 struct PageResult { int gen, page, width; UINT w, h; std::vector<BYTE> px; };
 struct InfoResult { int gen; std::vector<std::pair<float, float>> sizes; std::wstring error; };
 
+// Arke (12/2026): with the WacOS design on, Preview takes Arke's theme, palette and accent (arke::FromMac maps the
+// macOS colors below); the pages themselves stay white.
+bool Arke() { return semaforo::Wac() && !semaforo::Leopard(); }
 bool Dark() {
+    if (Arke()) return arke::Get(-1).dark;
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
     return v == 0;
 }
 float Sc() { return GetDpiForWindow(g_wnd) / 96.f; }
+void SetK(D2D1_COLOR_F c) { g_br->SetColor(Arke() ? arke::FromMac(arke::Get(-1), c) : c); }
 
 bool DecodeStream(IStream* st, UINT& w, UINT& h, std::vector<BYTE>& px) {
     IWICBitmapDecoder* dec = nullptr;
@@ -606,17 +611,17 @@ void SetMarkup(bool on) {
 void PaintMarkupBar(bool dark, float W) {
     g_mbtns.clear();
     if (!g_markup) return;
-    g_br->SetColor(dark ? D2D1::ColorF(0.21f, 0.21f, 0.22f) : D2D1::ColorF(0.93f, 0.93f, 0.94f));
+    SetK(dark ? D2D1::ColorF(0.21f, 0.21f, 0.22f) : D2D1::ColorF(0.93f, 0.93f, 0.94f));
     g_rt->FillRectangle(D2D1::RectF(0, TOOLH, W, TOOLH + MB), g_br);
-    g_br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
+    SetK(dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.12f));
     g_rt->DrawLine({ 0, TOOLH + MB - 0.5f }, { W, TOOLH + MB - 0.5f }, g_br, 1);
     struct T { int tool; wchar_t g; } tools[] = { { T_PEN, 0xE76D }, { T_HILITE, 0xE7E6 }, { T_RECT, 0xE739 }, { T_OVAL, 0xEA3A }, { T_ARROW, 0xE72A }, { T_TEXT, 0xE8D2 }, { T_SIGN, 0xEE56 }, { T_CROP, 0xE7A8 } };
     float x = 14, cy = TOOLH + MB / 2;
     for (auto& t : tools) {
         if (t.tool == T_CROP && g_pdf) continue;
         D2D1_RECT_F r = D2D1::RectF(x, cy - 14, x + 32, cy + 14);
-        if (g_tool == t.tool) { g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.10f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), g_br); }
-        g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.85f) : D2D1::ColorF(0, 0, 0, 0.75f));
+        if (g_tool == t.tool) { SetK(dark ? D2D1::ColorF(1, 1, 1, 0.18f) : D2D1::ColorF(0, 0, 0, 0.10f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), g_br); }
+        SetK(dark ? D2D1::ColorF(1, 1, 1, 0.85f) : D2D1::ColorF(0, 0, 0, 0.75f));
         wchar_t g[2] = { t.g, 0 };
         g_rt->DrawTextW(g, 1, g_tfIcon, r, g_br);
         g_mbtns.push_back({ 0, t.tool, r });
@@ -625,25 +630,25 @@ void PaintMarkupBar(bool dark, float W) {
     x += 14;
     for (int i = 0; i < 7; i++) {
         D2D1_POINT_2F c{ x + 11, cy };
-        g_br->SetColor(COLORS[i]); g_rt->FillEllipse(D2D1::Ellipse(c, 9, 9), g_br);
-        g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.3f) : D2D1::ColorF(0, 0, 0, 0.25f)); g_rt->DrawEllipse(D2D1::Ellipse(c, 9, 9), g_br, 1);
-        if (i == g_color) { g_br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1, 1)); g_rt->DrawEllipse(D2D1::Ellipse(c, 12.5f, 12.5f), g_br, 2); }
+        SetK(COLORS[i]); g_rt->FillEllipse(D2D1::Ellipse(c, 9, 9), g_br);
+        SetK(dark ? D2D1::ColorF(1, 1, 1, 0.3f) : D2D1::ColorF(0, 0, 0, 0.25f)); g_rt->DrawEllipse(D2D1::Ellipse(c, 9, 9), g_br, 1);
+        if (i == g_color) { SetK(D2D1::ColorF(0.04f, 0.52f, 1, 1)); g_rt->DrawEllipse(D2D1::Ellipse(c, 12.5f, 12.5f), g_br, 2); }
         g_mbtns.push_back({ 1, i, D2D1::RectF(x, cy - 12, x + 22, cy + 12) });
         x += 28;
     }
     x += 14;
     D2D1_RECT_F u = D2D1::RectF(x, cy - 14, x + 32, cy + 14);
-    g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, g_anns.empty() ? 0.3f : 0.85f) : D2D1::ColorF(0, 0, 0, g_anns.empty() ? 0.25f : 0.75f));
+    SetK(dark ? D2D1::ColorF(1, 1, 1, g_anns.empty() ? 0.3f : 0.85f) : D2D1::ColorF(0, 0, 0, g_anns.empty() ? 0.25f : 0.75f));
     wchar_t ug[2] = { 0xE7A7, 0 }; g_rt->DrawTextW(ug, 1, g_tfIcon, u, g_br);
     g_mbtns.push_back({ 2, 0, u });
     if (g_tool == T_SIGN) {
         const wchar_t* tip = g_sign.empty() || g_signCapture ? Tr(L"Desenhe a assinatura na página; ela fica guardada.") : Tr(L"Clique na página para pôr a assinatura. Botão direito: desenhar outra.");
-        g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.55f));
+        SetK(dark ? D2D1::ColorF(1, 1, 1, 0.55f) : D2D1::ColorF(0, 0, 0, 0.55f));
         g_rt->DrawTextW(tip, (UINT32)wcslen(tip), g_tfSub, D2D1::RectF(u.right + 16, TOOLH, W - 100, TOOLH + MB), g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     D2D1_RECT_F ok = D2D1::RectF(W - 84, cy - 13, W - 14, cy + 13);
-    g_br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1, 1)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(ok, 6, 6), g_br);
-    g_br->SetColor(D2D1::ColorF(1, 1, 1, 1)); g_rt->DrawTextW(L"OK", 2, g_tfEmpty, ok, g_br);
+    SetK(D2D1::ColorF(0.04f, 0.52f, 1, 1)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(ok, 6, 6), g_br);
+    g_br->SetColor(Arke() ? arke::Get(-1).onSignal : D2D1::ColorF(1, 1, 1, 1)); g_rt->DrawTextW(L"OK", 2, g_tfEmpty, ok, g_br);
     g_mbtns.push_back({ 3, 0, ok });
 }
 
@@ -654,7 +659,7 @@ void Paint() {
     D2D1_SIZE_F v = ViewSize();
     float W = v.width;
     g_rt->BeginDraw();
-    g_rt->Clear(dark ? D2D1::ColorF(0.118f, 0.118f, 0.122f) : D2D1::ColorF(0.89f, 0.89f, 0.90f));
+    g_rt->Clear(Arke() ? arke::Get(-1).ground : dark ? D2D1::ColorF(0.118f, 0.118f, 0.122f) : D2D1::ColorF(0.89f, 0.89f, 0.90f));
     // páginas
     float tw, th; auto pl = Layout(tw, th);
     const float XS = SideW();
@@ -669,7 +674,7 @@ void Paint() {
         if (g_pdf) {  // pede a página na resolução da tela (de novo se o zoom mudou bastante)
             int want = std::min(6000, (int)std::lround((r.right - r.left) * sc));
             if (!pg.pending && (pg.renderedW == 0 || std::abs(pg.renderedW - want) > want / 6)) { pg.pending = true; Request(p.idx, want); }
-            g_br->SetColor(D2D1::ColorF(0, 0, 0, 0.18f));
+            SetK(D2D1::ColorF(0, 0, 0, 0.18f));
             g_rt->FillRectangle(D2D1::RectF(r.left + 1, r.top + 2, r.right + 1, r.bottom + 3), g_br);  // sombra leve
             g_br->SetColor(D2D1::ColorF(1, 1, 1));
             g_rt->FillRectangle(r, g_br);
@@ -691,9 +696,9 @@ void Paint() {
     g_rt->PopAxisAlignedClip();
     g_thumbHits.clear();
     if (XS > 0) {  // coluna das miniaturas
-        g_br->SetColor(dark ? D2D1::ColorF(0.17f, 0.165f, 0.16f) : D2D1::ColorF(0.93f, 0.93f, 0.925f));
+        SetK(dark ? D2D1::ColorF(0.17f, 0.165f, 0.16f) : D2D1::ColorF(0.93f, 0.93f, 0.925f));
         g_rt->FillRectangle(D2D1::RectF(0, 0, XS, TB + v.height), g_br);
-        g_br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.5f) : D2D1::ColorF(0, 0, 0, 0.10f));
+        SetK(dark ? D2D1::ColorF(0, 0, 0, 0.5f) : D2D1::ColorF(0, 0, 0, 0.10f));
         g_rt->FillRectangle(D2D1::RectF(XS - 0.5f, 0, XS, TB + v.height), g_br);
         g_rt->PushAxisAlignedClip(D2D1::RectF(0, TOOLH, XS, TB + v.height), D2D1_ANTIALIAS_MODE_ALIASED);
         int cur = CurrentPage();
@@ -704,13 +709,13 @@ void Paint() {
             D2D1_RECT_F pr = D2D1::RectF((XS - tw2) / 2, y + 8, (XS + tw2) / 2, y + 8 + th2);
             D2D1_RECT_F cell = D2D1::RectF(14, y, XS - 14, pr.bottom + 26);
             if (cell.bottom > TOOLH && cell.top < TB + v.height) {
-                if (i == cur) { g_br->SetColor(dark ? D2D1::ColorF(0.33f, 0.42f, 0.58f, 0.85f) : D2D1::ColorF(0.55f, 0.64f, 0.78f, 0.85f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cell.left, cell.top, cell.right, pr.bottom + 8), 8, 8), g_br); }
-                g_br->SetColor(D2D1::ColorF(0, 0, 0, 0.15f)); g_rt->FillRectangle(D2D1::RectF(pr.left + 0.5f, pr.top + 1, pr.right + 0.5f, pr.bottom + 1.5f), g_br);
+                if (i == cur) { SetK(Arke() ? arke::Get(-1).signalWash : dark ? D2D1::ColorF(0.33f, 0.42f, 0.58f, 0.85f) : D2D1::ColorF(0.55f, 0.64f, 0.78f, 0.85f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cell.left, cell.top, cell.right, pr.bottom + 8), 8, 8), g_br); }
+                SetK(D2D1::ColorF(0, 0, 0, 0.15f)); g_rt->FillRectangle(D2D1::RectF(pr.left + 0.5f, pr.top + 1, pr.right + 0.5f, pr.bottom + 1.5f), g_br);
                 g_br->SetColor(D2D1::ColorF(1, 1, 1)); g_rt->FillRectangle(pr, g_br);
                 if (pg.bmp) g_rt->DrawBitmap(pg.bmp, pr, 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 else if (!pg.pending && pg.renderedW == 0) { pg.pending = true; Request(i, (int)std::lround(tw2 * 2 * sc)); }  // a miniatura também serve de primeira imagem
                 wchar_t nb[16]; swprintf_s(nb, L"%d", i + 1);
-                g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.75f) : D2D1::ColorF(0, 0, 0, 0.7f));
+                SetK(dark ? D2D1::ColorF(1, 1, 1, 0.75f) : D2D1::ColorF(0, 0, 0, 0.7f));
                 g_rt->DrawTextW(nb, (UINT32)wcslen(nb), g_tfThumbNum ? g_tfThumbNum : g_tfSub, D2D1::RectF(cell.left, pr.bottom + 8, cell.right, pr.bottom + 24), g_br);
             }
             g_thumbHits.push_back({ i, cell });
@@ -721,15 +726,15 @@ void Paint() {
     }
     if (g_pages.empty()) {
         const wchar_t* t = !g_error.empty() ? g_error.c_str() : g_path.empty() ? Tr(L"Abra uma imagem ou um PDF (Ctrl+O) ou solte um arquivo aqui.") : Tr(L"Abrindo…");
-        g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.5f) : D2D1::ColorF(0, 0, 0, 0.5f));
+        SetK(dark ? D2D1::ColorF(1, 1, 1, 0.5f) : D2D1::ColorF(0, 0, 0, 0.5f));
         g_rt->DrawTextW(t, (UINT32)wcslen(t), g_tfEmpty, D2D1::RectF(20, TB, W - 20, TB + v.height), g_br);
     }
     // barra de ferramentas (a janela toda; com a coluna, ela fica atrás só do conteúdo)
     W = v.width + XS;
-    g_br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f) : D2D1::ColorF(0.965f, 0.965f, 0.965f));
+    SetK(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f) : D2D1::ColorF(0.965f, 0.965f, 0.965f));
     g_rt->FillRectangle(D2D1::RectF(XS, 0, W, TOOLH), g_br);
-    if (XS > 0) { g_br->SetColor(dark ? D2D1::ColorF(0.17f, 0.165f, 0.16f) : D2D1::ColorF(0.93f, 0.93f, 0.925f)); g_rt->FillRectangle(D2D1::RectF(0, 0, XS - 0.5f, TOOLH), g_br); }
-    g_br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.14f));
+    if (XS > 0) { SetK(dark ? D2D1::ColorF(0.17f, 0.165f, 0.16f) : D2D1::ColorF(0.93f, 0.93f, 0.925f)); g_rt->FillRectangle(D2D1::RectF(0, 0, XS - 0.5f, TOOLH), g_br); }
+    SetK(dark ? D2D1::ColorF(0, 0, 0, 0.6f) : D2D1::ColorF(0, 0, 0, 0.14f));
     g_rt->DrawLine({ 0, TOOLH - 0.5f }, { W, TOOLH - 0.5f }, g_br, 1);
     std::wstring name = g_path.empty() ? Tr(L"Pré-Visualização") : g_path.substr(g_path.find_last_of(L"\\/") + 1);
     std::wstring sub;
@@ -742,11 +747,12 @@ void Paint() {
     float bx = W - 14;
     if (g_unified) {  // macOS 27: grupos de vidro
         auto glass = [&](D2D1_RECT_F r) {
+            if (Arke()) { g_br->SetColor(arke::Get(-1).wash); g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), g_br); return; }  // Arke: flat
             float rad = (r.bottom - r.top) / 2;
-            for (int k = 3; k >= 1; k--) { g_br->SetColor(D2D1::ColorF(0, 0, 0, dark ? 0.10f : 0.035f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 0.5f, r.top + k * 0.6f, r.right + k * 0.5f, r.bottom + k * 1.1f), rad + k, rad + k), g_br); }
-            g_br->SetColor(dark ? D2D1::ColorF(0.24f, 0.24f, 0.245f, 1) : D2D1::ColorF(0.985f, 0.985f, 0.985f, 1));
+            for (int k = 3; k >= 1; k--) { SetK(D2D1::ColorF(0, 0, 0, dark ? 0.10f : 0.035f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - k * 0.5f, r.top + k * 0.6f, r.right + k * 0.5f, r.bottom + k * 1.1f), rad + k, rad + k), g_br); }
+            SetK(dark ? D2D1::ColorF(0.24f, 0.24f, 0.245f, 1) : D2D1::ColorF(0.985f, 0.985f, 0.985f, 1));
             g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), g_br);
-            g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.13f) : D2D1::ColorF(0, 0, 0, 0.09f));
+            SetK(dark ? D2D1::ColorF(1, 1, 1, 0.13f) : D2D1::ColorF(0, 0, 0, 0.09f));
             g_rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f), rad - 0.25f, rad - 0.25f), g_br, 0.5f);
         };
         // da direita para a esquerda: imprimir, exportar, girar, marcar (redondos) e a cápsula −/ajustar/+
@@ -766,9 +772,9 @@ void Paint() {
         }
         for (int i = 0; i < (int)g_btns.size(); i++) {
             auto& bt = g_btns[i];
-            if (i == g_hoverBtn || (bt.id == B_MARK && g_markup)) { g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.06f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(bt.r, 18, 18), g_br); }
+            if (i == g_hoverBtn || (bt.id == B_MARK && g_markup)) { SetK(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.06f)); g_rt->FillRoundedRectangle(D2D1::RoundedRect(bt.r, Arke() ? 8.f : 18.f, Arke() ? 8.f : 18.f), g_br); }
             bool off = (bt.id == B_ROT && g_pdf) || g_pages.empty();
-            g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, off ? 0.3f : 0.88f) : D2D1::ColorF(0, 0, 0, off ? 0.25f : 0.8f));
+            SetK(dark ? D2D1::ColorF(1, 1, 1, off ? 0.3f : 0.88f) : D2D1::ColorF(0, 0, 0, off ? 0.25f : 0.8f));
             if (bt.id == B_SIDE) {  // o ícone da lateral e o ⌄
                 float cx = bt.r.left + 19, cy = 26;
                 g_rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 8, cy - 6.5f, cx + 8, cy + 6.5f), 2.5f, 2.5f), g_br, 1.3f);
@@ -785,18 +791,18 @@ void Paint() {
         bt.r = D2D1::RectF(bx - 34, TOOLH / 2 - 15, bx, TOOLH / 2 + 15);
         bx -= 38;
         if (i == g_hoverBtn || (bt.id == B_MARK && g_markup)) {
-            g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.07f));
+            SetK(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.07f));
             g_rt->FillRoundedRectangle(D2D1::RoundedRect(bt.r, 7, 7), g_br);
         }
         bool off = (bt.id == B_ROT && g_pdf) || g_pages.empty();
-        g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, off ? 0.3f : 0.82f) : D2D1::ColorF(0, 0, 0, off ? 0.25f : 0.72f));
+        SetK(dark ? D2D1::ColorF(1, 1, 1, off ? 0.3f : 0.82f) : D2D1::ColorF(0, 0, 0, off ? 0.25f : 0.72f));
         wchar_t g[2] = { bt.glyph, 0 };
         g_rt->DrawTextW(g, 1, g_tfIcon, bt.r, g_br);
     }
-    g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f));
+    SetK(dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f));
     float tx = g_unified ? (XS > 0 ? XS + 12.f : (g_pdf && g_pages.size() > 1 ? 146.f : 96.f) - (semaforo::Wac() ? 72.f : 0.f)) : 16.f;  // macOS 27: depois dos três botões (ou da coluna)
     g_rt->DrawTextW(name.c_str(), (UINT32)name.size(), g_tfTitle, D2D1::RectF(tx, 8, bx - 10, 28), g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.5f) : D2D1::ColorF(0, 0, 0, 0.5f));
+    SetK(dark ? D2D1::ColorF(1, 1, 1, 0.5f) : D2D1::ColorF(0, 0, 0, 0.5f));
     g_rt->DrawTextW(sub.c_str(), (UINT32)sub.size(), g_tfSub, D2D1::RectF(tx, 28, bx - 10, 46), g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     PaintMarkupBar(dark, W);
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) DropRes();

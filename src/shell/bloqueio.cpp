@@ -216,6 +216,10 @@ void DrawAt(ID2D1DeviceContext* dc, IDWriteTextLayout* l, float cx, float base, 
 }
 
 bool TahoeLock();
+// Arke (12/2026): Segoe UI Variable instead of SF, a plain white clock, square field and button, Arke's power menu
+bool Ak() { return ui::ArkeUI() && !liquid::Leopard(); }
+const wchar_t* TxtFont() { return Ak() ? arke::Font() : L"SF Pro Text"; }
+const wchar_t* DspFont() { return Ak() ? arke::FontDisplay() : L"SF Pro Display"; }
 std::wstring DateText() {
     SYSTEMTIME st; GetLocalTime(&st);
     wchar_t d[128] = {};
@@ -417,16 +421,21 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     dc->SetTransform(M);
     ID2D1Brush* ink = vib ? (ID2D1Brush*)vib : (ID2D1Brush*)br;
     if (vib) vib->SetTransform(inv);
-    if (TahoeLock()) {  // macOS 26: data menor e branca; relógio fino de vidro (medidas do vídeo, 1080p)
+    if (Ak()) {  // Arke: date and time in plain white Segoe UI Variable Display, no glass
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.88f * topA));
+        if (auto* l = Lay(DateText(), DspFont(), 22, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) { DrawAt(dc, l, W / 2, 122, br); l->Release(); }
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.96f * topA));
+        if (auto* l = Lay(TimeText(), DspFont(), 112, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) { DrawAt(dc, l, W / 2, 236, br); l->Release(); }
+    } else if (TahoeLock()) {  // macOS 26: data menor e branca; relógio fino de vidro (medidas do vídeo, 1080p)
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * topA));
-        if (auto* l = Lay(DateText(), L"SF Pro Display", 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) { DrawAt(dc, l, W / 2, 122, br); l->Release(); }
-        if (auto* l = Lay(TimeText(), L"SF Pro Display", 124, DWRITE_FONT_WEIGHT_NORMAL, W)) { GlassText(dc, l, W / 2, 238, vib, topA); l->Release(); }
+        if (auto* l = Lay(DateText(), DspFont(), 25, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) { DrawAt(dc, l, W / 2, 122, br); l->Release(); }
+        if (auto* l = Lay(TimeText(), DspFont(), 124, DWRITE_FONT_WEIGHT_NORMAL, W)) { GlassText(dc, l, W / 2, 238, vib, topA); l->Release(); }
     } else {
-    if (auto* l = Lay(DateText(), L"SF Pro Display", 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) {
+    if (auto* l = Lay(DateText(), DspFont(), 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) {
         ink->SetOpacity(0.92f * topA); if (!vib) br->SetColor(D2D1::ColorF(1, 1, 1, 0.75f * topA));
         DrawAt(dc, l, W / 2, 125, ink); l->Release();
     }
-    if (auto* l = Lay(TimeText(), L"SF Pro Display", 133, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) {
+    if (auto* l = Lay(TimeText(), DspFont(), 133, DWRITE_FONT_WEIGHT_SEMI_BOLD, W)) {
         ink->SetOpacity(0.97f * topA); if (!vib) br->SetColor(D2D1::ColorF(1, 1, 1, 0.80f * topA));
         DrawAt(dc, l, W / 2, 248, ink); l->Release();
     }
@@ -454,7 +463,7 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
         }
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.92f * topA));
         Glyph(dc, br, L"\xE765", 14, { x, y + 1 });
-        if (auto* l = Lay(InputName(), L"SF Pro Text", 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200)) {
+        if (auto* l = Lay(InputName(), TxtFont(), 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 200)) {
             DWRITE_TEXT_METRICS tm{}; l->GetMetrics(&tm);
             DrawAt(dc, l, x - 14 - tm.width / 2, 14, br); l->Release();
         }
@@ -483,7 +492,7 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
         if (auto* l = Lay(ini, L"SF Pro Rounded", 22, DWRITE_FONT_WEIGHT_MEDIUM, 100)) { DrawAt(dc, l, g.cx, g.avatarCy + 8, br); l->Release(); }
     }
     br->SetColor(D2D1::ColorF(1, 1, 1, botA));
-    if (auto* l = Lay(g_display, L"SF Pro Text", 13, DWRITE_FONT_WEIGHT_BOLD, 400)) { DrawAt(dc, l, g.cx, g.nameBase, br); l->Release(); }
+    if (auto* l = Lay(g_display, TxtFont(), 13, DWRITE_FONT_WEIGHT_BOLD, 400)) { DrawAt(dc, l, g.cx, g.nameBase, br); l->Release(); }
 
     // campo da senha (chacoalha quando erra)
     float st = (float)(now - g_shakeAt) / (float)SHAKE_MS, sx = 0;
@@ -491,6 +500,12 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     D2D1_RECT_F f = D2D1::RectF(g.cx - FIELD_W / 2 + sx, g.fieldTop, g.cx + FIELD_W / 2 + sx, g.fieldTop + FIELD_H);
     bool waiting = GetTickCount64() < g_waitUntil;
     br->SetColor(D2D1::ColorF(1, 1, 1, (waiting ? 0.22f : 0.36f) * botA));
+    if (Ak()) {  // Arke: a square-ish field with a hairline
+        br->SetColor(D2D1::ColorF(1, 1, 1, (waiting ? 0.12f : 0.18f) * botA));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(f, 8, 8), br);
+        br->SetColor(D2D1::ColorF(1, 1, 1, 0.30f * botA));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(f.left + 0.5f, f.top + 0.5f, f.right - 0.5f, f.bottom - 0.5f), 7.5f, 7.5f), br, 1);
+    } else
     dc->FillRoundedRectangle(D2D1::RoundedRect(f, FIELD_H / 2, FIELD_H / 2), br);
     float cy = (f.top + f.bottom) / 2;
     if (!g_pw.empty()) {  // bolinhas
@@ -498,7 +513,7 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
         float x = f.left + 11;
         for (size_t i = 0; i < g_pw.size() && x < f.right - 26; i++, x += 7.2f) dc->FillEllipse(D2D1::Ellipse({ x, cy }, 2.6f, 2.6f), br);
         if (!g_checking && std::fmod(now - g_caretAt, 1060.0) < 530) dc->FillRectangle(D2D1::RectF(x - 1.5f, cy - 6, x - 0.5f, cy + 6), br);
-    } else if (auto* l = Lay(waiting ? Tr(L"Aguarde…") : Tr(L"Digite a Senha"), L"SF Pro Text", 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, 300)) {
+    } else if (auto* l = Lay(waiting ? Tr(L"Aguarde…") : Tr(L"Digite a Senha"), TxtFont(), 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, 300)) {
         DWRITE_TEXT_METRICS tm{}; l->GetMetrics(&tm);
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.55f * botA));
         DrawAt(dc, l, f.left + 10 + tm.width / 2, cy + 4, br); l->Release();
@@ -509,7 +524,7 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     }
     if (GetKeyState(VK_CAPITAL) & 1) {  // Caps Lock ligado, como no Mac
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.8f * botA));
-        if (auto* l = Lay(L"⇪", L"SF Pro Text", 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30)) { DrawAt(dc, l, f.right - (g_pw.empty() ? 11 : 27), cy + 4, br); l->Release(); }
+        if (auto* l = Lay(L"⇪", TxtFont(), 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, 30)) { DrawAt(dc, l, f.right - (g_pw.empty() ? 11 : 27), cy + 4, br); l->Release(); }
     }
     if (g_checking) {  // girando enquanto confere
         D2D1_POINT_2F c{ f.right - 11, cy };
@@ -522,7 +537,8 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     } else if (!g_pw.empty()) {  // botão de entrar (seta no círculo)
         D2D1_POINT_2F c{ f.right - 11, cy };
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.38f * botA));
-        dc->FillEllipse(D2D1::Ellipse(c, 7.5f, 7.5f), br);
+        if (Ak()) dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 7.5f, c.y - 7.5f, c.x + 7.5f, c.y + 7.5f), 4, 4), br);
+        else dc->FillEllipse(D2D1::Ellipse(c, 7.5f, 7.5f), br);
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f * botA));
         dc->DrawLine({ c.x - 3.5f, c.y }, { c.x + 3.5f, c.y }, br, 1.4f);
         dc->DrawLine({ c.x + 0.5f, c.y - 3 }, { c.x + 3.6f, c.y }, br, 1.4f);
@@ -530,7 +546,7 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
     }
     std::wstring hint = g_msg;
     if (hint.empty() && g_helloOk && g_pw.empty()) hint = Tr(L"Pressione Enter para usar o Windows Hello");
-    if (!hint.empty()) if (auto* l = Lay(hint, L"SF Pro Text", 10, DWRITE_FONT_WEIGHT_SEMI_BOLD, 190, true)) {
+    if (!hint.empty()) if (auto* l = Lay(hint, TxtFont(), 10, DWRITE_FONT_WEIGHT_SEMI_BOLD, 190, true)) {
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.80f * botA));
         DrawAt(dc, l, g.cx, f.bottom + 15, br); l->Release();
     }
@@ -541,15 +557,17 @@ void Draw(ID2D1DeviceContext* dc, Mon& m, float W, float H, double now) {
         const wchar_t* items[] = { Tr(L"Suspender"), Tr(L"Reiniciar…"), Tr(L"Desligar…") };
         float mw = 150, ih = 22, mx = std::min(W - mw - 6, g_powerRc.left), my = 26;
         g_menuRc = D2D1::RectF(mx, my, mx + mw, my + 10 + ih * 3);
-        br->SetColor(D2D1::ColorF(0.14f, 0.14f, 0.18f, 0.82f));
+        const bool ak = Ak();
+        const arke::Look& K = ui::K();
+        br->SetColor(ak ? K.overlay : D2D1::ColorF(0.14f, 0.14f, 0.18f, 0.82f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(g_menuRc, 8, 8), br);
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
+        br->SetColor(ak ? K.lineStrong : D2D1::ColorF(1, 1, 1, 0.16f));
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mx + 0.5f, my + 0.5f, mx + mw - 0.5f, g_menuRc.bottom - 0.5f), 7.5f, 7.5f), br, 1);
         for (int i = 0; i < 3; i++) {
             D2D1_RECT_F r = D2D1::RectF(mx + 5, my + 5 + i * ih, mx + mw - 5, my + 5 + (i + 1) * ih);
-            if (i == g_menuHover) { br->SetColor(D2D1::ColorF(0.04f, 0.47f, 1.0f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, 4, 4), br); }
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
-            if (auto* l = Lay(items[i], L"SF Pro Text", 13, DWRITE_FONT_WEIGHT_NORMAL, 300)) {
+            if (i == g_menuHover) { br->SetColor(ak ? K.washStrong : D2D1::ColorF(0.04f, 0.47f, 1.0f)); dc->FillRoundedRectangle(D2D1::RoundedRect(r, ak ? 6.f : 4.f, ak ? 6.f : 4.f), br); }
+            br->SetColor(ak ? K.ink : D2D1::ColorF(1, 1, 1, 0.95f));
+            if (auto* l = Lay(items[i], TxtFont(), 13, DWRITE_FONT_WEIGHT_NORMAL, 300)) {
                 DWRITE_TEXT_METRICS tm{}; l->GetMetrics(&tm);
                 DrawAt(dc, l, r.left + 9 + tm.width / 2, (r.top + r.bottom) / 2 + 4.5f, br); l->Release();
             }

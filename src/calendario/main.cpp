@@ -41,6 +41,9 @@ int g_editing = -1;
 IDWriteTextFormat *g_tfTitleG, *g_tfTitleYG, *g_tfSeg, *g_tfSideG, *g_tfSideBold, *g_tfSecG, *g_tfMiniT, *g_tfMiniD, *g_tfMiniW;
 IDWriteTextFormat *g_tfYearDay, *g_tfMonth, *g_tfYear, *g_tfBtn, *g_tfDay, *g_tfDayNum, *g_tfEv, *g_tfEvSmall, *g_tfHour, *g_tfHeadDay, *g_tfIcon;
 
+// "today" and "now": macOS red; under Arke the accent (system blue is what Map turns into Arke's accent)
+D2D1_COLOR_F Hoje() { return app2d::Arke() ? Rgb(10, 132, 255) : Rgb(255, 59, 48); }
+
 D2D1_COLOR_F EvColor(int i) {
     static const D2D1_COLOR_F c[] = { Rgb(10, 132, 255), Rgb(255, 69, 58), Rgb(255, 159, 10), Rgb(48, 209, 88), Rgb(191, 90, 242), Rgb(255, 214, 10), Rgb(172, 142, 104) };
     return c[((i % 7) + 7) % 7];
@@ -263,7 +266,7 @@ void PaintMonth(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_F gray,
         D2D1_RECT_F nr = D2D1::RectF(c.right - 70, c.top + 4, c.right - 8, c.top + 26);
         if (day == today) {
             float w = TextW(g_tfDayNum, n) + 12;
-            Fill(D2D1::RectF(c.right - 8 - w, c.top + 4, c.right - 8, c.top + 26), Rgb(255, 59, 48), 11);
+            Fill(D2D1::RectF(c.right - 8 - w, c.top + 4, c.right - 8, c.top + 26), Hoje(), 11);
             Text(n, g_tfDayNum, D2D1::RectF(c.right - 8 - w, c.top + 4, c.right - 14, c.top + 26), Rgb(255, 255, 255));
         } else Text(n, g_tfDayNum, nr, other ? gray : text);
         g_hits.push_back({ 2, -1, day, c });
@@ -310,7 +313,7 @@ void PaintGrid(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_F gray, 
         SYSTEMTIME s = FromMin(day);
         D2D1_RECT_F h = D2D1::RectF(LEFTCOL + d * cw, TB, LEFTCOL + (d + 1) * cw, TB + WEEKHEAD);
         wchar_t b[48]; swprintf_s(b, L"%ls %d", WeekdayShort(s.wDayOfWeek), s.wDay);
-        if (day == today) Text(b, g_tfHeadDay, h, Rgb(255, 59, 48)); else Text(b, g_tfHeadDay, h, text);
+        if (day == today) Text(b, g_tfHeadDay, h, Hoje()); else Text(b, g_tfHeadDay, h, text);
         g_hits.push_back({ 2, -1, day, D2D1::RectF(h.left, TB + WEEKHEAD, h.right, TB + WEEKHEAD + ALLDAY) });
         float x = h.left + 2;
         for (auto& e : g_ev) if (e.allDay && OnDay(e, day) && CalOn(e)) {
@@ -358,8 +361,8 @@ void PaintGrid(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_F gray, 
         if (day == today) {  // linha vermelha da hora atual
             long long now = NowMin();
             float y = y0 + (now - day) / 60.f * HOUR;
-            Fill(D2D1::RectF(x, y - 1, x + cw, y + 1), Rgb(255, 59, 48));
-            Circle({ x + 2, y }, 4, Rgb(255, 59, 48), true);
+            Fill(D2D1::RectF(x, y - 1, x + cw, y + 1), Hoje());
+            Circle({ x + 2, y }, 4, Hoje(), true);
         }
     }
     rt->PopAxisAlignedClip();
@@ -376,7 +379,7 @@ void PaintYear(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_F gray) 
         std::wstring mn = MonthName(m + 1);
         if (!idioma::En() && !mn.empty()) mn[0] = towupper(mn[0]);
         bool cur = a.wYear == tn.wYear && m + 1 == tn.wMonth;
-        Text(mn, g_tfHeadDay, D2D1::RectF(x0 + 6, y0 + 4, x0 + mw - 10, y0 + 26), cur ? Rgb(255, 59, 48) : text);
+        Text(mn, g_tfHeadDay, D2D1::RectF(x0 + 6, y0 + 4, x0 + mw - 10, y0 + 26), cur ? Hoje() : text);
         if (g_tfHeadDay) {}
         SYSTEMTIME s1{}; s1.wYear = a.wYear; s1.wMonth = (WORD)(m + 1); s1.wDay = 1;
         long long first = ToMin(s1), next = AddMonths(first, 1);
@@ -388,7 +391,7 @@ void PaintYear(D2D1_SIZE_F sz, bool dark, D2D1_COLOR_F text, D2D1_COLOR_F gray) 
             D2D1_RECT_F c = D2D1::RectF(x0 + (idx % 7) * cw, y0 + 44 + (idx / 7) * ch, x0 + (idx % 7 + 1) * cw, y0 + 44 + (idx / 7 + 1) * ch);
             long long day = AddDays(first, d - 1);
             bool has = false; for (auto& e : g_ev) if (CalOn(e) && OnDay(e, day)) { has = true; break; }
-            if (day == today) Circle({ (c.left + c.right) / 2, (c.top + c.bottom) / 2 }, std::min(cw, ch) * 0.42f, Rgb(255, 59, 48), true);
+            if (day == today) Circle({ (c.left + c.right) / 2, (c.top + c.bottom) / 2 }, std::min(cw, ch) * 0.42f, Hoje(), true);
             Text(std::to_wstring(d), g_tfYearDay, c, day == today ? Rgb(255, 255, 255) : text);
             if (has && day != today) Circle({ (c.left + c.right) / 2, c.bottom - 2 }, 1.8f, Rgb(10, 132, 255), true);
             g_hits.push_back({ 8, -1, day, c });
@@ -427,7 +430,7 @@ void MiniMonth(float x0, float bottom, bool dark, D2D1_COLOR_F text, D2D1_COLOR_
         float cx = x0 + 26.5f + (i % 7) * 28, cy = bottom - 133.5f + (i / 7) * 23.5f;
         D2D1_RECT_F c = D2D1::RectF(cx - 12, cy - 11, cx + 12, cy + 11);
         bool other = s.wMonth != am.wMonth, wk = s.wDayOfWeek == 0 || s.wDayOfWeek == 6;
-        if (day == today) Circle({ cx, cy }, 9.5f, Rgb(255, 59, 48), true);
+        if (day == today) Circle({ cx, cy }, 9.5f, Hoje(), true);
         else if (day == g_selDay) Circle({ cx, cy }, 9.5f, dark ? Rgb(255, 255, 255, 0.14f) : Rgb(0, 0, 0, 0.08f), true);
         Text(std::to_wstring(s.wDay), g_tfMiniD, c, day == today ? Rgb(255, 255, 255) : other ? faint : wk ? soft : text);
         g_hits.push_back({ 11, -1, day, c });
@@ -438,7 +441,7 @@ void PaintGolden() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     auto rems = Reminders();
     float X0 = g_side ? SIDE : 0;
     D2D1_SIZE_F csz{ sz.width - X0, sz.height };
@@ -461,7 +464,7 @@ void PaintGolden() {
         IconSidebar({ (b1.left + b1.right) / 2, (b1.top + b1.bottom) / 2 }, text);
         {   // bandeja (caixa de entrada)
             float cx = (b2.left + b2.right) / 2, cy = (b2.top + b2.bottom) / 2;
-            br->SetColor(text);
+            SetC(text);
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 8, cy - 5, cx + 8, cy + 6), 2.5f, 2.5f), br, 1.4f);
             rt->DrawLine({ cx - 8, cy + 0.5f }, { cx - 3, cy + 0.5f }, br, 1.4f); rt->DrawLine({ cx + 3, cy + 0.5f }, { cx + 8, cy + 0.5f }, br, 1.4f);
             rt->DrawLine({ cx - 3, cy + 0.5f }, { cx - 2, cy + 2.5f }, br, 1.4f); rt->DrawLine({ cx - 2, cy + 2.5f }, { cx + 2, cy + 2.5f }, br, 1.4f); rt->DrawLine({ cx + 2, cy + 2.5f }, { cx + 3, cy + 0.5f }, br, 1.4f);
@@ -476,10 +479,10 @@ void PaintGolden() {
             D2D1_COLOR_F col = EvColor(c.color);
             if (c.on) {
                 Fill(box, col, 3);
-                br->SetColor(Rgb(255, 255, 255));
+                SetC(Rgb(255, 255, 255));
                 rt->DrawLine({ box.left + 3, box.top + 6.8f }, { box.left + 5.5f, box.top + 9.3f }, br, 1.6f);
                 rt->DrawLine({ box.left + 5.5f, box.top + 9.3f }, { box.left + 10, box.top + 3.8f }, br, 1.6f);
-            } else { br->SetColor(col); rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 3, 3), br, 1.3f); }
+            } else { SetC(col); rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 3, 3), br, 1.3f); }
             Text(c.name, g_tfSideG, D2D1::RectF(41.5f, r.top, r.right, r.bottom), text);
             g_hits.push_back({ 6, i, 0, r });
             y += 31.5f;
@@ -501,7 +504,7 @@ void PaintGolden() {
     }
     D2D1_RECT_F plus = D2D1::RectF(plusL, 7.5f, plusL + 37, 44.5f);
     GlassButton(plus, dark);
-    br->SetColor(text);
+    SetC(text);
     { float cx = (plus.left + plus.right) / 2, cy = 26; rt->DrawLine({ cx - 7, cy }, { cx + 7, cy }, br, 1.6f); rt->DrawLine({ cx, cy - 7 }, { cx, cy + 7 }, br, 1.6f); }
     g_hits.push_back({ 9, 0, 0, plus }); BarButton(plus);
     const wchar_t* names[] = { L"Dia", L"Semana", L"Mês", L"Ano" };
@@ -532,7 +535,7 @@ void PaintGolden() {
     D2D1_RECT_F nx = D2D1::RectF(cr - 34.5f, 69, cr - 10.5f, 93), td = D2D1::RectF(nx.left - 71, 69, nx.left - 6, 93), pv = D2D1::RectF(td.left - 29.5f, 69, td.left - 5.5f, 93);
     Fill(pv, pill, 12); Fill(td, pill, 12); Fill(nx, pill, 12);
     Text(Tr(L"Hoje"), g_tfSeg, td, text);
-    br->SetColor(text);
+    SetC(text);
     { float cx = (pv.left + pv.right) / 2, cy = 81; rt->DrawLine({ cx + 2, cy - 5 }, { cx - 3, cy }, br, 1.6f); rt->DrawLine({ cx - 3, cy }, { cx + 2, cy + 5 }, br, 1.6f); }
     { float cx = (nx.left + nx.right) / 2, cy = 81; rt->DrawLine({ cx - 2, cy - 5 }, { cx + 3, cy }, br, 1.6f); rt->DrawLine({ cx + 3, cy }, { cx - 2, cy + 5 }, br, 1.6f); }
     g_hits.push_back({ 3, -1, 0, pv }); g_hits.push_back({ 3, 0, 0, td }); g_hits.push_back({ 3, 1, 0, nx });
@@ -547,7 +550,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(255, 255, 255));
     auto rems = Reminders();
     // conteúdo deslocado pela barra lateral (os retângulos clicáveis também)
     float X0 = g_side ? SIDE : 0;
@@ -570,7 +573,7 @@ void Paint() {
             D2D1_RECT_F box = D2D1::RectF(r.left + 8, y + 7, r.left + 22, y + 21);
             D2D1_COLOR_F col = EvColor(c.color);
             if (c.on) { Fill(box, col, 3.5f); Text(L"✓", g_tfEvSmall, box, Rgb(255, 255, 255)); }
-            else { br->SetColor(col); rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 3.5f, 3.5f), br, 1.5f); }
+            else { SetC(col); rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 3.5f, 3.5f), br, 1.5f); }
             Text(c.name, g_tfEv, D2D1::RectF(r.left + 32, r.top, r.right, r.bottom), text);
             g_hits.push_back({ 6, i, 0, r });
             y += 30;

@@ -247,7 +247,7 @@ void SkyFill(D2D1_RECT_F r, const Wx& w, float darken) {
 }
 void GlassCard(D2D1_RECT_F r) {
     Fill(r, Rgb(255, 255, 255, 0.15f), 18);
-    br->SetColor(Rgb(255, 255, 255, 0.20f));
+    SetC(Rgb(255, 255, 255, 0.20f));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.25f, r.top + 0.25f, r.right - 0.25f, r.bottom - 0.25f), 17.75f, 17.75f), br, 0.5f);
 }
 void CardHead(D2D1_RECT_F r, const wchar_t* title) { Text(title, g_tfHdr, D2D1::RectF(r.left + 14, r.top + 8, r.right - 10, r.top + 24), Rgb(255, 255, 255, 0.62f)); }
@@ -295,7 +295,7 @@ void PaintGoldenWx() {
             if (lg) { rt->FillRoundedRectangle(D2D1::RoundedRect(r, 14, 14), lg); lg->Release(); }
             if (st) st->Release();
         } else Fill(r, dark ? Rgb(255, 255, 255, 0.08f) : Rgb(0, 0, 0, 0.05f), 14);
-        if (i == g_sel) { br->SetColor(semaforo::Aqua() ? Rgb(0, 136, 255) : Rgb(10, 132, 255)); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), 13, 13), br, 2); }
+        if (i == g_sel) { SetC(semaforo::Aqua() ? Rgb(0, 136, 255) : Rgb(10, 132, 255)); rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1), 13, 13), br, 2); }
         D2D1_COLOR_F tc = p.wx.ok ? white : text, tdim = p.wx.ok ? dim : gray;
         Text(i == 0 ? std::wstring(Tr(L"Meu Local")) : Tr(p.name), g_tfSide, D2D1::RectF(r.left + 12, r.top + 8, r.right - 60, r.top + 30), tc);
         if (i == 0) Text(Tr(p.name), g_tfSmall, D2D1::RectF(r.left + 12, r.top + 28, r.right - 60, r.top + 46), tdim);
@@ -339,12 +339,12 @@ void PaintGoldenWx() {
     {
         IDWriteTextFormat* f = g_tfSmallW;
         const wchar_t* s = w.feels < w.temp - 1 ? Tr(L"O vento deixa mais frio do que a temperatura real.") : w.feels > w.temp + 1 ? Tr(L"A umidade deixa mais quente do que a temperatura real.") : Tr(L"Parecida com a temperatura real.");
-        br->SetColor(white); rt->DrawTextW(s, (UINT32)wcslen(s), f, D2D1::RectF(c1.left + 14, c1.top + 66, c1.right - 12, c1.bottom - 8), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        SetC(white); rt->DrawTextW(s, (UINT32)wcslen(s), f, D2D1::RectF(c1.left + 14, c1.top + 66, c1.right - 12, c1.bottom - 8), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     GlassCard(c2); CardHead(c2, Tr(L"VENTO"));
     {   // bússola com a velocidade no meio
         D2D1_POINT_2F c{ (c2.left + c2.right) / 2, c2.top + 82 };
-        br->SetColor(Rgb(255, 255, 255, 0.35f));
+        SetC(Rgb(255, 255, 255, 0.35f));
         for (int k = 0; k < 72; k++) {
             double a = k * 3.14159265 / 36; float r0 = k % 18 == 0 ? 36.f : 40.f;
             rt->DrawLine({ c.x + (float)sin(a) * r0, c.y - (float)cos(a) * r0 }, { c.x + (float)sin(a) * 44, c.y - (float)cos(a) * 44 }, br, 0.8f);
@@ -424,7 +424,7 @@ void PaintGoldenWx() {
         GlassCard(c7); CardHead(c7, Tr(L"PÔR DO SOL"));
         Text(HmOf(w.days[0].set, w.off), g_tfBigG, D2D1::RectF(c7.left + 14, c7.top + 28, c7.right, c7.top + 62), white);
         for (D2D1_RECT_F c : { c6, c7 }) {  // a curva do sol
-            br->SetColor(Rgb(255, 255, 255, 0.45f));
+            SetC(Rgb(255, 255, 255, 0.45f));
             ID2D1PathGeometry* g = nullptr; d2d->CreatePathGeometry(&g);
             if (g) {
                 ID2D1GeometrySink* s = nullptr; g->Open(&s);
@@ -449,7 +449,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139), white = Rgb(255, 255, 255), dim = Rgb(255, 255, 255, 0.7f);
-    rt->Clear(dark ? Rgb(30, 30, 30) : Rgb(242, 242, 245));
+    ClearBg(dark ? Rgb(30, 30, 30) : Rgb(242, 242, 245));
     const float SB = g_side ? SB_W : 0.f;
     D2D1_RECT_F tog = D2D1::RectF(10, 10, 38, 38);  // mostrar/esconder a lateral
     auto toggle = [&](D2D1_COLOR_F c) { IconSidebar({ (tog.left + tog.right) / 2, (tog.top + tog.bottom) / 2 }, c); g_hits.push_back({ 3, 0, tog }); };  // sidebar.left (antes o "hambúrguer" E700 do Windows)
@@ -474,7 +474,7 @@ void Paint() {
             if (st) st->Release();
         } else Fill(r, dark ? Rgb(58, 58, 60) : Rgb(255, 255, 255), 12);
         D2D1_COLOR_F tc = pl.wx.ok ? white : text;
-        if (i == g_sel) { br->SetColor(Rgb(10, 132, 255)); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 12, 12), br, 2.5f); }
+        if (i == g_sel) { SetC(Rgb(10, 132, 255)); rt->DrawRoundedRectangle(D2D1::RoundedRect(r, 12, 12), br, 2.5f); }
         Text(i == 0 ? std::wstring(Tr(L"Meu Local")) : Tr(pl.name), g_tfSide, D2D1::RectF(r.left + 12, r.top + 8, r.right - 60, r.top + 30), tc);
         if (i == 0) Text(Tr(pl.name), g_tfSmall, D2D1::RectF(r.left + 12, r.top + 28, r.right - 60, r.top + 46), pl.wx.ok ? dim : gray);
         if (pl.wx.ok) {

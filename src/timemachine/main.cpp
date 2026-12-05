@@ -96,7 +96,7 @@ void Paint() {
     bool dark = Dark();
     D2D1_SIZE_F sz = Size();
     D2D1_COLOR_F text = dark ? Rgb(245, 245, 247) : Rgb(29, 29, 31), gray = dark ? Rgb(152, 152, 157) : Rgb(134, 134, 139), line = dark ? Rgb(255, 255, 255, 0.10f) : Rgb(0, 0, 0, 0.10f);
-    rt->Clear(dark ? Rgb(36, 36, 38) : Rgb(242, 242, 245));
+    ClearBg(dark ? Rgb(36, 36, 38) : Rgb(242, 242, 245));
     if (!g_icon) g_icon = LoadIcon();
     if (g_icon) rt->DrawBitmap(g_icon, D2D1::RectF(36, 40, 196, 200), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     float X = 230, W = sz.width - 30;

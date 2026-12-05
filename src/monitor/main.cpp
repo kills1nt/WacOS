@@ -598,6 +598,10 @@ D2D1_SIZE_F Client() { RECT r; GetClientRect(g_hwnd, &r); float s = Scale(); ret
 struct Pal { D2D1_COLOR_F bg, bar, text, text2, line, stripe, panel, box, accent, seg, segSel, field; };
 Pal ColorsBase();
 Pal Colors() {  // Tahoe: o fundo da janela leva 10 % da cor do papel de parede (tahoe::Tint)
+    if (semaforo::Wac() && !LEO) {  // Arke (12/2026): the table on the paper, toolbar and stats panel on the frame
+        const arke::Look& k = arke::Get(g_dark ? 1 : 0);
+        return { k.surface, k.ground, k.ink, k.muted, k.line, arke::Alpha(k.ink, 0.025f), k.ground, k.card, k.signal, k.wash, k.selection, k.wash };
+    }
     Pal p = ColorsBase();
     if (g_tahoe) { p.bg = tahoe::Tint(p.bg); p.bar = tahoe::Tint(p.bar); p.panel = tahoe::Tint(p.panel); }
     p.accent = tahoe::Accent(false);  // Ajustes > Aparência > Cor de destaque
@@ -1481,7 +1485,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (tahoe::Reload()) g_tahoe = tahoe::On();
         DWORD v = 1, cb = sizeof(v);
         RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
-        g_dark = v == 0; if (g_gfx) { ApplyTheme(); shadow::Update(); } Invalidate();
+        g_dark = semaforo::Wac() && !LEO ? arke::Get(-1).dark : v == 0; if (g_gfx) { ApplyTheme(); shadow::Update(); } Invalidate();
         return 0;
     }
     case WM_TIMER:
@@ -1670,7 +1674,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show) {
     g_myPid = GetCurrentProcessId();
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
-    g_dark = v == 0;
+    g_dark = semaforo::Wac() && !LEO ? arke::Get(-1).dark : v == 0;
 
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.style = CS_DBLCLKS; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

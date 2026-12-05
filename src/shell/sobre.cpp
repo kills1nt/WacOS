@@ -46,6 +46,8 @@ HWND g_wnd, g_back;
 bool g_glass, g_active;
 ui::GpuSurface g_s;
 int g_hover = -1, g_press = -1;  // 0 = fechar, 1 = Mais Informações, 2 = certificação
+bool Ak() { return ui::ArkeUI() && !LEO; }  // the Arke design (12/2026): flat surface, square close button at the right
+D2D1_RECT_F CloseRect() { return D2D1::RectF(W - 40, 8, W - 8, 40); }
 D2D1_RECT_F g_btn{}, g_reg{};
 std::wstring g_serial;
 ID2D1Bitmap* g_photo;            // icones\sequoia\macstudio.png: o aparelho recortado da janela do Sequoia
@@ -305,6 +307,8 @@ void PaintLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br) {
 
 void Paint() {
     if (!g_wnd || !IsWindowVisible(g_wnd)) return;
+    const bool ak = Ak();
+    const arke::Look& k = ui::K();
     float sc = Sc();
     int wpx = (int)std::lround(W * sc), hpx = (int)std::lround(H * sc);
     auto* dc = ui::GpuBegin(g_s, wpx, hpx, sc);
@@ -323,16 +327,25 @@ void Paint() {
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
         return;
     }
-    if (!g_glass) {
-        br->SetColor(dark ? D2D1::ColorF(0.145f, 0.145f, 0.15f) : D2D1::ColorF(0.93f, 0.93f, 0.94f));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, W, H), RADIUS, RADIUS), br);
+    const float rad = ak ? 12.f : RADIUS;  // Arke: a floating surface, corner 12
+    if (!g_glass || ak) {
+        br->SetColor(ak ? k.surface : dark ? D2D1::ColorF(0.145f, 0.145f, 0.15f) : D2D1::ColorF(0.93f, 0.93f, 0.94f));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, W, H), rad, rad), br);
     }
     // borda: linha clara por dentro (escuro) / escura (claro)
-    br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.17f) : D2D1::ColorF(0, 0, 0, 0.14f));
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), RADIUS - 0.5f, RADIUS - 0.5f), br, 1);
+    br->SetColor(ak ? k.lineStrong : dark ? D2D1::ColorF(1, 1, 1, 0.17f) : D2D1::ColorF(0, 0, 0, 0.14f));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), rad - 0.5f, rad - 0.5f), br, 1);
 
+    if (ak) {  // Arke's close button: a square at the right, danger on hover
+        D2D1_RECT_F c = CloseRect();
+        if (g_hover == 0) { br->SetColor(k.danger); dc->FillRoundedRectangle(D2D1::RoundedRect(c, 8, 8), br); }
+        br->SetColor(g_hover == 0 ? D2D1::ColorF(1, 1, 1, 1) : k.muted);
+        float cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2, a = 4.5f;
+        dc->DrawLine({ cx - a, cy - a }, { cx + a, cy + a }, br, 1.2f);
+        dc->DrawLine({ cx - a, cy + a }, { cx + a, cy - a }, br, 1.2f);
+    }
     // bolinhas: só fechar fica ativa (minimizar e ampliar ficam desligados nesta janela)
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < (ak ? 0 : 3); k++) {
         D2D1_POINT_2F c{ LIGHT_X0 + k * LIGHT_PITCH, LIGHT_Y };
         bool on = k == 0 && (g_active || g_hover == 0);
         br->SetColor(on ? semaforo::Close() : dark ? D2D1::ColorF(1, 1, 1, 0.16f) : D2D1::ColorF(0, 0, 0, 0.14f));
@@ -348,8 +361,8 @@ void Paint() {
     bool pc = ModoPC();
     if (pc) {  // este PC: o símbolo "desktopcomputer" em alumínio (degradê), na área da foto
         D2D1_RECT_F ar = D2D1::RectF(W / 2 - 54, IMG_TOP - 10, W / 2 + 54, IMG_TOP + 84);
-        D2D1_GRADIENT_STOP st[2] = { { 0, dark ? D2D1::ColorF(0.86f, 0.86f, 0.88f, 1) : D2D1::ColorF(0.62f, 0.62f, 0.65f, 1) },
-                                     { 1, dark ? D2D1::ColorF(0.58f, 0.58f, 0.61f, 1) : D2D1::ColorF(0.36f, 0.36f, 0.39f, 1) } };
+        D2D1_GRADIENT_STOP st[2] = { { 0, ak ? k.ink : dark ? D2D1::ColorF(0.86f, 0.86f, 0.88f, 1) : D2D1::ColorF(0.62f, 0.62f, 0.65f, 1) },
+                                     { 1, ak ? k.muted : dark ? D2D1::ColorF(0.58f, 0.58f, 0.61f, 1) : D2D1::ColorF(0.36f, 0.36f, 0.39f, 1) } };  // Arke: line ink
         ID2D1GradientStopCollection* gs = nullptr; ID2D1LinearGradientBrush* lb = nullptr;
         bool ok = false;
         if (SUCCEEDED(dc->CreateGradientStopCollection(st, 2, &gs)) &&
@@ -371,8 +384,8 @@ void Paint() {
         } else DrawMacStudio(dc, (W - IMG_W) / 2, IMG_TOP);  // sem o arquivo: o desenho vetorial
     }
 
-    D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.86f);
-    D2D1_COLOR_F text2 = dark ? D2D1::ColorF(1, 1, 1, 0.52f) : D2D1::ColorF(0, 0, 0, 0.50f);
+    D2D1_COLOR_F text = ak ? k.ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.86f);
+    D2D1_COLOR_F text2 = ak ? k.muted : dark ? D2D1::ColorF(1, 1, 1, 0.52f) : D2D1::ColorF(0, 0, 0, 0.50f);
     auto C = DWRITE_TEXT_ALIGNMENT_CENTER;
     const PcInfo& info = Pc();
     if (pc) {
@@ -416,7 +429,7 @@ void Paint() {
         float cy = row0 + i * ROW_PITCH;
         Text(dc, br, rows[i][0], 11, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1::RectF(0, cy - 8, split, cy + 8), text);
         Text(dc, br, rows[i][1], 11, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1::RectF(split + COL_GAP, cy - 8, W - 8, cy + 8),
-             dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.75f));
+             ak ? k.muted : dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.75f));
     }
 
     // botão "Mais Informações…": cinza translúcido, largura do texto
@@ -427,9 +440,9 @@ void Paint() {
     float bw = std::ceil(tw + 24);
     g_btn = D2D1::RectF((W - bw) / 2, BTN_TOP, (W + bw) / 2, BTN_TOP + BTN_H);
     bool down = g_press == 1 && g_hover == 1;
-    br->SetColor(dark ? D2D1::ColorF(1, 1, 1, down ? 0.36f : 0.24f) : D2D1::ColorF(0, 0, 0, down ? 0.16f : 0.08f));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(g_btn, 6, 6), br);
-    if (!dark) {
+    br->SetColor(ak ? (down || g_hover == 1 ? k.washStrong : k.wash) : dark ? D2D1::ColorF(1, 1, 1, down ? 0.36f : 0.24f) : D2D1::ColorF(0, 0, 0, down ? 0.16f : 0.08f));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(g_btn, ak ? 8.f : 6.f, ak ? 8.f : 6.f), br);
+    if (!dark && !ak) {
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.10f));
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_btn.left + 0.5f, g_btn.top + 0.5f, g_btn.right - 0.5f, g_btn.bottom - 0.5f), 5.5f, 5.5f), br, 1);
     }
@@ -441,6 +454,17 @@ void Paint() {
     float rw = tr ? ui::TextWidth(tr, reg) : 120;
     if (tr) tr->Release();
     g_reg = D2D1::RectF((W - rw) / 2 - 2, REG_CY - 8, (W + rw) / 2 + 2, REG_CY + 8);
+    if (ak) {  // Arke: no Apple footer; just what this is
+        g_reg = {};
+        Text(dc, br, L"WacOS", 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, TM_CY - 8, W, TM_CY + 8), text2);
+        br->Release();
+        ui::GpuEnd(g_s);
+        backdrop::Set(g_back, 0, 0, 0, D2D1::ColorF(0, 0, 0, 0));  // flat: no glass behind
+        anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);
+        ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
+        if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
+        return;
+    }
     Text(dc, br, reg, 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, REG_CY - 8, W, REG_CY + 8),
          g_hover == 2 ? text : text2, true);
     Text(dc, br, Tr(L"™ e © 1983-2025 Apple Inc."), 11, DWRITE_FONT_WEIGHT_NORMAL, C, D2D1::RectF(0, TM_CY - 8, W, TM_CY + 8), text2);
@@ -464,6 +488,12 @@ void Close() {
 }
 
 int Hit(D2D1_POINT_2F p) {
+    if (Ak()) {  // Arke: one square close button at the right, no links in the footer
+        D2D1_RECT_F c = CloseRect();
+        if (p.x >= c.left && p.x < c.right && p.y >= c.top && p.y < c.bottom) return 0;
+        if (p.x >= g_btn.left && p.x < g_btn.right && p.y >= g_btn.top && p.y < g_btn.bottom) return 1;
+        return -1;
+    }
     float dx = p.x - LIGHT_X0, dy = p.y - LIGHT_Y;
     if (dx * dx + dy * dy <= (LIGHT_R + 2) * (LIGHT_R + 2)) return 0;
     auto in = [&](D2D1_RECT_F r) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; };

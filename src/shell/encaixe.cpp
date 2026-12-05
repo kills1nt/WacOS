@@ -227,7 +227,14 @@ void Apply(HWND h, RECT t, RECT start) {
 }
 
 void Tick() {
-    if (!g_drag || !IsWindow(g_drag)) { Hide(); return; }
+    // The drag can end without MOVESIZEEND (window minimized or hidden mid-drag): the preview then stayed on screen as a
+    // light rectangle where the window had been (12/2026).
+    if (!g_drag || !IsWindow(g_drag) || IsIconic(g_drag) || !IsWindowVisible(g_drag)) {
+        Hide();
+        if (g_timer) { KillTimer(nullptr, g_timer); g_timer = 0; }
+        g_drag = nullptr;
+        return;
+    }
     RECT t; int k = Target(g_drag, &t);
     if (k) Show(k, t); else if (g_kind) Hide();
 }

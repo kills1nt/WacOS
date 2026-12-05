@@ -58,6 +58,7 @@ inline bool Init() {
     if (!d2d || !dw) return false;
     // issue #283: no tema Mac OS X (Leopard) o texto é em Lucida, não a SF do macOS novo
     family = semaforo::Leopard() && HasFont(L"Lucida Sans Unicode") ? L"Lucida Sans Unicode" : HasFont(L"SF Pro Text") ? L"SF Pro Text" : HasFont(L"Inter") ? L"Inter" : L"Segoe UI";
+    if (semaforo::Wac() && !semaforo::Leopard() && HasFont(arke::Font())) family = arke::Font();  // Arke's type (see Arke() below)
     return true;
 }
 
@@ -71,8 +72,15 @@ inline int TemaTeste() {
     if (a) LocalFree(a);
     return v;
 }
+// ---- Arke (12/2026): with the WacOS design on, the apps take Arke's look (github.com/Koimsurai/Arke: flat surfaces,
+// its palette, theme and accent from %APPDATA%\Arke\settings.json) instead of macOS's. The apps keep writing macOS
+// colors; Map() turns them into Arke's on the way to the brush, so every app follows without a palette of its own.
+inline bool Arke() { return semaforo::Wac() && !semaforo::Leopard(); }
+inline const arke::Look& AK() { return arke::Get(TemaTeste()); }
+constexpr float ARKE_MAPPED = 0.99961f;  // alpha mark of a color that is already Arke's (Map leaves it alone)
 inline bool Dark() {
     if (TemaTeste() >= 0) return TemaTeste() == 1;
+    if (Arke()) return AK().dark;
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
     return v == 0;
@@ -104,18 +112,44 @@ inline float TextW(IDWriteTextFormat* f, const std::wstring& s) {
     return m.widthIncludingTrailingWhitespace;
 }
 
+inline std::vector<D2D1_RECT_F> accentRects;  // accent fills of this frame: white text on them takes Arke's onSignal
+inline D2D1_COLOR_F Map(D2D1_COLOR_F c) {
+    if (c.a == ARKE_MAPPED) { c.a = 1; return c; }
+    return Arke() ? arke::FromMac(AK(), c) : c;
+}
+inline bool IsSignal(D2D1_COLOR_F m) {
+    if (!Arke()) return false;
+    D2D1_COLOR_F s = AK().signal;
+    return m.a > 0.85f && std::fabs(m.r - s.r) < 0.01f && std::fabs(m.g - s.g) < 0.01f && std::fabs(m.b - s.b) < 0.01f;
+}
+inline void SetC(D2D1_COLOR_F c) { br->SetColor(Map(c)); }
+inline void ClearBg(D2D1_COLOR_F c) { accentRects.clear(); rt->Clear(Map(c)); }
 inline void Text(const std::wstring& s, IDWriteTextFormat* f, D2D1_RECT_F r, D2D1_COLOR_F c) {
     if (s.empty() || !f) return;
-    br->SetColor(c);
+    D2D1_COLOR_F m = Map(c);
+    if (Arke() && c.a > 0.9f && c.r > 0.92f && c.g > 0.92f && c.b > 0.92f) {  // white text on an accent fill
+        float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+        for (auto& a : accentRects) if (cx >= a.left && cx < a.right && cy >= a.top && cy < a.bottom) { m = AK().onSignal; break; }
+    }
+    br->SetColor(m);
     // CLIP | ENABLE_COLOR_FONT (0x4): emojis em cor (Clima, Fotos...)
     rt->DrawTextW(s.c_str(), (UINT32)s.size(), f, r, br, (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | 0x4));
 }
 inline void Fill(D2D1_RECT_F r, D2D1_COLOR_F c, float rad = 0) {
-    br->SetColor(c);
+    D2D1_COLOR_F m = Map(c);
+    if (Arke()) {
+        float w = r.right - r.left, h = r.bottom - r.top;
+        bool round = std::fabs(w - h) < 1 && rad >= w / 2 - 1;  // circles stay circles
+        if (rad > 0 && !round) rad = std::min(rad, std::min(w, h) >= 100 ? 12.f : 8.f);  // Arke's radii: 8 rows/buttons, 12 cards
+        if (IsSignal(m)) accentRects.push_back(r);
+    }
+    br->SetColor(m);
     if (rad > 0) rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br); else rt->FillRectangle(r, br);
 }
 inline void Circle(D2D1_POINT_2F c, float r, D2D1_COLOR_F col, bool fill, float stroke = 1.5f) {
-    br->SetColor(col);
+    D2D1_COLOR_F m = Map(col);
+    if (fill && IsSignal(m)) accentRects.push_back(D2D1::RectF(c.x - r, c.y - r, c.x + r, c.y + r));
+    br->SetColor(m);
     if (fill) rt->FillEllipse(D2D1::Ellipse(c, r, r), br); else rt->DrawEllipse(D2D1::Ellipse(c, r, r), br, stroke);
 }
 inline D2D1_COLOR_F Rgb(int r, int g, int b, float a = 1) { return D2D1::ColorF(r / 255.f, g / 255.f, b / 255.f, a); }
@@ -160,6 +194,12 @@ inline LRESULT CALLBACK UnifiedSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR,
 // Botão redondo de vidro da barra do macOS 27 (círculo de 36 ou cápsula): branco leitoso com contorno fino e
 // sombra curta no claro; cinza translúcido no escuro
 inline void GlassButton(D2D1_RECT_F r, bool dark, bool hot = false) {
+    if (Arke()) {  // Arke: a flat button, the ink wash (stronger on hover), no shadow or rim
+        const arke::Look& k = AK();
+        br->SetColor(hot ? k.washStrong : k.wash);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), br);
+        return;
+    }
     float rad = (r.bottom - r.top) / 2;
     for (int k = 3; k >= 1; k--) {
         br->SetColor(D2D1::ColorF(0, 0, 0, dark ? 0.10f : 0.035f));
@@ -173,6 +213,14 @@ inline void GlassButton(D2D1_RECT_F r, bool dark, bool hot = false) {
 }
 // campo de busca em cápsula do macOS 27 (barra lateral): vidro claro com contorno
 inline void GlassField(D2D1_RECT_F r, bool dark) {
+    if (Arke()) {  // Arke's field: the floating layer with a hairline, radius 8
+        const arke::Look& k = AK();
+        br->SetColor(k.dark ? k.overlay : k.surface);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), br);
+        br->SetColor(k.line);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 7.5f, 7.5f), br, 1);
+        return;
+    }
     float rad = (r.bottom - r.top) / 2;
     br->SetColor(D2D1::ColorF(0, 0, 0, dark ? 0.12f : 0.03f));
     rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left, r.top + 1, r.right, r.bottom + 1.5f), rad, rad), br);
@@ -255,7 +303,7 @@ inline bool BeginPaint() {
     if (fotoRt) {  // desenhando para a foto
         rt = fotoRt; br = fotoBr;
         rt->BeginDraw();
-        barButtons.clear();
+        barButtons.clear(); accentRects.clear();
         return true;
     }
     if (!hrt) {
@@ -268,7 +316,7 @@ inline bool BeginPaint() {
     rt = hrt; br = hbr;
     if (!rt) return false;
     rt->BeginDraw();
-    barButtons.clear();
+    barButtons.clear(); accentRects.clear();
     return true;
 }
 inline void EndPaint() {
@@ -354,6 +402,11 @@ inline HBRUSH g_fieldBrush;
 inline LRESULT FieldColors(HDC dc, COLORREF bg) {
     bool dark = Dark();
     SetTextColor(dc, dark ? RGB(240, 240, 240) : RGB(20, 20, 20));
+    if (Arke()) {
+        auto to = [](D2D1_COLOR_F c) { return RGB((int)std::lround(c.r * 255), (int)std::lround(c.g * 255), (int)std::lround(c.b * 255)); };
+        bg = to(Map(D2D1::ColorF(GetRValue(bg) / 255.f, GetGValue(bg) / 255.f, GetBValue(bg) / 255.f)));
+        SetTextColor(dc, to(AK().ink));
+    }
     SetBkColor(dc, bg);
     if (g_fieldBrush) DeleteObject(g_fieldBrush);
     g_fieldBrush = CreateSolidBrush(bg);
@@ -571,13 +624,14 @@ inline D2D1_COLOR_F Tinted(D2D1_COLOR_F base) {
             state = 1;
         }
     }
-    if (state != 1) return base;
+    if (state != 1 || Arke()) return base;
     float k = Dark() ? 0.11f : 0.09f;  // leve, como no Mac (mais forte a barra ficava da cor do papel de parede)
     auto cl = [](float v) { return std::clamp(v, 0.f, 1.f); };
     return D2D1::ColorF(cl(base.r + dr * k), cl(base.g + dg * k), cl(base.b + db * k), base.a);
 }
 // macOS 27 Golden Gate (capturas do 512 Pixels): a barra lateral é uma cor cheia, sem a tinta do papel de parede
 inline D2D1_COLOR_F SidebarColor() {
+    if (Arke()) return arke::Alpha(AK().ground, ARKE_MAPPED);  // Arke: the frame around the paper
     if (semaforo::Aqua()) return Dark() ? D2D1::ColorF(43 / 255.f, 41 / 255.f, 40 / 255.f) : D2D1::ColorF(237 / 255.f, 237 / 255.f, 236 / 255.f);
     return Tinted(Dark() ? D2D1::ColorF(40 / 255.f, 40 / 255.f, 42 / 255.f) : D2D1::ColorF(242 / 255.f, 242 / 255.f, 245 / 255.f));
 }
