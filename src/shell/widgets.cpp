@@ -13,6 +13,8 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <tuple>
 #include <winhttp.h>
 #include <algorithm>
 #include <cmath>
@@ -27,11 +29,11 @@
 namespace {
 
 const float SMALL = 170, MEDIUM = 356, GAP = 16, RADIUS_SEQ = 21, MARGIN = 16;
-inline float WidgetRadius() { return liquid::On() ? 26.f : RADIUS_SEQ; }  // Tahoe: mais redondos
-const UINT WM_WX_READY = WM_APP + 60;
+inline float WidgetRadius() { return ui::ArkeUI() ? 12.f : liquid::On() ? 26.f : RADIUS_SEQ; }  // Arke: floating surface 12  // Tahoe: mais redondos
+const UINT WM_WX_READY = WM_APP + 60, WM_DM_READY = WM_APP + 63;  // 61, 62: frame and desk below
 const float PI = 3.14159265f;
 
-enum Kind { K_WORLD, K_WEATHER, K_CLOCK, K_CALENDAR, K_SUN };
+enum Kind { K_WORLD, K_WEATHER, K_CLOCK, K_CALENDAR, K_SUN, K_MEDIA, K_POWER, K_DOWN };
 struct Widget {
     Kind kind; const wchar_t* id; const wchar_t* name; float w, h;
     HWND wnd = nullptr, back = nullptr;
@@ -48,6 +50,7 @@ int g_lastMinute = -1;
 
 // arrastar
 Widget* g_drag; POINT g_dragStart, g_winStart; bool g_dragging;
+Widget* g_gripHot; Widget* g_resize;  // the resize corner under the pointer / being dragged
 
 // ---------------------------------------------------------------- tempo (Open-Meteo)
 struct Hour { double t; float temp; int code; bool day; };
@@ -243,7 +246,7 @@ const D2D1_COLOR_F WHITE = { 1, 1, 1, 1 }, ORANGE = { 1, 0.584f, 0, 1 }, RED = {
 void Txt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& s, float size, DWRITE_FONT_WEIGHT wgt,
          DWRITE_TEXT_ALIGNMENT al, D2D1_RECT_F r, D2D1_COLOR_F c, bool display = false) {
     IDWriteTextFormat* tf = nullptr;
-    if (FAILED(cjk::Format(ui::dw, display ? L"SF Pro Display" : ui::family.c_str(), nullptr, wgt, DWRITE_FONT_STYLE_NORMAL,
+    if (FAILED(cjk::Format(ui::dw, display ? (ui::ArkeUI() ? L"Segoe UI Variable Display" : L"SF Pro Display") : ui::family.c_str(), nullptr, wgt, DWRITE_FONT_STYLE_NORMAL,
                                         DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) || !tf) return;
     tf->SetTextAlignment(al);
     tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -254,7 +257,7 @@ void Txt(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& s
 }
 float Width(const std::wstring& s, float size, DWRITE_FONT_WEIGHT wgt, bool display = false) {
     IDWriteTextFormat* tf = nullptr;
-    if (FAILED(cjk::Format(ui::dw, display ? L"SF Pro Display" : ui::family.c_str(), nullptr, wgt, DWRITE_FONT_STYLE_NORMAL,
+    if (FAILED(cjk::Format(ui::dw, display ? (ui::ArkeUI() ? L"Segoe UI Variable Display" : L"SF Pro Display") : ui::family.c_str(), nullptr, wgt, DWRITE_FONT_STYLE_NORMAL,
                                         DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) || !tf) return 0;
     float w = ui::TextWidth(tf, s);
     tf->Release();
@@ -665,6 +668,352 @@ void PaintSun(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, ID2D1StrokeStyle
 }
 
 // ---------------------------------------------------------------- janelas
+// ================= Música, Energia (Power Hub) e Downloads (pedido de 12/2026), no desenho do Arke
+// Arke palette on the widget's own surface (the back window is filled with k.surface under the Arke design)
+const arke::Look& AK() { return ui::K(); }
+// text formats of these widgets, made once (ui::Format makes a new one on every call)
+IDWriteTextFormat* F(float size, DWRITE_FONT_WEIGHT w, bool icons = false, DWRITE_TEXT_ALIGNMENT a = DWRITE_TEXT_ALIGNMENT_LEADING) {
+    static std::map<std::tuple<int, int, bool, int>, IDWriteTextFormat*> cache;
+    auto key = std::make_tuple((int)std::lround(size * 10), (int)w, icons, (int)a);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    IDWriteTextFormat* tf = ui::Format(size, w, icons, a);
+    cache[key] = tf;
+    return tf;
+}
+
+D2D1_RECT_F g_mediaBtn[3];  // prev, play/pause, next (DIP, in the media widget)
+std::vector<BYTE> g_artPx; UINT g_artW = 0, g_artH = 0; unsigned g_artGen = ~0u;
+std::wstring g_mediaKey;
+
+void Glyph(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, wchar_t g, float size, D2D1_RECT_F r, D2D1_COLOR_F c) {
+    IDWriteTextFormat* tf = F(size, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (!tf) return;
+    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    br->SetColor(c);
+    dc->DrawText(&g, 1, tf, r, br);
+}
+void Ellip(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& s, float size, DWRITE_FONT_WEIGHT wgt, D2D1_RECT_F r, D2D1_COLOR_F c) {
+    IDWriteTextFormat* tf = nullptr;
+    if (FAILED(cjk::Format(ui::dw, ui::family.c_str(), nullptr, wgt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"pt-br", &tf)) || !tf) return;
+    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    IDWriteInlineObject* ell = nullptr; ui::dw->CreateEllipsisTrimmingSign(tf, &ell);
+    DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; tf->SetTrimming(&tr, ell);
+    br->SetColor(c);
+    dc->DrawText(s.c_str(), (UINT32)s.size(), tf, r, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (ell) ell->Release();
+    tf->Release();
+}
+void Bar(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F r, float v, D2D1_COLOR_F fill) {
+    float rad = (r.bottom - r.top) / 2;
+    br->SetColor(AK().washStrong);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
+    if (v <= 0) return;
+    D2D1_RECT_F f = r; f.right = r.left + (r.right - r.left) * std::clamp(v, 0.f, 1.f);
+    if (f.right - f.left < rad * 2) f.right = f.left + rad * 2;
+    br->SetColor(fill);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(f, rad, rad), br);
+}
+std::wstring Rate(double bps) {
+    wchar_t b[64] = {};
+    StrFormatByteSizeEx((ULONGLONG)std::max(0.0, bps), SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, b, 64);
+    wchar_t o[96]; swprintf_s(o, Tr(L"%ls/s"), b);
+    return o;
+}
+std::wstring Clock(double s) {
+    if (s < 0) s = 0;
+    int t = (int)s; wchar_t b[32];
+    if (t >= 3600) swprintf_s(b, L"%d:%02d:%02d", t / 3600, t / 60 % 60, t % 60); else swprintf_s(b, L"%d:%02d", t / 60, t % 60);
+    return b;
+}
+void Header(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, wchar_t glyph, const std::wstring& title, const std::wstring& right, float w) {
+    Glyph(dc, br, glyph, 14, D2D1::RectF(14, 12, 34, 32), AK().muted);
+    Ellip(dc, br, title, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(38, 12, w - 110, 32), AK().ink);
+    if (!right.empty()) {
+        IDWriteTextFormat* tf = F(12, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); br->SetColor(AK().muted); dc->DrawText(right.c_str(), (UINT32)right.size(), tf, D2D1::RectF(w - 160, 12, w - 14, 32), br); }
+    }
+}
+void Center(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::wstring& s, D2D1_RECT_F r) {
+    IDWriteTextFormat* tf = F(12.5f, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (!tf) return;
+    tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    br->SetColor(AK().muted);
+    dc->DrawText(s.c_str(), (UINT32)s.size(), tf, r, br);
+}
+
+void PaintMedia(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float h) {
+    ilhamidia::Now m = ilhamidia::Get(g_artGen);
+    if (m.artGen != g_artGen) { g_artGen = m.artGen; g_artPx = std::move(m.art); g_artW = m.aw; g_artH = m.ah; }
+    g_mediaKey = m.has ? m.title + L"\x1f" + m.artist + (m.playing ? L"\x1fp" : L"") : L"";
+    const arke::Look& k = AK();
+    for (auto& r : g_mediaBtn) r = {};
+    if (!m.has) {
+        Glyph(dc, br, 0xEC4F, 30, D2D1::RectF(0, h / 2 - 40, w, h / 2), k.subtle);
+        Center(dc, br, Tr(L"Nada tocando"), D2D1::RectF(10, h / 2 + 4, w - 10, h / 2 + 30));
+        return;
+    }
+    bool compact = w < SMALL + 1, large = h > SMALL + 1;
+    float as = compact ? 56.f : large ? 196.f : h - 32;  // the cover
+    D2D1_RECT_F art = large ? D2D1::RectF((w - as) / 2, 16, (w + as) / 2, 16 + as) : D2D1::RectF(16, 16, 16 + as, 16 + as);
+    bool drew = false;
+    if (!g_artPx.empty() && g_artW && g_artH && g_artPx.size() >= (size_t)g_artW * g_artH * 4) {
+        ID2D1Bitmap* bm = nullptr;
+        D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(g_artW, g_artH), g_artPx.data(), g_artW * 4, bp, &bm))) {
+            ID2D1BitmapBrush* bb = nullptr;
+            if (SUCCEEDED(dc->CreateBitmapBrush(bm, &bb))) {  // cover-fit, corner 8
+                float s = std::max(as / g_artW, as / g_artH);
+                bb->SetTransform(D2D1::Matrix3x2F::Scale(s, s) * D2D1::Matrix3x2F::Translation(art.left + (as - g_artW * s) / 2, art.top + (as - g_artH * s) / 2));
+                bb->SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                dc->FillRoundedRectangle(D2D1::RoundedRect(art, 8, 8), bb);
+                bb->Release(); drew = true;
+            }
+            bm->Release();
+        }
+    }
+    if (!drew) { br->SetColor(k.washStrong); dc->FillRoundedRectangle(D2D1::RoundedRect(art, 8, 8), br); Glyph(dc, br, 0xEC4F, as * 0.4f, art, k.muted); }
+    float x = compact || large ? 16.f : art.right + 16, top = compact ? art.bottom + 10 : large ? art.bottom + 10 : 20.f;
+    if (compact) {
+        Ellip(dc, br, m.title, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(x, top, w - 14, top + 18), k.ink);
+        Ellip(dc, br, m.artist, 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x, top + 18, w - 14, top + 34), k.muted);
+    } else {
+        Ellip(dc, br, m.title, 15, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(x, top, w - 16, top + 22), k.ink);
+        Ellip(dc, br, m.artist, 13, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x, top + 22, w - 16, top + 42), k.muted);
+        if (m.len > 0) {
+            Bar(dc, br, D2D1::RectF(x, top + 58, w - 16, top + 62), (float)(m.pos / m.len), k.ink);
+            IDWriteTextFormat* tf = F(11, DWRITE_FONT_WEIGHT_NORMAL);
+            if (tf) {
+                tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                br->SetColor(k.subtle);
+                std::wstring a = Clock(m.pos), b = L"-" + Clock(m.len - m.pos);
+                dc->DrawText(a.c_str(), (UINT32)a.size(), tf, D2D1::RectF(x, top + 64, x + 80, top + 80), br);
+                tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                dc->DrawText(b.c_str(), (UINT32)b.size(), tf, D2D1::RectF(w - 96, top + 64, w - 16, top + 80), br);
+                tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        }
+    }
+    // the three buttons: square ghost buttons (corner 8), play/pause filled with the ink
+    float cy = h - 30, cx = compact || large ? w / 2 : (x + w - 16) / 2, gap = compact ? 44.f : 52.f;
+    const wchar_t gl[3] = { 0xE892, (wchar_t)(m.playing ? 0xE769 : 0xE768), 0xE893 };
+    for (int i = 0; i < 3; i++) {
+        float bx = cx + (i - 1) * gap;
+        g_mediaBtn[i] = D2D1::RectF(bx - 18, cy - 18, bx + 18, cy + 18);
+        if (i == 1) {
+            br->SetColor(k.ink);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(g_mediaBtn[i], 8, 8), br);
+            Glyph(dc, br, gl[i], 16, g_mediaBtn[i], k.dark ? k.ground : k.surface);
+        } else Glyph(dc, br, gl[i], 16, g_mediaBtn[i], k.muted);
+    }
+}
+
+// "4 h 10 min" in the UI language
+std::wstring Dur(double minutes) {
+    int m = (int)std::lround(std::max(0.0, minutes));
+    wchar_t b[64];
+    if (m >= 60 && m % 60) swprintf_s(b, Tr(L"%d h %d min"), m / 60, m % 60);
+    else if (m >= 60) swprintf_s(b, Tr(L"%d h"), m / 60);
+    else swprintf_s(b, Tr(L"%d min"), m);
+    return b;
+}
+std::wstring Hm(int minutes) { wchar_t b[16]; swprintf_s(b, L"%02d:%02d", minutes / 60, minutes % 60); return b; }
+long long NowMs() { FILETIME f; GetSystemTimeAsFileTime(&f); return (long long)((((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime) / 10000 - 11644473600000ULL); }
+// 0 power, 1 maybe off, 2 off for the half hour that starts at minute m of the day
+int HalfState(const dadosmesa::Day& d, int m) {
+    int st = 0;
+    for (auto& s : d.slots) if (s.start < m + 30 && s.end > m) st = std::max(st, s.maybe ? 1 : 2);
+    return st;
+}
+// one day as 24 hour cells (the owner's grid: aligned columns, a label under every hour, a cell split in halves only
+// when the state changes at :30, past hours dimmed, the current one outlined with a tick at the minute)
+void HoursGrid(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const dadosmesa::Day& d, float x0, float x1, float y, float ch, bool labels, long long now) {
+    const arke::Look& k = AK();
+    float gap = 2, cw = (x1 - x0 - 23 * gap) / 24;
+    int nowMin = now >= d.startMs && now < d.startMs + 86400000LL ? (int)((now - d.startMs) / 60000) : (now >= d.startMs + 86400000LL ? 1440 : -1);
+    auto col = [&](int st, bool past) {
+        D2D1_COLOR_F c = st == 2 ? k.danger : st == 1 ? arke::Alpha(k.danger, 0.45f) : k.washStrong;
+        if (past) c.a *= 0.4f;
+        return c;
+    };
+    for (int hh = 0; hh < 24; hh++) {
+        float x = x0 + hh * (cw + gap);
+        int a = HalfState(d, hh * 60), b = HalfState(d, hh * 60 + 30);
+        bool past = nowMin >= 0 && (hh + 1) * 60 <= nowMin;
+        if (a == b) { br->SetColor(col(a, past)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + cw, y + ch), 2, 2), br); }
+        else {
+            br->SetColor(col(a, past)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + cw / 2 - 0.5f, y + ch), 2, 2), br);
+            br->SetColor(col(b, past)); dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + cw / 2 + 0.5f, y, x + cw, y + ch), 2, 2), br);
+        }
+        if (nowMin >= hh * 60 && nowMin < (hh + 1) * 60) {
+            br->SetColor(k.ink);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x - 1, y - 1, x + cw + 1, y + ch + 1), 3, 3), br, 1.2f);
+            float mx = x + cw * (nowMin - hh * 60) / 60.f;
+            dc->DrawLine(D2D1::Point2F(mx, y + 1), D2D1::Point2F(mx, y + ch - 1), br, 1.2f);
+        }
+        if (labels) {
+            IDWriteTextFormat* tf = F(8.5f, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (tf) { wchar_t t[4]; swprintf_s(t, L"%d", hh); br->SetColor(past ? k.subtle : k.muted); dc->DrawText(t, (UINT32)wcslen(t), tf, D2D1::RectF(x - 3, y + ch + 1, x + cw + 3, y + ch + 13), br); }
+        }
+    }
+}
+// the outage line: "Outage now until 18:00 · 4 h left" / "Next outage 12:00–18:00 · in 3 h" / none
+std::wstring OutageLine(const dadosmesa::Power& p, long long now, bool* off) {
+    *off = false;
+    for (auto& d : p.days)
+        for (auto& s : d.slots) {
+            if (s.maybe) continue;
+            long long a = d.startMs + s.start * 60000LL, b = d.startMs + s.end * 60000LL;
+            // an outage running across midnight continues in the next day's first slot
+            for (auto& d2 : p.days) for (auto& s2 : d2.slots) if (!s2.maybe && d2.startMs + s2.start * 60000LL == b) b = d2.startMs + s2.end * 60000LL;
+            if (b <= now) continue;
+            int endMin = (int)(((b - d.startMs) / 60000) % 1440); if (endMin == 0 && b > a) endMin = 1440;
+            wchar_t out[160];
+            if (a <= now) { *off = true; swprintf_s(out, Tr(L"Desligamento agora até %ls · ainda %ls"), Hm(endMin).c_str(), Dur((b - now) / 60000.0).c_str()); }
+            else swprintf_s(out, Tr(L"Próximo desligamento %ls–%ls · em %ls"), Hm(s.start).c_str(), Hm(endMin).c_str(), Dur((a - now) / 60000.0).c_str());
+            return out;
+        }
+    return p.days.empty() ? L"" : Tr(L"Sem desligamentos previstos");
+}
+
+void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float h) {
+    dadosmesa::Power p = dadosmesa::PowerNow();
+    const arke::Look& k = AK();
+    std::wstring right = !p.ok ? L"" : p.grid ? Tr(L"Com luz") : Tr(L"Sem luz");
+    Header(dc, br, 0xE945, L"Power Hub", right, w);
+    if (p.ok && !p.grid) { br->SetColor(k.danger); dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(w - 14 - ui::TextWidth(F(12, DWRITE_FONT_WEIGHT_NORMAL), right) - 9, 22), 3, 3), br); }
+    if (!p.configured) { Center(dc, br, Tr(L"Configure o Power Hub em %APPDATA%\\Shell\\powerhub.txt"), D2D1::RectF(14, 40, w - 14, h - 10)); return; }
+    if (!p.ok) { Center(dc, br, Tr(L"Sem conexão com o Power Hub"), D2D1::RectF(14, 40, w - 14, h - 10)); return; }
+    long long now = NowMs();
+    const dadosmesa::Day* today = nullptr; const dadosmesa::Day* tomorrow = nullptr;
+    for (auto& d : p.days) { if (now >= d.startMs && now < d.startMs + 86400000LL) today = &d; else if (now < d.startMs && !tomorrow) tomorrow = &d; }
+    bool off = false;
+    std::wstring outage = OutageLine(p, now, &off);
+    bool compact = w < SMALL + 1, large = h > SMALL + 1;
+    auto stationRow = [&](const dadosmesa::Station& s, float y, float rowH, bool barBelow) {
+        D2D1_COLOR_F ink = s.online ? k.ink : k.subtle;
+        wchar_t pct[16]; swprintf_s(pct, L"%.0f%%", s.soc);
+        std::wstring hrs = s.online && s.minutes > 0 ? L"≈ " + Dur(s.minutes) : L"—";
+        IDWriteTextFormat* tr = F(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        IDWriteTextFormat* tm = F(12, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (compact) {
+            Ellip(dc, br, s.name, 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, w * 0.5f, y + 16), ink);
+            if (tm) { br->SetColor(k.muted); dc->DrawText(hrs.c_str(), (UINT32)hrs.size(), tm, D2D1::RectF(w * 0.45f, y, w - 14, y + 16), br); }
+            Bar(dc, br, D2D1::RectF(14, y + 18, w - 14, y + 21), s.soc / 100.f, !s.online ? k.subtle : s.soc < 20 ? k.danger : k.signal);
+            return;
+        }
+        Ellip(dc, br, s.name, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, 110, y + 18), ink);
+        if (tr) { br->SetColor(ink); dc->DrawText(pct, (UINT32)wcslen(pct), tr, D2D1::RectF(w - 150, y, w - 112, y + 18), br); }
+        if (tm) { br->SetColor(k.muted); dc->DrawText(hrs.c_str(), (UINT32)hrs.size(), tm, D2D1::RectF(w - 112, y, w - 14, y + 18), br); }
+        D2D1_COLOR_F fill = !s.online ? k.subtle : s.soc < 20 ? k.danger : k.signal;
+        if (barBelow) Bar(dc, br, D2D1::RectF(14, y + 21, w - 14, y + 25), s.soc / 100.f, fill);
+        else Bar(dc, br, D2D1::RectF(112, y + 7, w - 156, y + 11), s.soc / 100.f, fill);
+        (void)rowH;
+    };
+    auto totalRow = [&](float y) {
+        Ellip(dc, br, Tr(L"Total aproximado"), 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, w * 0.55f, y + 18), k.muted);
+        std::wstring t = p.minutes > 0 ? L"≈ " + Dur(p.minutes) : L"—";
+        IDWriteTextFormat* tf = F(13, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (tf) { br->SetColor(k.ink); dc->DrawText(t.c_str(), (UINT32)t.size(), tf, D2D1::RectF(w * 0.4f, y, w - 14, y + 18), br); }
+    };
+    if (compact) {  // 1 cell: the total big, the outage line, then each station with its hours
+        std::wstring t = p.minutes > 0 ? L"≈ " + Dur(p.minutes) : L"—";
+        Ellip(dc, br, t, 18, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(14, 36, w - 14, 60), k.ink);
+        Ellip(dc, br, outage, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, 60, w - 14, 76), off ? k.danger : k.muted);
+        float y = 82;
+        for (auto& s : p.st) { if (y + 22 > h - 4) break; stationRow(s, y, 26, true); y += 27; }
+        return;
+    }
+    if (!large) {  // 2 cells: the stations (bar, %, hours), the total, today's 24 hours
+        float y = 38;
+        for (int i = 0; i < (int)p.st.size() && i < 3; i++, y += 20) stationRow(p.st[i], y, 20, false);
+        totalRow(y + 2);
+        if (today) HoursGrid(dc, br, *today, 14, w - 14, h - 34, 11, true, now);
+        else Ellip(dc, br, outage, 11, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, h - 34, w - 14, h - 16), k.muted);
+        return;
+    }
+    // 4 cells: the outage line, the stations with bars, the total, today and tomorrow (each hour labelled)
+    if (!outage.empty()) {
+        D2D1_RECT_F card = D2D1::RectF(14, 38, w - 14, 64);
+        br->SetColor(off ? arke::Alpha(k.danger, 0.16f) : k.wash);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(card, 8, 8), br);
+        Ellip(dc, br, outage, 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(24, 38, w - 24, 64), off ? k.ink : k.muted);
+    }
+    float y = 74;
+    for (int i = 0; i < (int)p.st.size() && i < 3; i++, y += 32) stationRow(p.st[i], y, 32, true);
+    totalRow(y + 2);
+    y += 30;
+    IDWriteTextFormat* lf = F(11, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    auto dayBlock = [&](const dadosmesa::Day* d, const wchar_t* name, float yy) {
+        if (!d) return;
+        std::wstring t = Tr(name);
+        if (!p.group.empty()) { wchar_t g[64]; swprintf_s(g, Tr(L"fila %ls"), p.group.c_str()); t += L" · "; t += g; }
+        if (lf) { br->SetColor(k.muted); dc->DrawText(t.c_str(), (UINT32)t.size(), lf, D2D1::RectF(14, yy, w - 14, yy + 14), br); }
+        HoursGrid(dc, br, *d, 14, w - 14, yy + 17, 12, true, now);
+    };
+    dayBlock(today, L"Hoje", y);
+    dayBlock(tomorrow, L"Amanhã", y + 46);
+}
+
+// qBittorrent without its Web UI: the speed from its tray tooltip ("DL speed: 1.2 MiB/s ..." in its language)
+std::wstring QbitTipSpeed() {
+    static std::map<HWND, bool> isQb;
+    for (auto& t : tray::icons) {
+        if (!t.hwnd) continue;
+        auto it = isQb.find(t.hwnd);
+        if (it == isQb.end()) {
+            bool q = false; DWORD pid = 0; GetWindowThreadProcessId(t.hwnd, &pid);
+            if (HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                wchar_t p[MAX_PATH]; DWORD n = MAX_PATH;
+                if (QueryFullProcessImageNameW(ph, 0, p, &n)) { std::wstring s = p; for (auto& c : s) c = towlower(c); q = s.find(L"qbittorrent") != std::wstring::npos; }
+                CloseHandle(ph);
+            }
+            if (isQb.size() > 64) isQb.clear();
+            it = isQb.emplace(t.hwnd, q).first;
+        }
+        if (!it->second) continue;
+        std::wstring line = t.tip.substr(0, t.tip.find(L'\n'));
+        size_t c = line.find(L':');
+        if (c == std::wstring::npos) return L"";
+        std::wstring v = line.substr(c + 1);
+        while (!v.empty() && iswspace(v.front())) v.erase(0, 1);
+        if (v.empty() || v[0] == L'0' && (v.size() == 1 || !iswdigit(v[1]) && v[1] != L',' && v[1] != L'.')) return L"";  // idle
+        return v;
+    }
+    return L"";
+}
+
+void PaintDownloads(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float h) {
+    auto d = dadosmesa::DownloadsNow();
+    const arke::Look& k = AK();
+    bool qbApi = false;
+    for (auto& x : d) if (x.app == L"qBittorrent") qbApi = true;
+    if (!qbApi) {
+        std::wstring sp = QbitTipSpeed();
+        if (!sp.empty()) { dadosmesa::Down q; q.app = L"qBittorrent"; q.name = L"↓ " + sp; d.insert(d.begin(), q); }
+    }
+    wchar_t cnt[16] = {}; if (!d.empty()) swprintf_s(cnt, L"%zu", d.size());
+    Header(dc, br, 0xE896, Tr(L"Downloads"), cnt, w);
+    if (d.empty()) { Center(dc, br, Tr(L"Nenhum download em andamento"), D2D1::RectF(14, 40, w - 14, h - 10)); return; }
+    bool compact = w < SMALL + 1;
+    float rowH = compact ? 40.f : 42.f;
+    int rows = std::max(1, (int)((h - 44) / rowH));
+    float y = 42;
+    for (int i = 0; i < (int)d.size() && i < rows; i++, y += rowH) {
+        auto& x = d[i];
+        std::wstring right = x.speed > 0 ? Rate(x.speed) : L"";
+        if (x.progress >= 0) { wchar_t b[16]; swprintf_s(b, L"%.0f%%", x.progress * 100); right = compact ? std::wstring(b) : (right.empty() ? std::wstring(b) : std::wstring(b) + L"  " + right); }
+        float rw = compact ? 44.f : 140.f;
+        IDWriteTextFormat* tf = F(12, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); br->SetColor(k.muted); dc->DrawText(right.c_str(), (UINT32)right.size(), tf, D2D1::RectF(w - 14 - rw, y, w - 14, y + 18), br); }
+        std::wstring label = compact ? x.name : x.app + L"  ·  " + x.name;
+        Ellip(dc, br, label, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, w - 20 - rw, y + 18), k.ink);
+        if (x.progress >= 0) Bar(dc, br, D2D1::RectF(14, y + 22, w - 14, y + 27), x.progress, k.signal);
+        else { br->SetColor(k.line); dc->FillRectangle(D2D1::RectF(14, y + 24, w - 14, y + 25), br); }
+    }
+}
+
 void Paint(Widget& wd) {
     if (!wd.on || !wd.wnd) return;
     float sc = ui::Scale(wd.wnd);
@@ -687,6 +1036,10 @@ void Paint(Widget& wd) {
         br->SetColor(C(0, 0, 0, 0.16f));
         dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, wd.w, wd.h), WidgetRadius(), WidgetRadius()), br);
     }
+    if (br && ui::ArkeUI()) {  // Arke: a solid surface (the glass behind only shows at the antialiased corner)
+        br->SetColor(AK().surface);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0, 0, wd.w, wd.h), WidgetRadius(), WidgetRadius()), br);
+    }
     if (br) {
         switch (wd.kind) {
         case K_WORLD: PaintWorld(dc, br, st, wd.w, wd.h, dark); break;
@@ -694,7 +1047,19 @@ void Paint(Widget& wd) {
         case K_CLOCK: PaintClock(dc, br, st, wd.w, wd.h, dark); break;
         case K_CALENDAR: PaintCalendar(dc, br, wd.w, wd.h, dark); break;
         case K_SUN: PaintSun(dc, br, st, wd.w, wd.h, dark); break;
+        case K_MEDIA: PaintMedia(dc, br, wd.w, wd.h); break;
+        case K_POWER: PaintPower(dc, br, wd.w, wd.h); break;
+        case K_DOWN: PaintDownloads(dc, br, wd.w, wd.h); break;
         }
+        if (&wd == g_gripHot || &wd == g_resize) {  // the resize corner: two short diagonal strokes
+            br->SetColor(ui::K().muted);
+            dc->DrawLine(D2D1::Point2F(6, wd.h - 14), D2D1::Point2F(14, wd.h - 6), br, 1.4f, st);
+            dc->DrawLine(D2D1::Point2F(6, wd.h - 9), D2D1::Point2F(9, wd.h - 6), br, 1.4f, st);
+        }
+        if (ui::ArkeUI()) {  // Arke: a hairline edge on the solid surface
+            br->SetColor(AK().line);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, wd.w - 0.5f, wd.h - 0.5f), WidgetRadius() - 0.5f, WidgetRadius() - 0.5f), br, 1);
+        } else
         if (liquid::On()) liquid::Rim(dc, D2D1::RectF(0, 0, wd.w, wd.h), WidgetRadius(), dark, 0.9f);  // Tahoe: contorno especular
         else if (dark) {  // borda clarinha do vidro
             br->SetColor(C(1, 1, 1, 0.10f));
@@ -710,6 +1075,7 @@ void Paint(Widget& wd) {
         if (est == L"tingido") { D2D1_COLOR_F a = ui::Accent(); tint = C(a.r, a.g, a.b, 0.42f); }
         else tint = C(1, 1, 1, g_dark ? 0.12f : 0.22f);
     }
+    if (ui::ArkeUI()) { tint = AK().surface; tint.a = 1; }  // Arke: a solid surface, no glass
     if (wd.glass) backdrop::Set(wd.back, (float)wpx, (float)hpx, WidgetRadius() * sc, tint);
 }
 
@@ -800,6 +1166,9 @@ void DefaultCell(const Widget& wd, int& rc, int& row) {
     case K_CLOCK: rc = 1; row = 1; break;
     case K_CALENDAR: rc = 0; row = 1; break;
     case K_SUN: rc = 2; row = 1; break;
+    case K_MEDIA: rc = 0; row = 2; break;
+    case K_DOWN: rc = 2; row = 2; break;
+    case K_POWER: rc = 0; row = 3; break;
     }
 }
 
@@ -915,7 +1284,7 @@ void Show(Widget& wd, bool on) {
 // Tamanho (issue #39): widget.<id>.tam = p, m ou g. O Nascer do Sol não tem o grande.
 const float LARGE = MEDIUM;
 bool TemTamanho(const Widget& wd, wchar_t t) { return !(wd.kind == K_SUN && t == L'g'); }
-wchar_t TamanhoPadrao(const Widget& wd) { return wd.kind == K_WEATHER || wd.kind == K_WORLD ? L'm' : L'p'; }
+wchar_t TamanhoPadrao(const Widget& wd) { return wd.kind == K_WEATHER || wd.kind == K_WORLD || wd.kind >= K_MEDIA ? L'm' : L'p'; }
 void AplicaTamanho(Widget& wd, wchar_t t) {
     if (!TemTamanho(wd, t)) t = TamanhoPadrao(wd);
     wd.w = t == L'p' ? SMALL : MEDIUM;
@@ -925,10 +1294,33 @@ wchar_t TamanhoDe(const Widget& wd) { return wd.h > SMALL + 1 ? L'g' : wd.w > SM
 
 Widget* Of(HWND h) { for (auto& w : g_w) if (w.wnd == h || w.back == h) return &w; return nullptr; }
 
-void Click(Widget& wd) {
+void Click(Widget& wd, D2D1_POINT_2F p) {
     const wchar_t* target = nullptr;
     std::wstring url;
     switch (wd.kind) {
+    case K_MEDIA:
+        for (int i = 0; i < 3; i++) {
+            auto& r = g_mediaBtn[i];
+            if (r.right > r.left && p.x >= r.left - 4 && p.x < r.right + 4 && p.y >= r.top - 4 && p.y < r.bottom + 4) {
+                ilhamidia::Control(i == 0 ? 3 : i == 1 ? 1 : 2);
+                SetTimer(g_timer, 3, 350, nullptr);  // repaint once the app answered
+                return;
+            }
+        }
+        return;
+    case K_POWER: {  // the Power Hub app (its Start menu shortcut)
+        PWSTR pp = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &pp))) {
+            std::wstring lnk = std::wstring(pp) + L"\\Power Hub.lnk"; CoTaskMemFree(pp);
+            if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) shell::Abrir(L"open", lnk.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+    case K_DOWN: {  // the Downloads folder in the file manager (Arke)
+        PWSTR pp = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &pp))) { std::wstring d = pp; CoTaskMemFree(pp); shell::AbrirFinder(d); }
+        return;
+    }
     case K_WEATHER: case K_SUN: {
         std::wstring app = shell::dir + L"\\" EXE_WEATHER;  // como no Mac: o widget abre o app Tempo
         if (GetFileAttributesW(app.c_str()) != INVALID_FILE_ATTRIBUTES) { shell::Abrir(L"open", app.c_str(), nullptr, shell::dir.c_str(), SW_SHOWNORMAL); return; }
@@ -1001,9 +1393,36 @@ void Menu(Widget* wd, POINT pt) {  // wd nulo: "Editar Widgets…" da mesa (só 
     }
 }
 
+// resizing by the bottom-left corner (the widgets hang from their right edge): 1 cell, 2 cells, 4 cells
+bool AtGrip(const Widget& wd, POINT client) {
+    float s = ui::Scale(wd.wnd), x = client.x / s, y = client.y / s;
+    return x >= 0 && x < 22 && y > wd.h - 22 && y <= wd.h;
+}
+void ResizeTo(Widget& wd) {
+    RECT r; GetWindowRect(wd.wnd, &r); POINT c; GetCursorPos(&c);
+    float s = ui::Scale(wd.wnd), wantW = (r.right - c.x) / s, wantH = (c.y - r.top) / s;
+    wchar_t t = wantH > (SMALL + LARGE) / 2 ? L'g' : wantW > (SMALL + MEDIUM) / 2 ? L'm' : L'p';
+    if (!TemTamanho(wd, t)) t = L'm';
+    if (t == TamanhoDe(wd)) return;
+    AplicaTamanho(wd, t);
+    shell::SetSetting((std::wstring(L"widget.") + wd.id + L".tam").c_str(), std::wstring(1, t));
+    Position(wd, false);
+    PlaceAtDesktop(wd);
+    Paint(wd);
+}
+
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     Widget* wd = Of(h);
     switch (m) {
+    case WM_SETCURSOR:
+        if (wd && LOWORD(lp) == HTCLIENT) {
+            POINT c; GetCursorPos(&c); ScreenToClient(h, &c);
+            if (g_resize || AtGrip(*wd, c)) { SetCursor(LoadCursorW(nullptr, IDC_SIZENESW)); return TRUE; }
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (g_gripHot && !g_resize) { Widget* o = g_gripHot; g_gripHot = nullptr; Paint(*o); }
+        return 0;
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); if (wd && wd->wnd == h) Paint(*wd); return 0; }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_WINDOWPOSCHANGING: {  // só nós mexemos na ordem: ficam sempre logo acima da mesa
@@ -1012,9 +1431,16 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_LBUTTONDOWN:
+        if (wd && AtGrip(*wd, { (LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp) })) { g_resize = wd; SetCapture(h); return 0; }
         if (wd) { g_drag = wd; GetCursorPos(&g_dragStart); RECT r; GetWindowRect(wd->wnd, &r); g_winStart = { r.left, r.top }; g_dragging = false; SetCapture(h); }
         return 0;
     case WM_MOUSEMOVE:
+        if (g_resize && GetCapture() == h) { ResizeTo(*g_resize); return 0; }
+        if (wd && !g_drag) {  // the resize corner shows on hover
+            Widget* hot = AtGrip(*wd, { (LONG)(short)LOWORD(lp), (LONG)(short)HIWORD(lp) }) ? wd : nullptr;
+            if (hot != g_gripHot) { Widget* o = g_gripHot; g_gripHot = hot; if (o) Paint(*o); if (hot) Paint(*hot); }
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 }; TrackMouseEvent(&tme);
+        }
         if (g_drag && GetCapture() == h) {
             POINT c; GetCursorPos(&c);
             int dx = c.x - g_dragStart.x, dy = c.y - g_dragStart.y;
@@ -1047,6 +1473,12 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_LBUTTONUP: case WM_CAPTURECHANGED:
+        if (g_resize) {
+            Widget* r = g_resize; g_resize = nullptr;
+            if (m == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
+            SaveCell(*r); PlaceAtDesktop(*r); Paint(*r);
+            return 0;
+        }
         if (g_drag && (m == WM_CAPTURECHANGED || GetCapture() == h)) {
             Widget* d = g_drag; g_drag = nullptr;
             bool dragged = g_dragging; g_dragging = false;
@@ -1056,7 +1488,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 SaveCell(*d);
                 AnimateTo(*d, CellPx(GridNow(d->wnd), *d, d->rc, d->row));
                 Animate(true);
-            } else if (m == WM_LBUTTONUP) Click(*d);
+            } else if (m == WM_LBUTTONUP) {
+                POINT c; GetCursorPos(&c); ScreenToClient(d->wnd, &c);
+                float s = ui::Scale(d->wnd);
+                Click(*d, D2D1::Point2F(c.x / s, c.y / s));
+            }
         }
         return 0;
     case WM_RBUTTONUP:
@@ -1079,6 +1515,8 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_WG_FRAME) { Frame(); return 0; }
     if (m == WM_WG_DESK) { if (!g_drag) for (auto& w : g_w) if (w.on && BelowDesktop(w)) { for (auto& x : g_w) if (x.on) PlaceAtDesktop(x); break; } return 0; }
     if (m == WM_WX_READY) { for (auto& w : g_w) if (w.kind == K_WEATHER || w.kind == K_SUN) Paint(w); return 0; }
+    if (m == WM_DM_READY) { for (auto& w : g_w) if (w.kind == K_POWER || w.kind == K_DOWN) Paint(w); return 0; }
+    if (m == WM_TIMER && wp == 3) { KillTimer(h, 3); for (auto& w : g_w) if (w.kind == K_MEDIA) Paint(w); return 0; }
     if (m == WM_TIMER && wp == 1) {
         SYSTEMTIME t; GetLocalTime(&t);
         SetTimer(h, 1, 1000 - t.wMilliseconds + 5, nullptr);  // na virada do segundo
@@ -1105,7 +1543,13 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         for (auto& w : g_w) {
             if (!w.on) continue;
             if (below) PlaceAtDesktop(w);
-            if (all || w.kind == K_CLOCK || w.kind == K_WORLD) Paint(w);
+            bool media = false;
+            if (w.kind == K_MEDIA) {  // playing: the time moves every second; otherwise only when the track/state changed
+                ilhamidia::Now mn = ilhamidia::Get(g_artGen);
+                std::wstring key = mn.has ? mn.title + L"\x1f" + mn.artist + (mn.playing ? L"\x1fp" : L"") : L"";
+                media = mn.playing || key != g_mediaKey || mn.artGen != g_artGen;
+            }
+            if (all || media || w.kind == K_CLOCK || w.kind == K_WORLD) Paint(w);
         }
         return 0;
     }
@@ -1164,7 +1608,10 @@ void widgets::Create(HINSTANCE hi) {
             { K_CLOCK, L"relogio", L"Relógio", SMALL, SMALL },
             { K_CALENDAR, L"calendario", L"Calendário", SMALL, SMALL },
             { K_WORLD, L"mundial", L"Relógio Mundial", MEDIUM, SMALL },
-            { K_SUN, L"sol", L"Nascer do Sol", SMALL, SMALL } };
+            { K_SUN, L"sol", L"Nascer do Sol", SMALL, SMALL },
+            { K_MEDIA, L"musica", L"Música", MEDIUM, SMALL },
+            { K_DOWN, L"downloads", L"Downloads", MEDIUM, SMALL },
+            { K_POWER, L"energia", L"Energia", MEDIUM, SMALL } };
     g_w.reserve(g_w.size());
     g_dark = ui::Dark();
     LoadCache();
@@ -1197,6 +1644,7 @@ void widgets::Create(HINSTANCE hi) {
     SetTimer(g_timer, 2, 15 * 60 * 1000, nullptr);
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForeground, 0, 0, WINEVENT_OUTOFCONTEXT);
     Fetch();
+    dadosmesa::Start(g_timer, WM_DM_READY);
     Log(L"widgets: %zu na mesa (tempo de %ls)", g_w.size(), City().c_str());
 }
 

@@ -2352,3 +2352,17 @@ void ilha::BotaoMouse(bool, POINT) {}
 
 // microfone/câmera em uso (1 microfone, 2 câmera) para a barra de menus; a 1ª chamada começa a vigiar o registro
 int ilha::Privacidade() { StartPrivacy(); return g_priv; }
+
+// ---- for the desktop media widget (widgets.cpp): the same media thread, no second WinRT session watcher
+ilhamidia::Now ilhamidia::Get(unsigned haveArtGen) {
+    MediaStart();
+    Now r;
+    std::lock_guard<std::mutex> l(g_mmx);
+    r.has = g_md.has; r.playing = g_md.playing; r.title = g_md.title; r.artist = g_md.artist; r.len = g_md.len;
+    r.pos = g_md.pos + (g_md.playing && g_md.at > 0 ? anim::Now() - g_md.at : 0);
+    if (r.len > 0) r.pos = std::min(r.pos, r.len);
+    r.artGen = g_md.artGen;
+    if (g_md.artGen != haveArtGen) { r.art = g_md.art; r.aw = g_md.aw; r.ah = g_md.ah; }
+    return r;
+}
+void ilhamidia::Control(int c) { MediaCmd(c); }

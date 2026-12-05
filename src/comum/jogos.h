@@ -50,6 +50,11 @@ inline bool ExeProibido(const std::wstring& exe) {
         L"cs2.exe", L"csgo.exe", L"dota2.exe", L"r5apex.exe", L"r5apex_dx12.exe", L"overwatch.exe", L"rainbowsix.exe",
         L"rainbowsix_be.exe", L"cod.exe", L"modernwarfare.exe", L"blackops6.exe", L"destiny2.exe", L"rustclient.exe",
         L"pubg.exe", L"eldenring.exe", L"start_protected_game.exe", L"osu!.exe", L"lutris.exe",
+        // console emulators and ports (12/2026: larp.exe, a D3D12 one, showed only our bar and a white window)
+        L"larp.exe", L"shadps4.exe", L"kyty.exe", L"rpcs3.exe", L"yuzu.exe", L"suyu.exe", L"citron.exe", L"sudachi.exe",
+        L"ryujinx.exe", L"cemu.exe", L"xenia.exe", L"xenia_canary.exe", L"pcsx2.exe", L"pcsx2-qt.exe", L"pcsx2-qtx64-avx2.exe",
+        L"dolphin.exe", L"duckstation-qt-x64-releaseltcg.exe", L"ppssppwindows64.exe", L"ppssppwindows.exe", L"retroarch.exe",
+        L"citra-qt.exe", L"lime3ds.exe", L"azahar.exe", L"vita3k.exe", L"xemu.exe", L"redream.exe", L"flycast.exe",
     };
     for (auto e : L_) if (exe == e) return true;
     return false;
@@ -73,7 +78,8 @@ inline bool CaminhoDeJogo(const std::wstring& caminho) {
 inline bool ClasseDeJogo(const wchar_t* cls) {
     static const wchar_t* C[] = { L"UnrealWindow", L"UnityWndClass", L"SDL_app", L"GLFW30", L"Valve001", L"CryENGINE",
                                   L"RiotWindowClass", L"LWJGL", L"SFML_Window", L"OgreD3D11Wnd", L"TankWindowClass", L"Godot_Engine",
-                                  L"GodotWindow", L"raylib", L"GameMaker", L"YYGameMakerYY", L"OsuWindow", L"Respawn001", L"Tarkov" };
+                                  L"GodotWindow", L"raylib", L"GameMaker", L"YYGameMakerYY", L"OsuWindow", L"Respawn001", L"Tarkov",
+                                  L"sgaWindowClass" };
     for (auto c : C) if (!wcscmp(cls, c)) return true;
     return false;
 }
@@ -89,6 +95,9 @@ inline bool MarcasDeJogo(const std::wstring& pasta) {
         L"discord_game_sdk.dll", L"bink2w64.dll", L"PhysX3_x64.dll", L"PhysX_64.dll", L"fmodstudio.dll", L"fmod.dll",
         L"amd_ags_x64.dll", L"nvngx_dlss.dll", L"sl.interposer.dll", L"xess.dll", L"libxess.dll",
         L"SDL2.dll", L"SDL3.dll",  // jogos, portes e emuladores feitos com o SDL (issue #378: o issn_pc não ia à tela cheia)
+        // D3D12 Agility SDK, DLSS / FSR / XeSS next to the .exe or in their usual subfolders: games and emulators only
+        L"D3D12\\D3D12Core.dll", L"D3D12Core.dll", L"dlss\\nvngx_dlss.dll", L"nvngx_dlssg.dll", L"fsr\\amd_fidelityfx_loader_dx12.dll",
+        L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_dx12.dll", L"ffx_fsr2_api_x64.dll", L"libxess_fg.dll",
     };
     for (auto f : F) if (Existe(pasta + L"\\" + f)) return true;
     return false;

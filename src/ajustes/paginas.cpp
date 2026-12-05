@@ -1952,7 +1952,9 @@ Page PersonalizarMesa() {
                            Toggle(L"Usar Pilhas", [] { return Setting(L"mesa_pilhas", L"0") == L"1"; }, [](bool on) { SetSetting(L"mesa_pilhas", on ? L"1" : L"0"); },
                                   L"Agrupa os arquivos da mesa por tipo.") }, L"Ícones da Mesa"));
     p.groups.push_back(G({ Flag(L"Tempo", L"widget.tempo.on", L"1"), Flag(L"Relógio", L"widget.relogio.on", L"1"), Flag(L"Calendário", L"widget.calendario.on", L"1"),
-                           Flag(L"Relógio Mundial", L"widget.mundial.on", L"1"), Flag(L"Nascer do Sol", L"widget.sol.on", L"1") }, L"Widgets na Mesa"));
+                           Flag(L"Relógio Mundial", L"widget.mundial.on", L"1"), Flag(L"Nascer do Sol", L"widget.sol.on", L"1"),
+                           Flag(L"Música", L"widget.musica.on", L"1"), Flag(L"Downloads", L"widget.downloads.on", L"1"),
+                           Flag(L"Energia", L"widget.energia.on", L"1") }, L"Widgets na Mesa"));
     p.groups.push_back(Plain(Buttons({ { L"Restaurar o Padrão", [] {
         for (auto k : { L"mesa_icone_tamanho", L"mesa_espaco", L"mesa_texto" }) SetSetting(k, L"");
         Rebuild();

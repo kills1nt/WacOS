@@ -533,6 +533,24 @@ bool LetraOn();                 // o usuário quer a letra aparecendo (ajuste il
 void LetraToggle();             // liga/desliga e grava o ajuste
 std::wstring LetraTexto();      // a linha da letra agora (vazio: sem faixa, sem letra ou desligada)
 }
+namespace ilhamidia {  // what is playing, read by the island's media thread (ilha.cpp), for the desktop media widget
+struct Now { bool has = false, playing = false; std::wstring title, artist; std::vector<BYTE> art; UINT aw = 0, ah = 0;
+             unsigned artGen = 0; double pos = 0, len = 0; };
+Now Get(unsigned haveArtGen);  // the cover pixels only when their generation differs from haveArtGen
+void Control(int c);           // 1 play/pause, 2 next, 3 previous
+}
+namespace dadosmesa {  // dadosmesa.cpp: data for the desktop widgets (Power Hub stations, downloads), off the UI thread
+struct Station { std::wstring name, kind; float soc = 0, inW = 0, outW = 0; bool online = false; int minLeft = -1, minFull = -1;
+                 double minutes = -1; };  // minutes: how long it lasts at the house load in an outage (power-hub's chain())
+struct Slot { int start = 0, end = 0; bool maybe = false; };  // minutes from local midnight
+struct Day { long long startMs = 0; std::vector<Slot> slots; };
+struct Power { bool configured = false, ok = false, grid = false; std::wstring error, group; std::vector<Station> st;
+               double minutes = -1, loadW = 0; std::vector<Day> days; };  // minutes: all stations together
+struct Down { std::wstring app, name; float progress = -1; double speed = 0; };  // progress 0..1 (-1: unknown); speed B/s
+void Start(HWND notify, UINT msg);  // msg is posted to notify when something changed
+Power PowerNow();
+std::vector<Down> DownloadsNow();
+}
 namespace letra {  // letra.cpp: .lrc nosso, senão o NetEase, guardado em %APPDATA%\\Shell\\letras (issue #342)
 bool Tem();                     // a faixa de agora tem letra carregada
 double Duracao();               // a duração que a letra conhece (0 = nada). É o que salva a barra de progresso dos apps que não informam o tempo
