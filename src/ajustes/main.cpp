@@ -73,7 +73,9 @@ bool Golden() { return g_tahoe && tahoe::Golden(); }
 bool Wac() { return g_tahoe && tahoe::Wac(); }  // WacOS design: Windows caption buttons, Mica sidebar and toolbar, content layer
 const float CAP_W = 46, CAP_H = 40;
 int g_hotCap = -1;
-D2D1_RECT_F CapRect(int k, float W) { int pos = k == 0 ? 0 : k == 2 ? 1 : 2; float r = W - pos * CAP_W; return { r - CAP_W, 0, r, CAP_H }; }
+D2D1_RECT_F CapRect(int k, float W) { return semaforo::CapRect(k, W, CAP_H); }  // Arke's window buttons (semaforo.h)
+// where a button takes the pointer: the whole row height, the gaps, and close out to the window edge
+D2D1_RECT_F CapHit(int k, float W) { auto r = CapRect(k, W); return { r.left - 1, 0, k == 0 ? W : r.right + 1, CAP_H }; }
 bool g_leoAll = true;  // Leopard: "Mostrar Todos" (a grade de painéis); um painel aberto põe false
 // Mac OS X Leopard (leopard=1 sem o Liquid Glass): os controles Aqua do 10.5 (caixas de seleção e pop-ups de gel azul,
 // botões em pílula), o fundo cinza 232 das janelas e a seleção azul em degradê na barra lateral
@@ -1154,6 +1156,13 @@ float SideRowsTop() { return ACCOUNT_Y + ACCOUNT_H + 10; }
 
 D2D1_SIZE_F ClientDip();
 void DrawCaps(aj::Ctx& c) {
+    if (Wac()) {  // Arke: the shared drawing (semaforo::DrawCaps)
+        float W = ClientDip().width;
+        semaforo::DrawCaps(c.dc, c.br, W, CAP_H, g_hoverLights ? g_hotCap : -1, g_dark, g_winActive, IsZoomed(g_hwnd) != 0, 0, 3,
+                           g_hoverLights && GetKeyState(VK_LBUTTON) < 0);
+        for (int k = 0; k < 3; k++) g_hits.push_back({ H_LIGHT, CapHit(k, W), k });
+        return;
+    }
     static IDWriteTextFormat* tf;
     if (!tf && gfx::dw && SUCCEEDED(gfx::dw->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 10, L"", &tf)) && tf) {
         tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -2269,7 +2278,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (bool nb = NaBarra(p); nb != g_barraHover) { g_barraHover = nb; Invalidate(); }
         bool hl = p.x >= 10 && p.x < 84 && p.y < 40;
         if (Wac()) {
-            int hc = -1; for (int k = 0; k < 3; k++) if (In(CapRect(k, ClientDip().width), p)) hc = k;
+            int hc = -1; for (int k = 0; k < 3; k++) if (In(CapHit(k, ClientDip().width), p)) hc = k;
             hl = hc >= 0;
             if (hc != g_hotCap) { g_hotCap = hc; Invalidate(); }
         }

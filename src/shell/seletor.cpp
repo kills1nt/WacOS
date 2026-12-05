@@ -185,7 +185,7 @@ void Paint() {
     }
     br->Release();
     ui::GpuEnd(g_s);
-    if (g_glass) backdrop::Set(g_back, (float)wpx, (float)hpx, R * g_k * sc, ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 0.97f) :
+    if (g_glass) backdrop::Set(g_back, (float)wpx, (float)hpx, R * g_k * sc, ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 1.f) :
                                dark ? D2D1::ColorF(0.15f, 0.15f, 0.16f, tahoe ? 0.45f : 0.62f) : D2D1::ColorF(0.96f, 0.96f, 0.95f, tahoe ? 0.30f : 0.42f));
 }
 

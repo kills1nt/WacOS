@@ -174,6 +174,7 @@ bool ReadDark() {  // o ajuste "tema" do Shell (auto/claro/escuro); auto segue o
     auto it = kv.find(L"tema");
     if (it != kv.end() && it->second == L"claro") return false;
     if (it != kv.end() && it->second == L"escuro") return true;
+    if (semaforo::Wac() && !semaforo::Leopard()) return arke::Get(-1).dark;  // Arke design: Arke's theme
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
     return v == 0;
@@ -1205,7 +1206,15 @@ int InnerOpenIn(const std::vector<Tok>& t) {
 D2D1_COLOR_F Rgb(int r, int g, int b, float a = 1) { return D2D1::ColorF(r / 255.f, g / 255.f, b / 255.f, a); }
 D2D1_COLOR_F Mix(D2D1_COLOR_F a, D2D1_COLOR_F b, float t) { return D2D1::ColorF(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t); }
 struct Pal { D2D1_COLOR_F bg, key[4], text, opText, sub, round, roundBorder, icon, sidebar, line, rim, hover, disabled; };
+bool Arke() { return semaforo::Wac() && !semaforo::Leopard(); }  // Arke design: flat keys, Arke's palette and accent
 Pal Colors() {
+    if (Arke()) {
+        const arke::Look& k = arke::Get(g_dark ? 1 : 0);
+        D2D1_COLOR_F g = k.ground, ink = k.ink;
+        auto on = [&](float a) { return arke::Mix(g, ink, a); };  // opaque tints of the ink over the frame
+        return { g, { on(k.dark ? 0.07f : 0.035f), on(k.dark ? 0.10f : 0.06f), on(k.dark ? 0.15f : 0.10f), k.signal }, ink, k.onSignal,
+                 k.muted, g, k.line, k.muted, k.surface, k.line, k.line, k.wash, k.disabled };
+    }
     // Leopard (Calculadora do 10.5/10.6): corpo de metal cinza, teclas em pílula perolada com texto preto, visor amarelo
     if (semaforo::Leopard())
         return { Rgb(196, 196, 196), { Rgb(250, 250, 250), Rgb(250, 250, 250), Rgb(250, 250, 250), Rgb(250, 250, 250) }, Rgb(0, 0, 0), Rgb(0, 0, 0),
@@ -1280,9 +1289,17 @@ void DrawRoundButtons(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const Pal
         bool on = which == 0 && g_sidebar;
         D2D1_MATRIX_3X2_F oldT; rt->GetTransform(&oldT);
         if (semaforo::Leopard()) rt->SetTransform(D2D1::Matrix3x2F::Scale(0.5f, 0.5f, c) * oldT);
+        if (Arke()) {  // Arke: a ghost button, the wash only on hover (on = the sidebar is open: Arke's selection)
+            const arke::Look& k = arke::Get(g_dark ? 1 : 0);
+            if (hov || on) {
+                br->SetColor(hov ? k.washStrong : k.selection);
+                rt->FillRoundedRectangle({ { c.x - 16, c.y - 16, c.x + 16, c.y + 16 }, 8, 8 }, br);
+            }
+        } else {
         br->SetColor(hov || on ? Mix(pal.round, g_dark ? Rgb(255, 255, 255) : Rgb(0, 0, 0), g_dark ? 0.1f : 0.06f) : pal.round);
         rt->FillEllipse(D2D1::Ellipse(c, ROUND_R, ROUND_R), br);
         GlassRim(rt, { c.x - ROUND_R, c.y - ROUND_R, c.x + ROUND_R, c.y + ROUND_R }, ROUND_R, 3);
+        }
         br->SetColor(pal.icon);
         if (which == 0) {  // sidebar.left
             D2D1_ROUNDED_RECT r{ { c.x - 9.5f, c.y - 7.2f, c.x + 9.5f, c.y + 7.2f }, 3, 3 };
@@ -1292,7 +1309,8 @@ void DrawRoundButtons(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const Pal
         } else {  // calculator
             D2D1_ROUNDED_RECT r{ { c.x - 5.8f, c.y - 8.2f, c.x + 5.8f, c.y + 8.2f }, 2.2f, 2.2f };
             rt->FillRoundedRectangle(r, br);
-            br->SetColor(hov ? Mix(pal.round, g_dark ? Rgb(255, 255, 255) : Rgb(0, 0, 0), g_dark ? 0.1f : 0.06f) : pal.round);
+            br->SetColor(Arke() ? (hov ? arke::Mix(pal.bg, pal.text, arke::Get(g_dark ? 1 : 0).washStrong.a) : pal.bg)
+                                : hov ? Mix(pal.round, g_dark ? Rgb(255, 255, 255) : Rgb(0, 0, 0), g_dark ? 0.1f : 0.06f) : pal.round);
             rt->FillRectangle({ c.x - 3.9f, c.y - 6.3f, c.x + 3.9f, c.y - 3.3f }, br);
             for (int yy = 0; yy < 4; yy++) for (int xx = 0; xx < 3; xx++) {
                 float x = c.x - 3.9f + xx * 2.9f, y = c.y - 1.6f + yy * 2.5f;
@@ -1385,10 +1403,17 @@ void DrawKeys(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, const Pal& pal) {
             rt->DrawRoundedRectangle({ { q.left + 0.5f, q.top + 0.5f, q.right - 0.5f, q.bottom - 0.5f }, 4.5f, 4.5f }, br, 1);
             r = q;
         } else {
+        if (Arke()) {  // flat key, corner 8, a hair inset so neighbours never touch
+            if (hov || glow > 0) c = arke::Mix(pal.key[style], style == S_OP ? Rgb(255, 255, 255) : pal.text, (hov ? 0.06f : 0) + glow * 0.18f);
+            r = { r.left + 1.5f, r.top + 1.5f, r.right - 1.5f, r.bottom - 1.5f };
+            br->SetColor(c);
+            rt->FillRoundedRectangle({ r, 8, 8 }, br);
+        } else {
         br->SetColor(c);
         D2D1_ROUNDED_RECT rr{ r, rad, rad };
         rt->FillRoundedRectangle(rr, br);
         GlassRim(rt, r, rad, style == S_OP ? 2 : style == S_TOP ? 1 : 0);
+        }
         }
         D2D1_COLOR_F tc = style == S_OP ? pal.opText : (style == S_TOP && !g_dark ? pal.text : pal.text);
         if (!en) tc = pal.disabled;
@@ -2099,8 +2124,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int show) {
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&g_dw);
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic));
     g_f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &g_round);
-    g_family = PickFamily({ L"SF Pro Display", L"SF Pro", L"Segoe UI Variable Display" });
-    g_textFamily = PickFamily({ L"SF Pro Text", L"SF Pro", L"Segoe UI Variable Text" });
+    g_family = Arke() ? PickFamily({ L"Segoe UI Variable Display", L"Segoe UI" }) : PickFamily({ L"SF Pro Display", L"SF Pro", L"Segoe UI Variable Display" });
+    g_textFamily = Arke() ? PickFamily({ L"Segoe UI Variable Text", L"Segoe UI" }) : PickFamily({ L"SF Pro Text", L"SF Pro", L"Segoe UI Variable Text" });
     wchar_t buf[8];
     if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL, buf, 8) > 1) g_dec = buf[0];
     if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_STHOUSAND, buf, 8) > 1) g_grp = buf[0] == 0xA0 ? L' ' : buf[0];

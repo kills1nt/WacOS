@@ -205,7 +205,7 @@ void Loader() {
         dir = dir.substr(0, dir.find_last_of(L'\\') + 1);
         static const wchar_t* nossos[][2] = {
             { L"WacOSFinder", L"Finder" }, { L"WacOSSettings", L"System Settings" }, { L"WacOSActivityMonitor", L"Activity Monitor" },
-            { L"WacOSTerminal", L"Terminal" }, { L"WacOSCalculator", L"Calculator" }, { L"WacOSNotes", L"Notes" },
+            { L"WacOSCalculator", L"Calculator" }, { L"WacOSNotes", L"Notes" },
             { L"WacOSScreenshot", L"Screenshot" }, { L"WacOSPreview", L"Preview" }, { L"WacOSReminders", L"Reminders" },
             { L"WacOSCalendar", L"Calendar" }, { L"WacOSTextEdit", L"TextEdit" }, { L"WacOSClock", L"Clock" },
             { L"WacOSWeather", L"Weather" }, { L"WacOSContacts", L"Contacts" }, { L"WacOSPhotos", L"Photos" },

@@ -364,7 +364,7 @@ void Paint() {
         br->Release();
         ui::GpuEnd(g_s);
         if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), R * sc } },
-                                         ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 0.98f) : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.95f, 0.94f, 0.80f), 30.f);
+                                         ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 1.f) : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.95f, 0.94f, 0.80f), 30.f);
         anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);
         ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
@@ -412,7 +412,7 @@ void Paint() {
         br->Release();
         ui::GpuEnd(g_s);
         if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), R * sc } },
-                                         ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 0.98f) : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.86f), 30.f);
+                                         ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 1.f) : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.86f), 30.f);
         anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);
         ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);

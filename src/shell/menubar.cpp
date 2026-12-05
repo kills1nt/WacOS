@@ -9,6 +9,7 @@ static const wchar_t* IconePC() { return shell::Setting(L"sobre_mac", L"pc") == 
 #include <shlwapi.h>
 #include <d2d1_3.h>
 #include <dwmapi.h>
+#include <windowsx.h>
 #include <wincodec.h>
 #include <shlobj.h>
 #include <powrprof.h>
@@ -2252,6 +2253,243 @@ void ShowAt(int hit, const std::vector<ctxmenu::Item>& items, std::function<void
     if (id) done(id);
 }
 
+// ---- tray grid: the icons that live behind the » as small square tiles, icons only (Arke surface: overlay panel,
+// tiles hover on the wash, the name of the hovered icon in a muted line at the bottom).
+// Left click = the app's own left click (opens it), right click = the app's own tray menu,
+// Shift + right click = our options (show in the menu bar, stylized/custom icon).
+namespace tgrid {
+const float TILE = 36, GAP = 2, PADG = 6, HINT = 24, ICON = 20;
+const int COLS = 6;
+HWND wnd;
+ui::Surface surf;
+float scale = 1;
+int hot = -1, down = -1, barHit = -1;
+HWND barOf = nullptr;
+std::vector<int> idx;                  // index in tray::icons of each tile
+std::vector<std::vector<BYTE>> px;     // its pixels (BGRA premultiplied, ipx x ipx)
+UINT ipx = 20;
+IDWriteTextFormat* tf = nullptr;
+
+D2D1_RECT_F TileRect(int k) {
+    int c = k % COLS, r = k / COLS;
+    float x = PADG + c * (TILE + GAP), y = PADG + r * (TILE + GAP);
+    return { x, y, x + TILE, y + TILE };
+}
+int Cols() { return std::max(1, std::min(COLS, (int)idx.size())); }
+int Rows() { return std::max(1, ((int)idx.size() + COLS - 1) / COLS); }
+float Wd() { return std::max(PADG * 2 + Cols() * TILE + (Cols() - 1) * GAP, 168.f); }
+float Ht() { return PADG * 2 + Rows() * TILE + (Rows() - 1) * GAP + HINT; }
+int TileAt(POINT c) {
+    float x = c.x / scale, y = c.y / scale;
+    for (int k = 0; k < (int)idx.size(); k++) {
+        auto r = TileRect(k);
+        if (x >= r.left - GAP / 2 && x < r.right + GAP / 2 && y >= r.top - GAP / 2 && y < r.bottom + GAP / 2) return k;
+    }
+    return -1;
+}
+
+void Paint() {
+    if (!wnd) return;
+    RECT wr; GetWindowRect(wnd, &wr);
+    surf.hwnd = wnd;
+    ID2D1RenderTarget* rt = ui::Begin(surf, wr.right - wr.left, wr.bottom - wr.top, scale);
+    if (!rt) return;
+    const arke::Look& k = ui::K();
+    rt->Clear(k.overlay);
+    ID2D1SolidColorBrush* br = nullptr;
+    rt->CreateSolidColorBrush(k.ink, &br);
+    if (!tf) {
+        tf = ui::Format(12.f, DWRITE_FONT_WEIGHT_NORMAL);
+        if (tf) {
+            tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            IDWriteInlineObject* ell = nullptr; ui::dw->CreateEllipsisTrimmingSign(tf, &ell);
+            DWRITE_TRIMMING tr{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; tf->SetTrimming(&tr, ell);
+            if (ell) ell->Release();
+        }
+    }
+    for (int i = 0; i < (int)idx.size() && br; i++) {
+        auto r = TileRect(i);
+        if (i == hot) {
+            br->SetColor(i == down ? k.washStrong : k.wash);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), br);
+        }
+        if (px[i].size() == (size_t)ipx * ipx * 4) {
+            ID2D1Bitmap* bm = nullptr;
+            D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(ipx, ipx), px[i].data(), ipx * 4, bp, &bm))) {
+                float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+                rt->DrawBitmap(bm, D2D1::RectF(cx - ICON / 2, cy - ICON / 2, cx + ICON / 2, cy + ICON / 2), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                bm->Release();
+            }
+        }
+    }
+    if (br) {  // the hint line: a hairline above it, then the name of the hovered icon
+        float W = Wd(), H = Ht();
+        br->SetColor(k.line);
+        rt->FillRectangle(D2D1::RectF(0, H - HINT, W, H - HINT + 1.f / scale), br);
+        std::wstring t;
+        if (hot >= 0 && hot < (int)idx.size() && idx[hot] < (int)tray::icons.size()) {
+            t = TrayKey(tray::icons[idx[hot]]);
+            if (t.empty()) t = Tr(L"(sem nome)");
+        }
+        if (!t.empty() && tf) {
+            br->SetColor(k.muted);
+            rt->DrawTextW(t.c_str(), (UINT32)t.size(), tf, D2D1::RectF(PADG + 4, H - HINT, W - PADG - 4, H), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        br->Release();
+    }
+    ui::End(surf, false);
+}
+
+void Close() {
+    if (!wnd || !IsWindowVisible(wnd)) return;
+    KillTimer(wnd, 1);
+    ShowWindow(wnd, SW_HIDE);
+    hot = down = -1;
+    g_closedHit = barHit; g_closedHitAt = GetTickCount();
+    if (g_open == barHit && g_openBar == barOf) { g_open = -1; Render(); }
+}
+
+POINT TileCenter(int k) {
+    auto r = TileRect(k);
+    RECT wr; GetWindowRect(wnd, &wr);
+    return { wr.left + (LONG)std::lround((r.left + r.right) / 2 * scale), wr.top + (LONG)std::lround((r.top + r.bottom) / 2 * scale) };
+}
+
+void Options(int i, POINT pt);  // below
+
+LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_NCHITTEST: return HTCLIENT;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); Paint(); return 0; }
+    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) Close(); return 0;
+    case WM_KEYDOWN: if (w == VK_ESCAPE) Close(); return 0;
+    case WM_TIMER:
+        if (w == 1) {
+            static DWORD since;
+            if (GetForegroundWindow() == h) since = 0;
+            else if (!since) since = GetTickCount();
+            else if (GetTickCount() - since > 250) { since = 0; Close(); }
+        }
+        return 0;
+    case WM_MOUSEMOVE: {
+        int k = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
+        if (k != hot) { hot = k; if (k != down) down = -1; Paint(); }
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 }; TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE: if (hot >= 0) { hot = down = -1; Paint(); } return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN:
+        down = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) }); Paint(); return 0;
+    case WM_LBUTTONUP: case WM_RBUTTONUP: {
+        int k = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
+        bool same = k >= 0 && k == down;
+        down = -1;
+        if (!same || k >= (int)idx.size()) { Paint(); return 0; }
+        int i = idx[k];
+        POINT pt = TileCenter(k);
+        bool opts = m == WM_RBUTTONUP && (GetKeyState(VK_SHIFT) < 0);
+        Close();
+        if (i >= (int)tray::icons.size()) return 0;
+        if (opts) Options(i, pt);
+        else tray::Click(i, m == WM_RBUTTONUP ? WM_RBUTTONUP : WM_LBUTTONUP, pt);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+bool Ensure() {
+    if (wnd) return true;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{}; wc.lpfnWndProc = Proc; wc.hInstance = hi; wc.lpszClassName = L"ShellGradeBandeja"; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+    wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, hi, nullptr);
+    if (!wnd) return false;
+    DWORD round = 2 /*DWMWCP_ROUND*/; DwmSetWindowAttribute(wnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &round, sizeof(round));
+    apps::ours.push_back(wnd);
+    return true;
+}
+}  // namespace tgrid
+
+namespace tgrid {
+void Open(int hit) {
+    if (!Ensure()) return;
+    idx.clear(); px.clear();
+    scale = ui::Scale(Cur());
+    ipx = (UINT)std::lround(ICON * scale);
+    const bool dark = ui::Dark() && !liquid::Leopard();
+    for (int i = 0; i < (int)tray::icons.size(); i++) {
+        auto& t = tray::icons[i];
+        if (t.hidden || !t.icon || tray::IsPrivacy(t)) continue;
+        idx.push_back(i);
+        px.push_back(ResolveTrayPixels(t, ipx, dark, true));
+    }
+    if (idx.empty()) return;
+    RECT wr; GetWindowRect(Cur(), &wr);
+    const Hit& h = g_hits[hit];
+    int pw = (int)std::lround(Wd() * scale), ph = (int)std::lround(Ht() * scale), gap = (int)std::lround(4 * scale);
+    int px0 = wr.left + (int)std::lround((h.r.left + h.r.right) / 2 * scale) - pw / 2;
+    int py0 = (Cur() == g_bar && menubar::Embaixo()) ? wr.top - gap - ph : wr.bottom + gap;
+    HMONITOR hm = MonitorFromWindow(Cur(), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(hm, &mi);
+    px0 = std::clamp(px0, (int)mi.rcMonitor.left + gap, (int)mi.rcMonitor.right - pw - gap);
+    py0 = std::clamp(py0, (int)mi.rcMonitor.top, (int)mi.rcMonitor.bottom - ph);
+    const arke::Look& k = ui::K();
+    D2D1_COLOR_F o = k.overlay, l = k.lineStrong;
+    COLORREF edge = RGB((int)std::lround((o.r + (l.r - o.r) * l.a) * 255), (int)std::lround((o.g + (l.g - o.g) * l.a) * 255), (int)std::lround((o.b + (l.b - o.b) * l.a) * 255));
+    DwmSetWindowAttribute(wnd, 34 /*DWMWA_BORDER_COLOR*/, &edge, sizeof(edge));
+    BOOL dk = k.dark; DwmSetWindowAttribute(wnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dk, sizeof(dk));
+    hot = down = -1;
+    barHit = hit; barOf = Cur();
+    g_open = hit; g_openBar = Cur();
+    Render();
+    SetWindowPos(wnd, HWND_TOPMOST, px0, py0, pw, ph, SWP_SHOWWINDOW);
+    Paint();
+    SetForegroundWindow(wnd);
+    SetFocus(wnd);
+    SetTimer(wnd, 1, 150, nullptr);  // the grid closes when something else takes the front (if it never got it, too)
+}
+}  // namespace tgrid
+
+// Shift + right click on a tile: show in the menu bar, the icon style (what the old list had in each submenu)
+void tgrid::Options(int i, POINT pt) {
+    auto& t = tray::icons[i];
+    std::wstring key = TrayFileKey(t);
+    std::wstring name = TrayKey(t);
+    if (name.empty()) name = Tr(L"(sem nome)");
+    bool hasBuiltin = !BuiltinTraySvgPath(t).empty();
+    bool hasCustom = !CustomTrayIconPath(key).empty();
+    bool hasOverride = !GetTrayModeOverride(key).empty();
+    TrayVisual vis = EffectiveTrayVisual(t);
+    std::vector<ctxmenu::Item> items{ I(name, 0, true), Sep(),
+        I(Tr(L"Abrir"), 1), I(Tr(L"Menu do App"), 2), Sep(),
+        I(Tr(L"Mostrar na barra de menus"), 3, false, IsShown(t)), Sep() };
+    if (hasBuiltin) items.push_back(I(Tr(L"Usar Ícone Estilizado"), 4, false, vis.kind == TV_STYLIZED));
+    items.push_back(I(Tr(L"Alterar Ícone…"), 5));
+    items.push_back(I(Tr(L"Restaurar Ícone Padrão"), 6, !(hasCustom || hasOverride)));
+    ShowWindow(g_owner, SW_SHOWNA);
+    SetForegroundWindow(g_owner);
+    int id = ctxmenu::ShowItems(g_owner, pt, items);
+    ShowWindow(g_owner, SW_HIDE);
+    if (i >= (int)tray::icons.size()) return;
+    auto& u = tray::icons[i];
+    switch (id) {
+    case 1: tray::Click(i, WM_LBUTTONUP, pt); break;
+    case 2: tray::Click(i, WM_RBUTTONUP, pt); break;
+    case 3: SetShown(u, !IsShown(u)); break;
+    case 4:
+        if (EffectiveTrayVisual(u).kind == TV_STYLIZED) SetTrayModeOverride(key, L"original");
+        else { DeleteCustomTrayFiles(key); SetTrayModeOverride(key, L"minimal"); }
+        menubar::IconsChanged();
+        break;
+    case 5: ChooseTrayIcon(name, key); break;
+    case 6: DeleteCustomTrayFiles(key); SetTrayModeOverride(key, L""); menubar::IconsChanged(); break;
+    }
+}
+
 void Click(D2D1_POINT_2F p, bool right) {
     int hit = -1;
     for (int i = 0; i < (int)g_hits.size(); i++)
@@ -2298,66 +2536,9 @@ void Click(D2D1_POINT_2F p, bool right) {
     case K_CC:
         if (!right) { central::Toggle(); break; }
         [[fallthrough]];  // botão direito: a lista dos ícones guardados (a setinha fica desligada, como no Mac)
-    case K_MORE: {  // lista dos ícones guardados: abrir, menu do app, mostrar na barra e personalizar ícone
-        std::vector<ctxmenu::Item> items;
-        const bool menuDark = ui::Dark() && !liquid::Leopard();
-        for (int i = 0; i < (int)tray::icons.size(); i++) {
-            auto& t = tray::icons[i];
-            if (t.hidden || !t.icon || tray::IsPrivacy(t)) continue;
-            std::wstring name = TrayKey(t);
-            if (name.empty()) name = Tr(L"(sem nome)");
-            ctxmenu::Item it = I(name, 0);
-            it.img = 32;
-            it.imgPx = ResolveTrayPixels(t, it.img, menuDark, true);
-            std::wstring key = TrayFileKey(t);
-            bool hasBuiltin = !BuiltinTraySvgPath(t).empty();
-            bool hasCustom = !CustomTrayIconPath(key).empty();
-            bool hasOverride = !GetTrayModeOverride(key).empty();
-            TrayVisual vis = EffectiveTrayVisual(t);
-            it.sub = {
-                I(Tr(L"Abrir"), 1000 + i * 8),
-                I(Tr(L"Menu do App"), 1001 + i * 8),
-                Sep(),
-                I(Tr(L"Mostrar na barra de menus"), 1002 + i * 8, false, IsShown(t)),
-                Sep(),
-            };
-            if (hasBuiltin)
-                it.sub.push_back(I(Tr(L"Usar Ícone Estilizado"), 1003 + i * 8, false, vis.kind == TV_STYLIZED));
-            it.sub.push_back(I(Tr(L"Alterar Ícone…"), 1004 + i * 8));
-            it.sub.push_back(I(Tr(L"Restaurar Ícone Padrão"), 1005 + i * 8, !(hasCustom || hasOverride)));
-            items.push_back(it);
-        }
-        ShowAt(hit, items, [&](int id) {
-            if (id < 1000) return;
-            int i = (id - 1000) / 8, op = (id - 1000) % 8;
-            if (i < 0 || i >= (int)tray::icons.size()) return;
-            auto& t = tray::icons[i];
-            std::wstring key = TrayFileKey(t);
-            std::wstring name = TrayKey(t);
-            if (name.empty()) name = Tr(L"(sem nome)");
-            if (op == 2) { SetShown(t, !IsShown(t)); return; }
-            if (op == 3) {
-                TrayVisual vis = EffectiveTrayVisual(t);
-                if (vis.kind == TV_STYLIZED) {
-                    SetTrayModeOverride(key, L"original");
-                } else {
-                    DeleteCustomTrayFiles(key);
-                    SetTrayModeOverride(key, L"minimal");
-                }
-                menubar::IconsChanged();
-                return;
-            }
-            if (op == 4) { ChooseTrayIcon(name, key); return; }
-            if (op == 5) {
-                DeleteCustomTrayFiles(key);
-                SetTrayModeOverride(key, L"");
-                menubar::IconsChanged();
-                return;
-            }
-            tray::Click(i, op == 1 ? WM_RBUTTONUP : WM_LBUTTONUP, spt);
-        });
+    case K_MORE:  // the hidden tray icons as a grid of small tiles (tgrid)
+        tgrid::Open(hit);
         break;
-    }
     case K_SPOT: spotlight::Toggle(); break;
     case K_SIRI: siri::Abrir(); break;
     case K_STATS: shell::OpenMonitor(); break;  // issue #44: o uso do sistema abre o Monitor de Atividade

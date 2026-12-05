@@ -128,7 +128,7 @@ Group Plain(Row r) { Group g; g.box = false; g.rows.push_back(r); return g; }
 
 // cabeçalho grande no topo de páginas como Wi-Fi e Bluetooth (ícone + título + descrição)
 Row Hero(wchar_t glyph, UINT32 color, const std::wstring& title, const std::wstring& text) {
-    Row r; r.kind = Kind::Custom; r.height = 112;
+    Row r; r.kind = Kind::Custom; r.height = 128;  // two lines of text under the title (Ukrainian ones wrap)
     r.draw = [=](Ctx& c, D2D1_RECT_F rr) {
         float cx = (rr.left + rr.right) / 2;
         Tile(c, D2D1::RectF(cx - 24, rr.top + 14, cx + 24, rr.top + 62), glyph, color, SymbolFor(title));
@@ -680,7 +680,7 @@ Page Geral() {
         p.groups.push_back(G({ hero }));
     }
     p.groups.push_back(G({ Link(L"Sobre", [] { Push(L"Sobre", Sobre); }, 0xE7F4, C_GRAY),
-                           Link(L"Atualização de Software", [] { Push(L"Atualização de Software", Atualizacao); }, 0xE895, C_GRAY) }));
+                           /* Software Update: removed in this fork (no releases here; upstream's would overwrite it) */ }));
     p.groups.push_back(G({ Link(L"Armazenamento", [] { Push(L"Armazenamento", Armazenamento); }, 0xEDA2, C_GRAY) }));
     p.groups.push_back(G({ Uri(L"Compartilhamento por Proximidade", L"ms-settings:crossdevice", 0xE72D, C_BLUE),
                            Link(L"Itens de Início", [] { Push(L"Itens de Início", Inicio); }, 0xE8FD, C_GRAY) }));
@@ -1045,6 +1045,8 @@ static void UsarAurora() {
 
 Page AparenciaGolden() {
     Page p;
+    // Arke design (wacos_ui): no glass, no macOS icon packs, accent and theme from Arke: those rows are gone
+    const bool ak = Setting(L"wacos_ui", L"1") != L"0";
     // ---- Aparência: Claro, Escuro, Automático
     Row modes; modes.kind = Kind::Custom; modes.height = 85.5f;
     auto modeIdx = [] { return Setting(L"aparencia_auto", L"0") == L"1" ? 2 : sys::Theme() == 0 ? 0 : 1; };
@@ -1185,7 +1187,8 @@ Page AparenciaGolden() {
     Row gg = Slider(L"", 0, 1, [] { return (float)_wtof(Setting(L"vidro_tinta", L"0.5").c_str()); },
                     [](float v) { wchar_t b[16]; swprintf_s(b, L"%.2f", v); SetSetting(L"vidro_tinta", b); Redraw(); }, L"", L"");
     gg.height = 36; gg.noLine = true; gg.gg = true; gg.enabled = !reduce;
-    if (goldenOn) p.groups.push_back(G({ modes, prev, gg }));
+    if (ak) p.groups.push_back(G({ modes, Note(L"A cor de destaque e o tema vêm do Arke (Configurações do Arke › Aparência).") }));
+    else if (goldenOn) p.groups.push_back(G({ modes, prev, gg }));
     else if (liquidOn) { Row ge = GlassEstiloRow(false); ge.noLine = true; p.groups.push_back(G({ modes, prev, ge })); }
     else p.groups.push_back(G({ modes }));
 
@@ -1246,7 +1249,7 @@ Page AparenciaGolden() {
                    [] { return std::clamp(_wtoi(Setting(L"realce_texto", L"0").c_str()), 0, 8); }, [](int i) { GGAplicaRealce(i); Rebuild(); });
     hl.gg = true; hl.height = 37.5f;
     hl.dot = [](int i) { return i <= 0 ? D2D1::ColorF(0, 0, 0, -1) : GGRgb(GG_REALCE[std::clamp(i, 0, 8)]); };
-    p.groups.push_back(G({ color, hl }, L"Tema"));
+    if (!ak) p.groups.push_back(G({ color, hl }, L"Tema"));
 
     // ---- Estilo de ícones e widgets (o símbolo do Tempo em cada estilo) e cor das pastas
     static const wchar_t* ESTILOS[] = { L"padrao", L"escuro", L"transparente", L"tingido" };
@@ -1329,7 +1332,7 @@ Page AparenciaGolden() {
                        [](int i) { SetSetting(L"cor_pastas", std::to_wstring(i - 1)); Rebuild(); });
     folder.gg = true; folder.height = 40;
     folder.dot = [](int i) { return i <= 0 ? Accent() : GGRgb(GG_PASTAS[std::clamp(i - 1, 0, 8)]); };
-    p.groups.push_back(G({ icons, folder }));
+    if (!ak) p.groups.push_back(G({ icons, folder }));
 
     // ---- Janelas (barras de rolagem), Transparência e Efeitos e o tema do WacOS
     p.groups.push_back(G({ Popup(L"Mostrar barras de rolagem", { L"Ao rolar", L"Sempre" },
@@ -1339,6 +1342,7 @@ Page AparenciaGolden() {
                                      RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Accessibility", L"DynamicScrollbars", REG_DWORD, &v, sizeof(v));
                                      SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Accessibility", SMTO_ABORTIFHUNG, 200, nullptr);
                                  }) }, L"Janelas"));
+    if (ak) return p;  // Arke: no Liquid Glass / Leopard styles and no glass settings
     p.groups.push_back(G({ Link(L"Transparência e Efeitos", [] { Push(L"Transparência e Efeitos", TransparenciaEfeitos); }, 0xE790, C_BLUE) }));
     Row tema = TemaRow();
     tema.label = L"Estilo do WacOS";
@@ -2743,58 +2747,15 @@ Page Experimental() {
     Row propria = Toggle(L"Botões do Mac nos apps com barra própria", [] { return Setting(L"barra_mac_propria", L"0") == L"1"; },
                          [](bool v) { SetSetting(L"barra_mac_propria", v ? L"1" : L"0"); },
                          L"Edge, Chrome, Figma, Discord, VS Code e outros apps que desenham a própria barra ganham os botões do Mac no lugar dos do Windows. Vale para as janelas abertas depois de mudar.");
-    p.groups.push_back(G({ tit, propria }, L"Janelas"));
+    p.groups.push_back(G({ tit }, L"Janelas"));  // Arke: apps with their own bar keep their Windows buttons
     Row shellWin = Toggle(L"Abrir no lugar da área de trabalho do Windows", [] { return ShellDoWindows(); }, [](bool on) { SetShellDoWindows(on); Rebuild(); },
                           L"O WacOS abre já no login, sem a área de trabalho do Windows piscar antes. Vale no próximo login.");
     // Issue #159: esconde o nome do Windows no Sobre deste Mac (Ajustes e a janela "Sobre Este Mac")
     Row semWin = Toggle(L"Ocultar menções ao Windows", [] { return Setting(L"ocultar_windows", L"0") == L"1"; },
                         [](bool v) { SetSetting(L"ocultar_windows", v ? L"1" : L"0"); Rebuild(); },
                         L"Tira a versão e a compilação do Windows do Sobre. Reabra a janela \"Sobre Este Mac\" para ver a mudança.");
-    p.groups.push_back(G({ shellWin, semWin }, L"Sistema"));
-    // BETA-TEST (27/11/2026): trocar para a edição em Rust pelo WacOSTroca (feito na edição Rust: --para-rust troca a
-    // tarefa do login, reaponta o Abrir/Salvar e abre o Shell em Rust; sem ele subir bem em 90 s, ou com duas quedas em
-    // 10 min, volta sozinho). Aqui o estado é sempre "desligado": com o beta ligado, quem roda é o Ajustes do Rust.
-    {
-        Row beta = Toggle(L"Usar a edição em Rust", [] { return false; }, [](bool on) {
-            if (!on) return;
-            int r = MessageBoxW(GetActiveWindow(),
-                Tr(L"O WacOS vai fechar e a versão nova, em Rust, abre no lugar dele, com os mesmos ajustes. Ela também passa a abrir no login. Para voltar, desligue esta opção nos Ajustes dela."),
-                Tr(L"Trocar para o WacOS em Rust?"), MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
-            if (r != IDOK) { Rebuild(); return; }
-            wchar_t loc[MAX_PATH] = {};
-            GetEnvironmentVariableW(L"LOCALAPPDATA", loc, MAX_PATH);
-            std::wstring rust = std::wstring(loc) + L"\\Programs\\WacOS-Rust\\bin\\WacOSTroca.exe";
-            std::wstring cmd = GetFileAttributesW(rust.c_str()) != INVALID_FILE_ATTRIBUTES
-                ? L"\"" + rust + L"\" --para-rust"
-                : L"\"" + BinDir() + L"\\WacOSTroca.exe\" --instalar --para-rust";  // ainda não instalada: baixa da release
-            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
-                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);  // solto: o Ajustes pode fechar
-            }
-            Rebuild();
-        }, L"Versão nova do WacOS, reescrita em Rust: mais leve e em teste. Se ela não abrir direito, ou fechar sozinha duas vezes em 10 minutos, o WacOS de sempre volta sozinho.");
-        std::vector<Row> linhas{ beta };
-        // por que voltou sozinho da última vez (WacOSTroca grava ultima_volta= no %APPDATA%\Shell\beta.txt)
-        PWSTR ad = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &ad))) {
-            std::wstring f = std::wstring(ad) + L"\\Shell\\beta.txt";
-            CoTaskMemFree(ad);
-            FILE* fp = nullptr;
-            if (!_wfopen_s(&fp, f.c_str(), L"r, ccs=UTF-8") && fp) {
-                wchar_t line[512];
-                while (fgetws(line, 512, fp)) {
-                    std::wstring s = line;
-                    while (!s.empty() && iswspace(s.back())) s.pop_back();
-                    if (s.rfind(L"ultima_volta=", 0) != 0) continue;
-                    std::wstring m = s.substr(13);
-                    if (!m.empty() && m != L"pedido do usuário")
-                        linhas.push_back(Note(std::wstring(Tr(L"Da última vez, o WacOS voltou sozinho para a versão de sempre:")) + L" " + Tr(m.c_str()) + L"."));
-                }
-                fclose(fp);
-            }
-        }
-        p.groups.push_back(G(linhas, L"BETA-TEST"));
-    }
+    p.groups.push_back(G({ shellWin }, L"Sistema"));
+    // (the BETA-TEST switch to upstream's Rust edition is gone: this fork stays on C++)
     return p;
 }
 

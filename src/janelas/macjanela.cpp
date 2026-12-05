@@ -533,7 +533,7 @@ const float CAP_W = 46;
 // centre x (pt) of button k (0 close, 1 minimise, 2 zoom) in a bar W pt wide
 float LightX(Info* in, int k, float W) {
     float lx0, lp, lr; LightsLayout(in, lx0, lp, lr);
-    if (WacCaps(in)) { int pos = k == 0 ? 0 : k == 2 ? 1 : 2; return W - CAP_W / 2 - pos * CAP_W; }
+    if (WacCaps(in)) { auto r = semaforo::CapRect(k, W, 32); return (r.left + r.right) / 2; }
     if (!Right(in)) return lx0 + k * lp;
     int pos = k == 0 ? 0 : k == 2 ? 1 : 2;
     return W - lx0 - pos * lp;
@@ -862,38 +862,29 @@ void Paint(Info* in) {
         LightsLayout(in, lx0, lpitch, lr);
         const bool caps = WacCaps(in);
         if (caps && !in->custom) {
-            float R = IsZoomed(in->owner) ? 0.f : CornerRadius(in->owner) / sc;
+            // Arke's window buttons (semaforo.h): squares inset in the bar, hover on the ink wash, close in Arke's danger
+            // color. The strip under them is filled at alpha 1/255: a layered window lets the mouse fall through fully
+            // transparent pixels, so only the glyph's own pixels used to catch the pointer (the hover came late and only
+            // over the lines, e.g. in qBittorrent).
+            const float Hb = std::min(H, 40.f);  // unified bar (52): a 40 row at the top
+            const bool dlg = !can[1] && !can[2];
+            const arke::Look K = arke::Build(in->dark, false, false, 0);
+            ID2D1StrokeStyle* st = nullptr;
+            g_d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0, &st);
+            b->SetColor(D2D1::ColorF(0, 0, 0, 1.f / 255));
+            rt->FillRectangle(D2D1::RectF(semaforo::CapRect(dlg ? 0 : 1, W, Hb).left - 2, 0, W, Hb), b);
             for (int k = 0; k < 3; k++) {
-                if (k > 0 && !can[1] && !can[2]) continue;  // dialog: only close
-                float cx = LightX(in, k, W);
-                D2D1_RECT_F br = D2D1::RectF(cx - CAP_W / 2, 0, cx + CAP_W / 2, std::min(H, 40.f));  // unified bar (52): a 40 row at the top
+                if (k > 0 && dlg) continue;  // dialog: only close
+                D2D1_RECT_F br = semaforo::CapRect(k, W, Hb);
                 bool hot = in->hotBtn == k && can[k], down = hot && in->press == k;
                 if (hot) {
-                    b->SetColor(k == 0 ? D2D1::ColorF(0.769f, 0.169f, 0.110f, down ? 0.85f : 1.f)
-                                       : in->dark ? D2D1::ColorF(1, 1, 1, down ? 0.06f : 0.09f) : D2D1::ColorF(0, 0, 0, down ? 0.05f : 0.07f));
-                    if (k == 0 && R > 0) {  // close at the window corner: follow the rounded edge
-                        ID2D1PathGeometry* g = nullptr;
-                        if (SUCCEEDED(g_d2d->CreatePathGeometry(&g))) {
-                            ID2D1GeometrySink* sk = nullptr;
-                            if (SUCCEEDED(g->Open(&sk))) {
-                                sk->BeginFigure({ br.left, br.bottom }, D2D1_FIGURE_BEGIN_FILLED);
-                                sk->AddLine({ br.left, br.top }); sk->AddLine({ br.right - R, br.top });
-                                sk->AddArc(D2D1::ArcSegment({ br.right, br.top + R }, { R, R }, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
-                                sk->AddLine({ br.right, br.bottom });
-                                sk->EndFigure(D2D1_FIGURE_END_CLOSED);
-                                sk->Close(); sk->Release();
-                                rt->FillGeometry(g, b);
-                            }
-                            g->Release();
-                        }
-                    } else rt->FillRectangle(br, b);
+                    b->SetColor(k == 0 ? (down ? arke::Alpha(K.danger, 0.85f) : K.danger) : down ? arke::Alpha(K.ink, 0.12f) : K.washStrong);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(br, 8, 8), b);
                 }
-                if (!g_tfCap) continue;
-                float a = !can[k] ? 0.25f : in->active || in->hoverLights ? 0.9f : 0.45f;
-                b->SetColor(hot && k == 0 ? D2D1::ColorF(1, 1, 1, 1) : in->dark ? D2D1::ColorF(1, 1, 1, a) : D2D1::ColorF(0, 0, 0, a * 0.95f));
-                const wchar_t* gl = k == 0 ? L"\xE8BB" : k == 1 ? L"\xE921" : IsZoomed(in->owner) || in->zoomed ? L"\xE923" : L"\xE922";
-                rt->DrawTextW(gl, 1, g_tfCap, br, b);
+                b->SetColor(hot && k == 0 ? K.onSignal : !can[k] ? K.disabled : in->active || in->hoverLights ? K.muted : K.subtle);
+                semaforo::CapGlyph(rt, b, st, k, IsZoomed(in->owner) || in->zoomed, { std::floor((br.left + br.right) / 2) + 0.5f, std::floor((br.top + br.bottom) / 2) + 0.5f });
             }
+            if (st) st->Release();
         }
         for (int k = 0; k < 3 && !caps; k++) {
             D2D1_POINT_2F c{ LightX(in, k, W), LightsY(in, H) };
@@ -1006,11 +997,12 @@ int HitLight(Info* in, POINT clientPt) {
     RECT r = BarRect(in);
     float H = (r.bottom - r.top) / sc;
     float x = clientPt.x / sc, y = clientPt.y / sc, W = (r.right - r.left) / sc;
-    if (WacCaps(in)) {
-        if (in->custom || y < 0 || y > std::min(H, 40.f)) return -1;
+    if (WacCaps(in)) {  // the full height of the row, the gaps, and close out to the edge (semaforo::HitCap)
+        float Hb = std::min(H, 40.f);
+        if (in->custom || y < 0 || y > Hb) return -1;
         bool dlg = !(in->style & WS_MINIMIZEBOX) && !(in->style & WS_MAXIMIZEBOX);
-        for (int k = 0; k < (dlg ? 1 : 3); k++) if (std::fabs(x - LightX(in, k, W)) <= CAP_W / 2) return k;
-        return -1;
+        int k = semaforo::HitCap(x, y, W, Hb);
+        return dlg && k > 0 ? -1 : k;
     }
     for (int k = 0; k < 3; k++) if (std::fabs(x - LightX(in, k, W)) <= 9 && std::fabs(y - LightsY(in, H)) <= 8) return k;  // mesmas posições do desenho
     return -1;
@@ -1184,7 +1176,7 @@ bool TemaTahoe(bool force) {
     }
     return g_tahoe;
 }
-int CornerRadius(HWND h) { return (int)std::lround((TemaWac() && !leopard::On() ? 14 : TemaTahoe() ? 16 : 12)  /* Golden Gate: também 16 pt (medido) */ * Scale(h)); }
+int CornerRadius(HWND h) { return (int)std::lround((TemaWac() && !leopard::On() ? 8 : TemaTahoe() ? 16 : 12)  /* Arke: the Windows 11 corner, 8 */  /* Golden Gate: também 16 pt (medido) */ * Scale(h)); }
 
 // Moldura e prévia: transparentes para cliques. A moldura confere sozinha (timer) se a janela dela
 // ainda existe, está visível e ainda a reconhece como moldura: senão some (sobrava um contorno
@@ -1786,7 +1778,7 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return HTTRANSPARENT;
         }
         float zone = (UnifiedBar(in->owner) > 40 ? 84 : 72) + WinAppInset(in);
-        if (WacCaps(in)) zone = 3 * CAP_W;
+        if (WacCaps(in)) zone = semaforo::CapsWidth(std::min((r.bottom - r.top) / sc, 40.f)) + 2;
         if (Right(in) ? p.x / sc > (r.right - r.left) / sc - zone : p.x / sc < zone) return HTCLIENT;
         return HTTRANSPARENT;
     }

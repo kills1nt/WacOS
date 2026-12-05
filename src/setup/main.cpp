@@ -276,7 +276,7 @@ static bool TaskLogon(const wchar_t* name, const wstring& exe, const wchar_t* de
 struct AppInfo { const wchar_t* exe; const wchar_t* name; bool on; };
 static std::vector<AppInfo> g_apps = {
     { L"WacOSSettings", L"System Settings", true }, { L"WacOSActivityMonitor", L"Activity Monitor", true },
-    { L"WacOSTerminal", L"Terminal", true }, { L"WacOSCalculator", L"Calculator", true }, { L"WacOSNotes", L"Notes", true },
+    { L"WacOSCalculator", L"Calculator", true }, { L"WacOSNotes", L"Notes", true },
     { L"WacOSScreenshot", L"Screenshot", true }, { L"WacOSPreview", L"Preview", true }, { L"WacOSReminders", L"Reminders", true },
     { L"WacOSCalendar", L"Calendar", true }, { L"WacOSTextEdit", L"TextEdit", true }, { L"WacOSClock", L"Clock", true },
     { L"WacOSWeather", L"Weather", true }, { L"WacOSContacts", L"Contacts", true }, { L"WacOSPhotos", L"Photos", true },

@@ -8,7 +8,7 @@ $src  = Join-Path $root 'bin'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\WacOS'
 if (-not (Test-Path "$dest\bin\WacOSShell.exe")) { throw "WacOS is not installed in $dest (install the release package first)" }
 
-$progs = 'WacOSShell.exe', 'WacOSSettings.exe', 'WacOSActivityMonitor.exe', 'WacOSTerminal.exe',
+$progs = 'WacOSShell.exe', 'WacOSSettings.exe', 'WacOSActivityMonitor.exe',
          'WacOSCalculator.exe', 'WacOSNotes.exe', 'WacOSScreenshot.exe', 'WacOSPreview.exe', 'WacOSReminders.exe',
          'WacOSCalendar.exe', 'WacOSTextEdit.exe', 'WacOSClock.exe', 'WacOSWeather.exe', 'WacOSContacts.exe',
          'WacOSPhotos.exe', 'WacOSTimeMachine.exe', 'WacOSMusic.exe', 'WacOSQuickTime.exe', 'WacOSForceQuit.exe',
@@ -34,6 +34,8 @@ foreach ($p in $progs) {
     if (-not (Test-Path $f)) { continue }
     try { Copy-Item $f "$dest\bin\$p" -Force; $copied++ } catch { $failed += $p }
 }
+# programs this fork retired (Finder -> Arke, Terminal -> Windows PowerShell): gone from the install too
+foreach ($old in 'WacOSFinder.exe', 'WacOSTerminal.exe') { Remove-Item "$dest\bin\$old" -Force -ErrorAction SilentlyContinue }
 # loose files of icones\ that the Shell reads (the menu bar's Hermes logo)
 Copy-Item (Join-Path $PSScriptRoot '..\icones\hermes-logo.png') "$dest\icones\hermes-logo.png" -Force -ErrorAction SilentlyContinue
 foreach ($s in $scripts) { Copy-Item (Join-Path $PSScriptRoot $s) "$dest\tools\$s" -Force -ErrorAction SilentlyContinue }

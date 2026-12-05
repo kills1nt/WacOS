@@ -7,7 +7,6 @@ rem   build.cmd menu      so a bancada do menu (MenuTeste.exe)
 rem   build.cmd shell     so o shell (WacOSShell.exe: barra de menus + Dock)
 rem   build.cmd ajustes   so o Ajustes do Sistema (WacOSSettings.exe)
 rem   build.cmd monitor   so o Monitor de Atividade (WacOSActivityMonitor.exe)
-rem   build.cmd terminal  so o Terminal (WacOSTerminal.exe: PowerShell e Prompt de Comando)
 rem   build.cmd calculadora  so a Calculadora (WacOSCalculator.exe)
 rem   build.cmd notas     so o Notas (WacOSNotes.exe)
 rem   build.cmd captura   so a Captura de Tela (WacOSScreenshot.exe: Win+Shift+3/4/5)
@@ -32,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\versao.ps1 >nul 2>nul
 rem icones e descricoes (VERSIONINFO) de cada programa
 set "RES=bin\obj\res"
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\recursos.ps1 -Out %RES% >nul || exit /b 1
-for %%n in (WacOSShell WacOSSettings WacOSActivityMonitor WacOSTerminal WacOSCalculator WacOSNotes WacOSScreenshot WacOSPreview WacOSReminders WacOSCalendar WacOSTextEdit WacOSClock WacOSWeather WacOSContacts WacOSPhotos WacOSTimeMachine WacOSMusic WacOSQuickTime WacOSForceQuit WacOSTitleBars WacOSSetup WacOSWindow WacOSWindow32 WacOSGancho WacOSGancho32) do (
+for %%n in (WacOSShell WacOSSettings WacOSActivityMonitor WacOSCalculator WacOSNotes WacOSScreenshot WacOSPreview WacOSReminders WacOSCalendar WacOSTextEdit WacOSClock WacOSWeather WacOSContacts WacOSPhotos WacOSTimeMachine WacOSMusic WacOSQuickTime WacOSForceQuit WacOSTitleBars WacOSSetup WacOSWindow WacOSWindow32 WacOSGancho WacOSGancho32) do (
   rc /nologo /fo %RES%\%%n.res %RES%\%%n.rc >nul || exit /b 1
 )
 
@@ -81,7 +80,6 @@ cl %CFLAGS% /c src\menu\context_menu.cpp || exit /b 1
 if /i "%1"=="shell" goto shell
 if /i "%1"=="ajustes" goto ajustes
 if /i "%1"=="monitor" goto monitor
-if /i "%1"=="terminal" goto terminal
 if /i "%1"=="calculadora" goto calculadora
 if /i "%1"=="notas" goto notas
 if /i "%1"=="captura" goto captura
@@ -104,10 +102,6 @@ if /i "%1"=="ajustes" exit /b 0
 :monitor
 cl %CFLAGS% src\monitor\main.cpp src\finder\gfx.cpp src\finder\shadow.cpp src\finder\tahoe.cpp bin\obj\context_menu.obj %RES%\WacOSActivityMonitor.res /Fe:bin\WacOSActivityMonitor.exe %LFLAGS% windowscodecs.lib d3d11.lib dxgi.lib dcomp.lib || exit /b 1
 if /i "%1"=="monitor" exit /b 0
-
-:terminal
-cl %CFLAGS% src\terminal\main.cpp bin\obj\context_menu.obj %RES%\WacOSTerminal.res /Fe:bin\WacOSTerminal.exe %LFLAGS% windowscodecs.lib || exit /b 1
-if /i "%1"=="terminal" exit /b 0
 
 :calculadora
 cl %CFLAGS% src\calculadora\main.cpp bin\obj\context_menu.obj %RES%\WacOSCalculator.res /Fe:bin\WacOSCalculator.exe %LFLAGS% windowscodecs.lib || exit /b 1

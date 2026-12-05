@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include "arke.h"
 
 namespace semaforo {
 
@@ -284,43 +285,64 @@ inline const D2D1_COLOR_F* Pick(const D2D1_COLOR_F* normal, Kind k) {
 
 inline D2D1_COLOR_F Close() { static const D2D1_COLOR_F c[3] = { { 1.0f, 0.373f, 0.341f, 1 } }; return Pick(c, FILL)[0]; }
 
-// ---- WacOS design: Windows caption buttons for the apps that draw their own title bar (Notas, Calculadora...).
-// k: 0 close, 1 minimise, 2 zoom (the same numbering as the traffic lights); close sits at the right edge.
-const float CAP_W = 46;
-// count 2 = no zoom button (minimise sits next to close)
-inline D2D1_RECT_F CapRect(int k, float W, float H, int count = 3) { int pos = k == 0 ? 0 : k == 2 ? 1 : count == 2 ? 1 : 2; float r = W - pos * CAP_W; return { r - CAP_W, 0, r, H }; }
+// ---- Arke design: the window buttons Arke draws in its own title bar (crates/app/src/explorer/view/buttons.rs):
+// 32 x 32 squares (smaller in short bars), corner 8, 2 apart, as far from the right edge as from the top; the glyph in
+// the muted ink, hover on the ink wash, close turns Arke's danger color with the dark glyph. Each button is hit across
+// the whole bar height (and close out to the edge), so a flick into the corner still lands.
+// k: 0 close, 1 minimise, 2 zoom (the same numbering as the traffic lights); count 2 = no zoom button.
+const float CAP_W = 46;  // what callers reserve for one button (3 * CAP_W leaves room for the three)
+inline float CapS(float H) { return (std::min)(32.f, (std::max)(24.f, H - 8.f)); }
+inline float CapPad(float H) { return (std::min)(8.f, (std::max)(4.f, (H - CapS(H)) / 2)); }
+inline D2D1_RECT_F CapRect(int k, float W, float H, int count = 3) {
+    int pos = k == 0 ? 0 : k == 2 ? 1 : count == 2 ? 1 : 2;
+    float s = CapS(H), r = W - CapPad(H) - pos * (s + 2), top = std::floor((H - s) / 2);
+    return { r - s, top, r, top + s };
+}
+// the width the buttons take at the right of a bar H tall
+inline float CapsWidth(float H, int count = 3) { return CapPad(H) + count * CapS(H) + (count - 1) * 2; }
 inline int HitCap(float x, float y, float W, float H, int count = 3) {
     if (y < 0 || y >= H) return -1;
-    for (int k = 0; k < count; k++) { auto r = CapRect(k, W, H, count); if (x >= r.left && x < r.right) return k; }
+    for (int k = 0; k < count; k++) {
+        auto r = CapRect(k, W, H, count);
+        if (x >= r.left - 1 && x < (k == 0 ? W : r.right + 1)) return k;
+    }
     return -1;
 }
-// hot: button under the pointer (-1 none); R: window corner radius (close follows it; 0 when maximised)
+// one glyph (16 pt box, Arke's win-*.svg) centred on c
+inline void CapGlyph(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, ID2D1StrokeStyle* st, int k, bool zoomed, D2D1_POINT_2F c) {
+    const float w = 1.3f;
+    if (k == 0) {
+        rt->DrawLine({ c.x - 3.5f, c.y - 3.5f }, { c.x + 3.5f, c.y + 3.5f }, br, w, st);
+        rt->DrawLine({ c.x - 3.5f, c.y + 3.5f }, { c.x + 3.5f, c.y - 3.5f }, br, w, st);
+    } else if (k == 1) rt->DrawLine({ c.x - 4, c.y }, { c.x + 4, c.y }, br, w, st);
+    else if (zoomed) {  // restore: a square with the corner of another behind it
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 4.5f, c.y - 2.5f, c.x + 2.5f, c.y + 4.5f), 1.8f, 1.8f), br, w);
+        rt->DrawLine({ c.x - 2, c.y - 4.5f }, { c.x + 2.5f, c.y - 4.5f }, br, w, st);
+        rt->DrawLine({ c.x + 4.5f, c.y - 2.5f }, { c.x + 4.5f, c.y + 2 }, br, w, st);
+        rt->DrawLine({ c.x + 2.5f, c.y - 4.5f }, { c.x + 4.5f, c.y - 2.5f }, br, w, st);
+    } else rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - 4, c.y - 4, c.x + 4, c.y + 4), 2, 2), br, w);
+}
+// hot: button under the pointer (-1 none); pressed: the hot one is held down; R (window corner) is not used any more
 inline void DrawCaps(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, float W, float H, int hot, bool dark, bool active,
-                     bool zoomed, float R, int count = 3) {
+                     bool zoomed, float R, int count = 3, bool pressed = false) {
+    (void)R;
+    const arke::Look K = arke::Build(dark, false, false, 0);  // no file read: this runs inside other apps too
     ID2D1Factory* f = nullptr; rt->GetFactory(&f);
+    ID2D1StrokeStyle* st = nullptr;
+    if (f) f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0, &st);
+    D2D1_COLOR_F keep = br->GetColor();
     for (int k = 0; k < count; k++) {
         D2D1_RECT_F r = CapRect(k, W, H, count);
-        if (hot == k) {
-            br->SetColor(k == 0 ? D2D1::ColorF(0.769f, 0.169f, 0.110f, 1) : dark ? D2D1::ColorF(1, 1, 1, 0.09f) : D2D1::ColorF(0, 0, 0, 0.07f));
-            if (k == 0 && R > 0) {
-                rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - R, r.top, r.right, r.bottom + R), R, R), br);
-                rt->PopAxisAlignedClip();
-            } else rt->FillRectangle(r, br);
+        bool h = hot == k;
+        if (h) {
+            br->SetColor(k == 0 ? (pressed ? arke::Alpha(K.danger, 0.85f) : K.danger) : pressed ? arke::Alpha(K.ink, 0.12f) : K.washStrong);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), br);
         }
-        float a = active || hot >= 0 ? 0.9f : 0.45f;
-        br->SetColor(hot == k && k == 0 ? D2D1::ColorF(1, 1, 1, 1) : dark ? D2D1::ColorF(1, 1, 1, a) : D2D1::ColorF(0, 0, 0, a));
-        float cx = std::floor((r.left + r.right) / 2) + 0.5f, cy = std::floor((r.top + r.bottom) / 2) + 0.5f, s = 5;
-        if (k == 0) {
-            rt->DrawLine({ cx - s, cy - s }, { cx + s, cy + s }, br, 1);
-            rt->DrawLine({ cx - s, cy + s }, { cx + s, cy - s }, br, 1);
-        } else if (k == 1) rt->DrawLine({ cx - s, cy }, { cx + s, cy }, br, 1);
-        else if (zoomed) {  // restore: two overlapping squares
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - s, cy - s + 2, cx + s - 2, cy + s), 1.5f, 1.5f), br, 1);
-            rt->DrawLine({ cx - s + 2, cy - s }, { cx + s - 1, cy - s }, br, 1);
-            rt->DrawLine({ cx + s, cy - s + 1 }, { cx + s, cy + s - 2 }, br, 1);
-        } else rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - s, cy - s, cx + s, cy + s), 1.5f, 1.5f), br, 1);
+        br->SetColor(h && k == 0 ? K.onSignal : active || hot >= 0 ? K.muted : K.subtle);
+        CapGlyph(rt, br, st, k, zoomed, { std::floor((r.left + r.right) / 2) + 0.5f, std::floor((r.top + r.bottom) / 2) + 0.5f });
     }
+    br->SetColor(keep);
+    if (st) st->Release();
     if (f) f->Release();
 }
 

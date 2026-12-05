@@ -76,16 +76,37 @@ void Paint() {
         if (ell) ell->Release();
     }
     D2D1_COLOR_F fg = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.85f);
+    const bool ak = ui::ArkeUI();
+    if (ak) {  // Arke: one solid overlay panel (DWM rounds it and draws the hairline)
+        const arke::Look& k = ui::K();
+        fg = k.ink;
+        rt->Clear(k.overlay);
+    }
     for (int i = 0; i < (int)g_cards.size(); i++) {
         auto& c = g_cards[i];
         if (i == g_hot) {
-            g_br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f));
+            g_br->SetColor(ak ? ui::K().wash : dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f));
             rt->FillRoundedRectangle(D2D1::RoundedRect(c.box, 8, 8), g_br);
         }
-        float tx = c.box.left + 6 + (i == g_hot ? 20 : 0);
+        float tx = c.box.left + 6 + (i == g_hot && !ak ? 20 : 0);
         g_br->SetColor(fg);
-        D2D1_RECT_F tr{ tx, c.box.top + 2, c.box.right - 6, c.box.top + TITLE_H };
+        D2D1_RECT_F tr{ tx, c.box.top + 2, (ak ? c.close.left - 4 : c.box.right - 6), c.box.top + TITLE_H };
         rt->DrawText(c.title.c_str(), (UINT32)c.title.size(), g_tf, tr, g_br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (i == g_hot && ak) {  // Arke: a small square button at the right end of the title (its tab close), red on hover
+            const arke::Look& k = ui::K();
+            bool hc = i == g_hotClose;
+            D2D1_RECT_F cb = c.close;
+            g_br->SetColor(hc ? k.danger : k.washStrong);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(cb, 6, 6), g_br);
+            D2D1_POINT_2F cc{ (cb.left + cb.right) / 2, (cb.top + cb.bottom) / 2 };
+            float d = 3.6f;
+            g_br->SetColor(hc ? k.onSignal : k.muted);
+            ID2D1StrokeStyle* round = nullptr;
+            ui::d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND), nullptr, 0, &round);
+            rt->DrawLine({ cc.x - d, cc.y - d }, { cc.x + d, cc.y + d }, g_br, 1.3f, round);
+            rt->DrawLine({ cc.x - d, cc.y + d }, { cc.x + d, cc.y - d }, g_br, 1.3f, round);
+            if (round) round->Release();
+        } else
         if (i == g_hot) {  // × para fechar a janela
             D2D1_POINT_2F cc{ (c.close.left + c.close.right) / 2, (c.close.top + c.close.bottom) / 2 };
             g_br->SetColor(i == g_hotClose ? D2D1::ColorF(0.93f, 0.33f, 0.31f, 1) : (dark ? D2D1::ColorF(1, 1, 1, 0.25f) : D2D1::ColorF(0, 0, 0, 0.18f)));
@@ -164,7 +185,7 @@ bool Build() {
         if (x + tw + PAD > monW && !g_cards.empty()) { if (c.th) DwmUnregisterThumbnail(c.th); break; }
         c.box = { x - 4, PAD - 2, x + tw + 4, 0 };
         c.thumb = { x, PAD + TITLE_H, x + tw, PAD + TITLE_H + th };
-        c.close = { x - 2, PAD + 3, x + 16, PAD + 21 };
+        c.close = ui::ArkeUI() ? D2D1_RECT_F{ x + tw - 20, PAD + 1, x + tw, PAD + 21 } : D2D1_RECT_F{ x - 2, PAD + 3, x + 16, PAD + 21 };
         maxH = std::max(maxH, th);
         x += tw + GAP;
         g_cards.push_back(c);
@@ -184,7 +205,11 @@ bool Build() {
     else { px = g_icon.left - gap - pw; py = cy - ph / 2; }
     px = std::clamp(px, (int)mi.rcMonitor.left + 8, (int)mi.rcMonitor.right - pw - 8);
     py = std::clamp(py, (int)mi.rcMonitor.top + 8, (int)mi.rcMonitor.bottom - ph - 8);
-    ui::Acrylic(g_wnd, ui::Dark() ? 0xE6262424u : 0xE6F4F4F4u);
+    if (ui::ArkeUI()) {  // Arke: solid panel; the DWM corner (8) and a hairline edge in Arke's line color
+        D2D1_COLOR_F o = ui::K().overlay, l = ui::K().lineStrong;
+        COLORREF edge = RGB((int)std::lround((o.r + (l.r - o.r) * l.a) * 255), (int)std::lround((o.g + (l.g - o.g) * l.a) * 255), (int)std::lround((o.b + (l.b - o.b) * l.a) * 255));
+        DwmSetWindowAttribute(g_wnd, 34 /*DWMWA_BORDER_COLOR*/, &edge, sizeof(edge));
+    } else ui::Acrylic(g_wnd, ui::Dark() ? 0xE6262424u : 0xE6F4F4F4u);
     SetWindowPos(g_wnd, HWND_TOPMOST, px, py, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_hot = g_hotClose = -1;
     Paint();

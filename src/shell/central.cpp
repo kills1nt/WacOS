@@ -167,7 +167,7 @@ const Ctl CTLS[] = {
     { L"launchpad", L"Apps", L"Mesa e Finder", 1, 1, L"square.grid.3x3.fill", 0xF0E2 },
     { L"spotlight", L"Spotlight", L"Mesa e Finder", 1, 1, L"magnifyingglass", 0xE721 },
     { L"monitor", L"Monitor de Atividade", L"Utilitários", 1, 1, L"waveform.path.ecg", 0xE9D9 },
-    { L"terminal", L"Terminal", L"Utilitários", 1, 1, L"terminal", 0xE756 },
+    { L"terminal", L"PowerShell", L"Utilitários", 1, 1, L"terminal", 0xE756 },  // the WacOS Terminal is gone: Windows PowerShell
     { L"lupa", L"Lupa", L"Acessibilidade", 1, 1, L"plus.magnifyingglass", 0xE71E },
     { L"teclado", L"Teclado na Tela", L"Teclados", 1, 1, L"keyboard", 0xE765 },
     { L"alarme", L"Alarme", L"Relógio", 1, 1, L"alarm", 0xEA8F },
@@ -751,7 +751,7 @@ struct Pal { D2D1_COLOR_F tint, tile, tileLine, text, text2, off, offGlyph, trac
 Pal Colors() {
     if (ui::ArkeUI()) {  // Arke: overlay panel, cards, accent fills
         const arke::Look& k = ui::K();
-        return { arke::Alpha(k.overlay, 0.97f), k.card, k.line, k.ink, k.muted, k.washStrong, k.ink, k.lineStrong, k.signal, k.muted };
+        return { arke::Alpha(k.overlay, 1.f), k.card, k.line, k.ink, k.muted, k.washStrong, k.ink, k.lineStrong, k.signal, k.muted };
     }
     // Leopard: o branco dos menus do 10.5 (sempre claro), texto preto em Lucida, grupos em caixas cinza
     if (liquid::Leopard())
@@ -1463,7 +1463,7 @@ void PaintTahoe() {
     tglass::Begin();
     const arke::Look& AK = ui::K();
     if (ui::ArkeUI()) {  // Arke: one floating panel in its overlay color, r 12, a hairline edge
-        tglass::Rect(D2D1::RectF(0, 0, W * sc, H * sc), 12 * sc, arke::Alpha(AK.overlay, 0.97f));
+        tglass::Rect(D2D1::RectF(0, 0, W * sc, H * sc), 12 * sc, arke::Alpha(AK.overlay, 1.f));
         br->SetColor(AK.lineStrong);
         dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), 11.5f, 11.5f), br, 1);
     }
@@ -2227,7 +2227,11 @@ void RunExtra(const std::wstring& id) {  // controle da galeria clicado (fora da
     Close();
     auto open = [](const std::wstring& t, const wchar_t* args = nullptr) { shell::Abrir(L"open", t.c_str(), args, nullptr, SW_SHOWNORMAL); };
     if (id == L"calculadora") open(shell::dir + L"\\" EXE_CALCULATOR);
-    else if (id == L"terminal") open(shell::dir + L"\\" EXE_TERMINAL);
+    else if (id == L"terminal") {  // Windows PowerShell in the user's folder (opens in the default terminal app)
+        wchar_t home[MAX_PATH] = {};
+        GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+        shell::Abrir(L"open", L"powershell.exe", nullptr, home[0] ? home : nullptr, SW_SHOWNORMAL);
+    }
     else if (id == L"monitor") shell::OpenMonitor();
     else if (id == L"bloquear") bloqueio::Lock();
     else if (id == L"mesa") mesa::WinKey('D');

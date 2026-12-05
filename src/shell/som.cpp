@@ -349,7 +349,7 @@ struct Pal { D2D1_COLOR_F tint, text, text2, sep, hover, track, circle, circleGl
 Pal Colors() {
     if (ui::ArkeUI()) {  // Arke: the overlay panel, rows on the wash, the strong line for tracks
         const arke::Look& k = ui::K();
-        return { arke::Alpha(k.overlay, 0.97f), k.ink, k.muted, k.line, k.wash, k.lineStrong, k.washStrong, k.ink };
+        return { arke::Alpha(k.overlay, 1.f), k.ink, k.muted, k.line, k.wash, k.lineStrong, k.washStrong, k.ink };
     }
     bool tahoe = liquid::On();
     if (ui::Dark())

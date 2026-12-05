@@ -614,7 +614,6 @@ void LoadApps() {
     static const Own own[] = {
         { EXE_SETTINGS, L"Ajustes do Sistema", L"ajustes settings system settings configuracoes preferencias opcoes painel de controle" },
         { EXE_MONITOR, L"Monitor de Atividade", L"activity monitor gerenciador de tarefas task manager processos" },
-        { EXE_TERMINAL, L"Terminal", L"prompt cmd powershell console linha de comando" },
         { EXE_NOTES, L"Notas", L"notes anotacoes bloco" },
         { EXE_CALCULATOR, L"Calculadora", L"calculator calc" },
         { EXE_SCREENSHOT, L"Captura de Tela", L"screenshot print captura recorte snipping" },
@@ -1455,7 +1454,7 @@ struct Pal { D2D1_COLOR_F tint, text, text2, sep, sel, hi, card, place; };
 Pal Colors() {
     if (ui::ArkeUI()) {  // Arke: overlay panel, ink text, muted secondary, hairlines; the keyboard row on the accent wash
         const arke::Look& k = ui::K();
-        return { arke::Alpha(k.overlay, 0.97f), k.ink, k.muted, k.line, k.signal, k.signalWash, k.card, k.subtle };
+        return { arke::Alpha(k.overlay, 1.f), k.ink, k.muted, k.line, k.signal, k.signalWash, k.card, k.subtle };
     }
     // macOS 27: o Spotlight é sempre escuro e esfumado, com texto branco, também no modo claro (captura e vídeo)
     if (LiqGolden())

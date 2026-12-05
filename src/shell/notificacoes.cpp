@@ -403,7 +403,7 @@ struct Pal { D2D1_COLOR_F tint, tintPill, text, text2, line, close, closeGlyph, 
 Pal Colors() {
     if (ui::ArkeUI()) {  // Arke: a toast is a floating surface (overlay, hairline), ink text, muted details
         const arke::Look& k = ui::K();
-        return { arke::Alpha(k.overlay, 0.97f), arke::Alpha(k.overlay, 0.97f), k.ink, k.muted, k.lineStrong, k.overlay, k.muted, k.wash, k.ink };
+        return { arke::Alpha(k.overlay, 1.f), arke::Alpha(k.overlay, 1.f), k.ink, k.muted, k.lineStrong, k.overlay, k.muted, k.wash, k.ink };
     }
     // Leopard: cartão claro do Aqua (o usuário preferiu claro ao "Smoke" escuro do Growl): branco perolado, texto preto
     if (liquid::Leopard())

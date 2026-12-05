@@ -1104,7 +1104,7 @@ static void PreloadApps() {
     std::thread([] {
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         Sleep(3000);
-        static const wchar_t* files[] = { EXE_SETTINGS, EXE_NOTES, EXE_CALCULATOR, EXE_TERMINAL, EXE_MONITOR, DLL_WINDOW32 };
+        static const wchar_t* files[] = { EXE_SETTINGS, EXE_NOTES, EXE_CALCULATOR, EXE_MONITOR, DLL_WINDOW32 };
         std::vector<char> buf(1 << 20);
         size_t total = 0;
         for (auto* f : files) {

@@ -12,7 +12,6 @@ $itens = @(
     'WacOSShell|WacOS (Menu Bar, Dock and Spotlight)|Launchpad.png',
     'WacOSSettings|System Settings|Settings.png',
     'WacOSActivityMonitor|Activity Monitor|Activity Monitor.png',
-    'WacOSTerminal|Terminal|Terminal.png',
     'WacOSCalculator|Calculator|Calculator.png',
     'WacOSNotes|Notes|Notes.png',
     'WacOSScreenshot|Screenshot|Screenshot.png',

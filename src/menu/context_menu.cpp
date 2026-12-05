@@ -773,7 +773,7 @@ static bool SetupComp(Level& L) {
         content.Size({ L.mw, L.mh });
         content.Brush(g_wc.CreateSurfaceBrush(L.contentS));
         L.backV = back;
-        card.Children().InsertAtTop(back);
+        if (!Wac()) card.Children().InsertAtTop(back);  // Arke design: the menu is solid, nothing blurred behind it
         card.Children().InsertAtTop(content);
         L.root.Children().InsertAtTop(shadowV);
         L.root.Children().InsertAtTop(card);
@@ -1213,7 +1213,8 @@ static void DrawLevel(Session& s, int li) {
     ID2D1SolidColorBrush* iconBr = nullptr;
     if (ark) {
         const arke::Look& k = arke::Get(dk ? 1 : 0);
-        bg = arke::Alpha(k.overlay, 0.98f);
+        bg = k.dark ? arke::Mix(k.surface, k.overlay, 0.35f) : k.overlay;  // Arke: solid (no glass behind), a deep tone in the dark themes
+        bg.a = 1;
         text->SetColor(k.ink); dim->SetColor(k.subtle); sep->SetColor(k.line); hdr->SetColor(k.muted);
         accent->SetColor(k.signal);
         rt->CreateSolidColorBrush(k.washStrong, &hotFill);

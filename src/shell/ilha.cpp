@@ -823,6 +823,16 @@ Size SizeOf(Mode m) {
         }
     }
     const float clk = g_clock ? ClockW() : 0;
+    if (ui::ArkeUI()) {  // Arke design: rounded rectangles like Arke's surfaces (r 10 closed, r 12 for the cards)
+        switch (m) {
+        case M_IDLE:  return { std::max(150.f, clk + 40) + priv, PILL_H, 10, 10 };
+        case M_MEDIA: case M_TIMER: return { 200 + (g_clock ? clk + 8 : 0) + priv, PILL_H, 10, 10 };
+        case M_HUD:   return { 230, PILL_H, 10, 10 };
+        case M_PEEK:  return { 400, 66, 12, 12 };
+        case M_OPEN:  return { OPEN_W, HeadH() + BODY_H, 12, 12 };
+        default:      return { 110, 16, 8, 8 };
+        }
+    }
     switch (m) {
     case M_IDLE:  return { std::max(150.f, clk + 40) + priv, PILL_H, PILL_H / 2, PILL_H / 2 };
     case M_MEDIA: case M_TIMER: return { 200 + (g_clock ? clk + 8 : 0) + priv, PILL_H, PILL_H / 2, PILL_H / 2 };
@@ -1156,11 +1166,12 @@ void DrawHome(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, D2D1_RECT_F b, f
         for (int i = 4; i >= 1; i--) {
             float e = i * 4.f;
             br->SetColor(D2D1::ColorF(g_m.tint.r, g_m.tint.g, g_m.tint.b, 0.05f));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(art.left - e, art.top - e * 0.5f, art.right + e, art.bottom + e), 18 + e, 18 + e), br);
+            float ar = ui::ArkeUI() ? 8.f : 18.f;
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(art.left - e, art.top - e * 0.5f, art.right + e, art.bottom + e), ar + e, ar + e), br);
         }
     }
-    DrawArt(dc, br, art, big ? 18.f : (g_theme == TH_LEOPARD ? 4.f : 9.f));
-    if (big) liquid::Rim(dc, art, 18, true, 0.5f, 0);
+    DrawArt(dc, br, art, big ? (ui::ArkeUI() ? 8.f : 18.f) : (g_theme == TH_LEOPARD ? 4.f : 9.f));
+    if (big) liquid::Rim(dc, art, ui::ArkeUI() ? 8.f : 18.f, true, 0.5f, 0);
     AddHit(H_ART, art);
     const float X = art.right + (big ? 22 : 9);
     if (!big) {  // narrow (notch theme fallback): title on the right of the small cover
