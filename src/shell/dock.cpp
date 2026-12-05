@@ -1143,14 +1143,6 @@ void Paint() {
         {   // o ícone, o número e o escurecido do clique em pé (dos lados o Dock gira, os ícones não)
             D2D1_RECT_F iw = Up(ir);
             rt->SetTransform(base);
-            if (ui::ArkeUI() && i == g_hover && !g_dragging && g_mouseX >= 0) {  // Arke: the hovered item sits on a wash (pressed: stronger)
-                bool down = i == g_press && GetKeyState(VK_LBUTTON) < 0;
-                float pad = s * 0.10f, rr = std::min(8.f, s * 0.2f);
-                br->SetColor(down ? ui::K().washStrong : ui::K().wash);
-                D2D1_POINT_2F c{ (iw.left + iw.right) / 2, (iw.top + iw.bottom) / 2 };
-                float hs = s / 2 + pad - s * 0.06f;
-                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - hs, c.y - hs, c.x + hs, c.y + hs), rr, rr), br);
-            }
             if (b) rt->DrawBitmap(b, iw, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);  // reduz 256 px sem serrilhar
             else if (it.kind == I_LAUNCHPAD) ui::ArkeTile(rt, iw, 0xE71D);
             else if (it.kind == I_DOWNLOADS) ui::DrawFolder(rt, iw, 0xE896);
