@@ -303,7 +303,7 @@ void Apply(Entry& e) {
     D2D1_COLOR_F t = backdrop::AdjustTint(e.tintIn);
     e.tintBrush.Color(Col(t.r, t.g, t.b, t.a));
 
-    bool liquid = st.liquid && !st.reduce && !e.plain;
+    bool liquid = st.liquid && !st.reduce && !e.plain && !ui::ArkeUI();  // Arke design: plain frosted layers, no lens
     if (!liquid) { SetLiquidVisible(e, false); rg::Use(e, false); return; }
     BuildLiquid(e);
     SetLiquidVisible(e, true);
@@ -1376,7 +1376,7 @@ void Use(Entry& e, bool want) {
 }  // namespace
 
 const backdrop::Style& backdrop::Current() { return g_style; }
-bool backdrop::Liquid() { return g_style.liquid && !g_style.reduce; }
+bool backdrop::Liquid() { return g_style.liquid && !g_style.reduce && !ui::ArkeUI(); }  // Arke design: no lens anywhere
 
 void backdrop::Restart() {
     Log(L"vidro real: reiniciado pelo usuário (estava %ls%ls)", rg::active ? L"ligado" : L"desligado", rg::semCaptura ? L", desistido" : L"");
@@ -1614,7 +1614,7 @@ winrt::Windows::UI::Composition::CompositionBrush backdrop::FrostFor(winrt::Wind
     return c.CreateHostBackdropBrush();
 }
 
-bool backdrop::Real() { return g_style.real && rg::active; }
+bool backdrop::Real() { return g_style.real && rg::active && !ui::ArkeUI(); }
 
 void backdrop::Detach(HWND h) {
     auto it = g_entries.find(h);

@@ -2,6 +2,7 @@
 // Reaproveita do Finder a janela sem moldura, o desenho (gfx), a sombra e o campo de texto.
 #pragma once
 #include "../finder/finder.h"
+#include "../comum/arke.h"  // the Arke look (Arke design = wacos_ui)
 #include <map>
 #include <memory>
 

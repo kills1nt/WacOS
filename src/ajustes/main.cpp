@@ -146,6 +146,7 @@ bool ReadDark() {
     std::wstring t = aj::Setting(L"tema", L"auto");
     if (t == L"claro") return false;
     if (t == L"escuro") return true;
+    if (tahoe::Wac()) return arke::Get(-1).dark;  // Arke design, theme "auto": the theme Arke shows
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
     return v == 0;
@@ -238,6 +239,7 @@ HWND aj::Window() { return g_hwnd; }
 bool aj::Dark() { return g_dark; }
 
 D2D1_COLOR_F aj::Accent() {
+    if (Wac()) return arke::Get(g_dark ? 1 : 0).signal;  // Arke design: Arke's accent for this theme
     std::wstring d = Setting(L"destaque", L"azul");
     static const std::pair<const wchar_t*, UINT32> cols[] = {
         { L"azul", 0x007AFF }, { L"roxo", 0x953D96 }, { L"rosa", 0xF74F9E }, { L"vermelho", 0xE0383E },
@@ -296,6 +298,14 @@ void aj::Text(Ctx& c, const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* t
 
 void aj::Tile(Ctx& c, D2D1_RECT_F r, wchar_t glyph, UINT32 color, const std::wstring& symbol) {
     float w = r.right - r.left;
+    if (Wac()) {  // Arke design: one line glyph in the muted ink, no colored square (Arke's sidebar icons)
+        const arke::Look& k = arke::Get(c.dark ? 1 : 0);
+        if (glyph > 1) { aj::Text(c, std::wstring(1, glyph), r, w >= 20 ? g_tfGlyph : g_tfGlyphSmall, k.muted); return; }
+        float m = w * 0.14f;
+        c.br->SetColor(k.muted);
+        if (!symbol.empty()) simbolo::Draw(c.dc, symbol, D2D1::RectF(r.left + m, r.top + m, r.right - m, r.bottom - m), c.br);
+        return;
+    }
     // Tahoe: os ícones seguem Aparência > Estilo de ícones e widgets, como no Ajustes do macOS 26 — Escuro (quadrado
     // grafite com o símbolo na cor dele), Transparente (vidro claro, símbolo claro) e Tingido (vidro na cor de destaque)
     std::wstring est = g_tahoe ? aj::Setting(L"estilo_icones", L"padrao") : L"padrao";
@@ -494,17 +504,18 @@ std::wstring PickFamily(std::initializer_list<const wchar_t*> names) {
 
 void CreateFormats() {
     // SF Pro só se estiver instalada neste PC (a licença não permite distribuir); senão a Inter.
-    std::wstring ui = PickFamily({ L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" });
-    std::wstring disp = PickFamily({ L"SF Pro Display", L"SF Pro Text", L"Inter", L"Segoe UI" });
-    DWRITE_FONT_WEIGHT body = ui == L"SF Pro Text" ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_MEDIUM;
+    const bool ak = tahoe::Wac();  // Arke design: Arke's type (Segoe UI Variable)
+    std::wstring ui = ak ? PickFamily({ L"Segoe UI Variable Text", L"Segoe UI" }) : PickFamily({ L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" });
+    std::wstring disp = ak ? PickFamily({ L"Segoe UI Variable Display", L"Segoe UI" }) : PickFamily({ L"SF Pro Display", L"SF Pro Text", L"Inter", L"Segoe UI" });
+    DWRITE_FONT_WEIGHT body = ui == L"SF Pro Text" || ak ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_MEDIUM;
     std::wstring icons = PickFamily({ L"Segoe Fluent Icons", L"Segoe MDL2 Assets" });
     const auto L = DWRITE_TEXT_ALIGNMENT_LEADING, C = DWRITE_TEXT_ALIGNMENT_CENTER;
     g_tfBody = Format(ui.c_str(), 13, body, L);
     g_tfSide = Format(ui.c_str(), 13, body, L);
     g_tfSmall = Format(ui.c_str(), 11, body, L, true);
     g_tfBold = Format(ui.c_str(), 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, L);
-    g_tfTitle = Format(disp.c_str(), 15, DWRITE_FONT_WEIGHT_BOLD, L);
-    g_tfName = Format(disp.c_str(), 22, DWRITE_FONT_WEIGHT_BOLD, C);
+    g_tfTitle = Format(disp.c_str(), 15, ak ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, L);
+    g_tfName = Format(disp.c_str(), 22, ak ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD, C);
     g_tfCenter = Format(ui.c_str(), 13, body, C);
     g_tfSmallCenter = Format(ui.c_str(), 11, body, C);
     g_tfSmallBoldCenter = Format(ui.c_str(), 11, DWRITE_FONT_WEIGHT_SEMI_BOLD, C);  // uma linha só, com "…" (nomes das imagens de fundo)
@@ -541,13 +552,14 @@ struct Pal {
 Pal ColorsBase();
 Pal Colors() {  // Tahoe: o fundo da janela leva 10 % da cor do papel de parede (tahoe::Tint)
     Pal p = ColorsBase();
-    if (Wac()) {  // WacOS design: Mica sidebar/toolbar, a lighter content layer, accent-tint selection
-        p.side = g_dark ? D2D1::ColorF(29 / 255.f, 28 / 255.f, 33 / 255.f, 1) : D2D1::ColorF(242 / 255.f, 241 / 255.f, 245 / 255.f, 1);
-        p.content = g_dark ? D2D1::ColorF(37 / 255.f, 36 / 255.f, 42 / 255.f, 1) : D2D1::ColorF(251 / 255.f, 250 / 255.f, 253 / 255.f, 1);
-        p.group = g_dark ? D2D1::ColorF(1, 1, 1, 0.05f) : D2D1::ColorF(0, 0, 0, 0.03f);
+    if (Wac()) {  // Arke design: the frame (sidebar, toolbar), the paper (content), cards with hairlines, neutral selection
+        const arke::Look& k = arke::Get(g_dark ? 1 : 0);
+        p.side = k.ground;
+        p.content = k.surface;
+        p.group = k.card; p.groupLine = k.line; p.line = k.line;
+        p.text = k.ink; p.text2 = k.muted; p.text3 = k.subtle;
         p.divider = D2D1::ColorF(0, 0, 0, 0);
-        D2D1_COLOR_F a = aj::Accent();
-        p.sideSel = D2D1::ColorF(a.r, a.g, a.b, g_dark ? 0.26f : 0.18f);
+        p.sideSel = k.selection;
         p.sideSelText = p.text;
         return p;
     }

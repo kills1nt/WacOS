@@ -12,6 +12,15 @@ bool liquid::Leopard() { return backdrop::Current().leopard; }
 
 // Contorno do Liquid Glass: a borda escurecida e o brilho especular (comum/vidro.h, o mesmo dos menus)
 void liquid::Rim(ID2D1DeviceContext* dc, D2D1_RECT_F r, float rad, bool dark, float strength, float spec, float lx, float ly) {
+    if (ui::ArkeUI()) {  // Arke design: an ink hairline inside the edge instead of the glass light
+        ID2D1SolidColorBrush* br = nullptr;
+        if (SUCCEEDED(dc->CreateSolidColorBrush(ui::K().lineStrong, &br))) {
+            float in = 0.5f, rr = rad > in ? rad - in : 0;
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), rr, rr), br, 1);
+            br->Release();
+        }
+        return;
+    }
     vidro::Borda(dc, r, rad, 1, dark, strength, true, spec, lx, ly);  // o vidro "clear": fio branco em volta toda, sem borda escura
 }
 
@@ -19,6 +28,11 @@ void liquid::Rim(ID2D1DeviceContext* dc, D2D1_RECT_F r, float rad, bool dark, fl
 // reflexo suave no alto e o contorno especular.
 void liquid::Tile(ID2D1DeviceContext* dc, D2D1_RECT_F r, float rad, bool dark, float fill) {
     ID2D1SolidColorBrush* br = nullptr;
+    if (ui::ArkeUI()) {  // Arke design: a card (its fill and hairline)
+        if (SUCCEEDED(dc->CreateSolidColorBrush(ui::K().card, &br))) { dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br); br->Release(); }
+        Rim(dc, r, rad, dark, 1);
+        return;
+    }
     if (FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, (dark ? 0.10f : 0.42f) * fill), &br))) return;
     auto rr = D2D1::RoundedRect(r, rad, rad);
     dc->FillRoundedRectangle(rr, br);

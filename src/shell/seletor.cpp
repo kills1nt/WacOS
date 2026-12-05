@@ -41,7 +41,7 @@ float g_k = 1;  // encolhe tudo quando não cabe na tela
 RECT g_mon{};
 
 float Sc() { return ui::Scale(g_wnd); }
-float PanelR() { return liquid::On() ? PANEL_H * 0.4f : RADIUS; }  // Tahoe: cantos de ~40% da altura (captura do macOS 26)
+float PanelR() { return ui::ArkeUI() ? 12.f : liquid::On() ? PANEL_H * 0.4f : RADIUS; }  // Arke: r 12  // Tahoe: cantos de ~40% da altura (captura do macOS 26)
 
 float PanelW() { return PAD_X * 2 + g_list.size() * PITCH + (TILE - PITCH); }
 
@@ -145,7 +145,12 @@ void Paint() {
     for (int i = 0; i < (int)g_list.size(); i++) {
         float x = PAD_X + i * PITCH;
         D2D1_RECT_F tile{ x, PAD_TOP, x + TILE, PAD_TOP + TILE };
-        if (i == g_sel && tahoe) {  // Tahoe (captura do macOS 26): o escolhido num quadrado MAIS ESCURO e translúcido,
+        if (i == g_sel && ui::ArkeUI()) {  // Arke: the chosen one on the accent wash, with the accent's edge
+            br->SetColor(ui::K().signalWash);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(tile, 8, 8), br);
+            br->SetColor(ui::K().signalLine);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tile.left + 0.5f, tile.top + 0.5f, tile.right - 0.5f, tile.bottom - 0.5f), 7.5f, 7.5f), br, 1);
+        } else if (i == g_sel && tahoe) {  // Tahoe (captura do macOS 26): o escolhido num quadrado MAIS ESCURO e translúcido,
             float tr = (tile.right - tile.left) * 0.26f;  // cantos de ~26% e um fio claro fino em volta
             br->SetColor(dark ? D2D1::ColorF(0, 0, 0, 0.34f) : D2D1::ColorF(0, 0, 0, 0.14f));
             dc->FillRoundedRectangle(D2D1::RoundedRect(tile, tr, tr), br);
@@ -172,14 +177,15 @@ void Paint() {
             tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             float cx = PAD_X + g_sel * PITCH + TILE / 2;
             const std::wstring& n = g_list[g_sel].name;
-            br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.70f));
+            br->SetColor(ui::ArkeUI() ? ui::K().ink : dark ? D2D1::ColorF(1, 1, 1, 0.80f) : D2D1::ColorF(0, 0, 0, 0.70f));
             dc->DrawTextW(n.c_str(), (UINT32)n.size(), tf, D2D1::RectF(cx - 120, LABEL_CY - 10, cx + 120, LABEL_CY + 10), br);
             tf->Release();
         }
     }
     br->Release();
     ui::GpuEnd(g_s);
-    if (g_glass) backdrop::Set(g_back, (float)wpx, (float)hpx, R * g_k * sc, dark ? D2D1::ColorF(0.15f, 0.15f, 0.16f, tahoe ? 0.45f : 0.62f) : D2D1::ColorF(0.96f, 0.96f, 0.95f, tahoe ? 0.30f : 0.42f));
+    if (g_glass) backdrop::Set(g_back, (float)wpx, (float)hpx, R * g_k * sc, ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 0.97f) :
+                               dark ? D2D1::ColorF(0.15f, 0.15f, 0.16f, tahoe ? 0.45f : 0.62f) : D2D1::ColorF(0.96f, 0.96f, 0.95f, tahoe ? 0.30f : 0.42f));
 }
 
 void ShowNow() {

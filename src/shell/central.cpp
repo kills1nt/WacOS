@@ -633,6 +633,10 @@ void Key(WORD vk, bool up) {
 // ================= desenho
 struct Pal { D2D1_COLOR_F tint, tile, tileLine, text, text2, off, offGlyph, track, fill, knobIcon; };
 Pal Colors() {
+    if (ui::ArkeUI()) {  // Arke: overlay panel, cards, accent fills
+        const arke::Look& k = ui::K();
+        return { arke::Alpha(k.overlay, 0.97f), k.card, k.line, k.ink, k.muted, k.washStrong, k.ink, k.lineStrong, k.signal, k.muted };
+    }
     // Leopard: o branco dos menus do 10.5 (sempre claro), texto preto em Lucida, grupos em caixas cinza
     if (liquid::Leopard())
         return { D2D1::ColorF(1, 1, 1, 0.96f), D2D1::ColorF(0, 0, 0, 0.045f), D2D1::ColorF(0, 0, 0, 0.16f), D2D1::ColorF(0, 0, 0, 0.92f),

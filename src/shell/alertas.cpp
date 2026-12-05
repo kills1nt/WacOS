@@ -127,7 +127,7 @@ bool GoldenWide() { return GoldenAlert() && g.idThird; }
 bool LeoAlert() { return liquid::Leopard(); }
 const float L_W = 420, L_TX = 104, L_TOP = 15;
 float AlertWidth() { return LeoAlert() ? L_W : GoldenWide() ? 404.f : AW0; }
-float AlertR() { return LeoAlert() ? 6.f : GoldenWide() ? 16.f : TahoeAlert() ? 26.f : RADIUS; }
+float AlertR() { return LeoAlert() ? 6.f : ui::ArkeUI() ? 12.f : GoldenWide() ? 16.f : TahoeAlert() ? 26.f : RADIUS; }  // Arke: dialogs r 12
 float PanelH() {
     if (LeoAlert()) return std::max(L_TOP + 64.f, L_TOP + 2 + g.titleH + (g.infoH > 0 ? 8 + g.infoH : 0)) + 18 + 20 + 18;
     if (GoldenWide()) return std::max(120.f, 34 + g.titleH + (g.infoH > 0 ? 2 + g.infoH : 0) + 14 + 19.5f + 13);
@@ -254,7 +254,7 @@ void Paint() {
     }
     if (!g.icon && !g.px.empty()) g.icon = ui::Bitmap(dc, g.iw, g.ih, g.px);
     if (GoldenWide()) {
-        D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
+        D2D1_COLOR_F text = ui::ArkeUI() ? ui::K().ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
         // botões da janela: só o do meio aceso (como na captura), os outros apagados
         for (int k = 0; k < 3; k++) {
             D2D1_POINT_2F c{ 16.f + k * 23, 16 };
@@ -300,7 +300,7 @@ void Paint() {
         return;
     }
     if (GoldenAlert()) {
-        D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
+        D2D1_COLOR_F text = ui::ArkeUI() ? ui::K().ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
         if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(G_IX, G_IY, G_IX + G_ICON, G_IY + G_ICON), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         float y = G_IY + G_ICON + 19;
         IDWriteTextFormat* tb = ui::Format(13, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -330,27 +330,27 @@ void Paint() {
             bool down = g.press == i && g.hover == i;
             float a = dark ? (down ? 0.22f : g.hover == i ? 0.17f : 0.12f) : (down ? 0.14f : g.hover == i ? 0.10f : 0.07f);
             br->SetColor(dark ? D2D1::ColorF(1, 1, 1, a) : D2D1::ColorF(0, 0, 0, a));
-            if (i == 1) br->SetColor(down ? D2D1::ColorF(0.0f, 0.40f, 0.86f, 1) : D2D1::ColorF(0.0f, 122 / 255.f, 1.0f, g.hover == i ? 0.92f : 1));
+            if (i == 1) br->SetColor(ui::ArkeUI() ? ui::K().signal : down ? D2D1::ColorF(0.0f, 0.40f, 0.86f, 1) : D2D1::ColorF(0.0f, 122 / 255.f, 1.0f, g.hover == i ? 0.92f : 1));
             dc->FillRoundedRectangle(D2D1::RoundedRect(r, G_BTN / 2, G_BTN / 2), br);
             if (g.focus == i && i != 1) {
                 br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1.0f, 0.55f));
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 1.5f, r.top - 1.5f, r.right + 1.5f, r.bottom + 1.5f), G_BTN / 2 + 1.5f, G_BTN / 2 + 1.5f), br, 3);
             }
-            br->SetColor(i == 1 ? D2D1::ColorF(1, 1, 1, 1) : text);
+            br->SetColor(i == 1 ? (ui::ArkeUI() ? ui::K().onSignal : D2D1::ColorF(1, 1, 1, 1)) : text);
             if (tbtn) dc->DrawTextW(labels[i]->c_str(), (UINT32)labels[i]->size(), tbtn, r, br);
         }
         for (auto* f : { tb, ti, tbtn }) if (f) f->Release();
         br->Release();
         ui::GpuEnd(g_s);
         if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), R * sc } },
-                                         dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.95f, 0.94f, 0.80f), 30.f);
+                                         ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 0.98f) : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.95f, 0.94f, 0.80f), 30.f);
         anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);
         ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);
         return;
     }
     if (TahoeAlert()) {
-        D2D1_COLOR_F text = dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
+        D2D1_COLOR_F text = ui::ArkeUI() ? ui::K().ink : dark ? D2D1::ColorF(1, 1, 1, 0.92f) : D2D1::ColorF(0, 0, 0, 0.88f);
         if (g.icon) dc->DrawBitmap(g.icon, D2D1::RectF(AW / 2 - T_ICON / 2, T_TOP, AW / 2 + T_ICON / 2, T_TOP + T_ICON), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         float y = T_TOP + T_ICON + 12;
         IDWriteTextFormat* tb = ui::Format(13, DWRITE_FONT_WEIGHT_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -378,20 +378,20 @@ void Paint() {
             float a = dark ? (down ? 0.22f : g.hover == i ? 0.17f : 0.13f) : (down ? 0.16f : g.hover == i ? 0.11f : 0.08f);
             br->SetColor(dark ? D2D1::ColorF(1, 1, 1, a) : D2D1::ColorF(0, 0, 0, a));
             // o botão padrão (confirmar) leva a tinta de destaque do macOS 26: Bezel Tint #0086FF (guia, seção 31)
-            if (i == 1) br->SetColor(down ? D2D1::ColorF(0.0f, 0.44f, 0.86f, 1) : D2D1::ColorF(0.0f, 0.525f, 1.0f, g.hover == i ? 0.92f : 1));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(r, T_BTN / 2, T_BTN / 2), br);
+            if (i == 1) br->SetColor(ui::ArkeUI() ? ui::K().signal : down ? D2D1::ColorF(0.0f, 0.44f, 0.86f, 1) : D2D1::ColorF(0.0f, 0.525f, 1.0f, g.hover == i ? 0.92f : 1));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(r, ui::ArkeUI() ? 8.f : T_BTN / 2, ui::ArkeUI() ? 8.f : T_BTN / 2), br);
             if (g.focus == i && i != 1) {  // anel de foco (Tab muda o foco)
                 br->SetColor(D2D1::ColorF(0.04f, 0.52f, 1.0f, 0.55f));
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - 1.5f, r.top - 1.5f, r.right + 1.5f, r.bottom + 1.5f), T_BTN / 2 + 1.5f, T_BTN / 2 + 1.5f), br, 3);
             }
-            br->SetColor(i == 1 ? D2D1::ColorF(1, 1, 1, 1) : text);
+            br->SetColor(i == 1 ? (ui::ArkeUI() ? ui::K().onSignal : D2D1::ColorF(1, 1, 1, 1)) : text);
             if (tbtn) dc->DrawTextW(labels[i]->c_str(), (UINT32)labels[i]->size(), tbtn, r, br);
         }
         for (auto* f : { tb, ti, tbtn }) if (f) f->Release();
         br->Release();
         ui::GpuEnd(g_s);
         if (g_glass) backdrop::SetPieces(g_back, (float)wpx, (float)hpx, { { D2D1::RectF(0, 0, (float)wpx, (float)hpx), R * sc } },
-                                         dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.86f), 30.f);
+                                         ui::ArkeUI() ? arke::Alpha(ui::K().overlay, 0.98f) : dark ? D2D1::ColorF(0.16f, 0.16f, 0.17f, 0.82f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.86f), 30.f);
         anim::Panel mo = anim::PanelIn(anim::Now() - g_openAt);
         ui::GpuMotion(g_s, mo.scale, wpx / 2.f, hpx / 2.f, mo.fade);
         if (g_glass) backdrop::Fade(g_back, mo.fade, mo.scale, wpx / 2.f, hpx / 2.f);

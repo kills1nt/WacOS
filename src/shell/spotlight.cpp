@@ -1,4 +1,4 @@
-// Spotlight, como o do Mac: campo de busca de vidro no alto da tela (Win+Espaço ou a lupa da barra de
+﻿// Spotlight, como o do Mac: campo de busca de vidro no alto da tela (Win+Espaço ou a lupa da barra de
 // menus). Digitando, o painel cresce numa coluna só: o melhor resultado num cartão, depois Aplicativos,
 // Ajustes do Sistema, Documentos, Pastas, Imagens (em miniaturas), Músicas e Filmes, Outros e Web,
 // com o trecho digitado em negrito. Fontes: apps da pasta Aplicativos do Windows, páginas do Ajustes,
@@ -27,6 +27,9 @@
 #import "C:\\Program Files\\Common Files\\System\\ado\\msado15.dll" no_namespace rename("EOF", "AdoEOF")
 
 namespace {
+// the theme switches as this file reads them (the Arke design keeps the Golden Gate layout and draws it flat)
+bool LiqOn() { return liquid::On(); }
+bool LiqGolden() { return liquid::Golden(); }
 
 // Medidas do Spotlight novo do Mac (pt): painel de 600, campo de 52, raio 18; uma coluna só, com o
 // melhor resultado num cartão (56), cabeçalhos (24), linhas (30) e as imagens em miniaturas (68).
@@ -49,13 +52,13 @@ const float GG_BAR_W = 520;
 // altura da tela; com resultados, cantos de 26
 extern int g_mode;
 void Metricas() {
-    bool t = liquid::On();
+    bool t = LiqOn();
     W = t ? (g_mode == 1 ? 764.f : 640.f) : 720.f;  // Tahoe: o Apps (modo Aplicativos) é mais largo
     FIELD_H = t ? 56.f : 60.f;
     CARD_H = t ? 57.f : 66.f;
     CIRC_GAP = t ? 8.f : 12.f;
     GG_GAP = 0;
-    if (t && liquid::Golden()) {
+    if (t && LiqGolden()) {
         W = g_mode == 1 ? 842.f : GG_BAR_W;  // Apps (captura Apps.png): painel de 842 sob a barra de 520 centrada
         FIELD_H = 85;
         CARD_H = 63.5f;
@@ -847,19 +850,19 @@ bool g_appsList;     // apps em lista em vez de grade (botão ⋯)
 std::vector<D2D1_RECT_F> g_chipR;
 D2D1_RECT_F g_moreR{};
 
-bool ModePanel() { return liquid::On() && g_mode >= 1 && g_mode <= 3; }
+bool ModePanel() { return LiqOn() && g_mode >= 1 && g_mode <= 3; }
 std::vector<std::wstring> Chips() {
     std::vector<std::wstring> v;
-    if (!liquid::On()) return v;
+    if (!LiqOn()) return v;
     if (g_mode == 1) for (int k = 1; k < launchpad::CategoryCount(); k++) v.push_back(launchpad::CategoryName(k));
-    else if (g_mode == 2 || (g_mode == 0 && liquid::Golden())) v = { Tr(L"Documentos"), Tr(L"Pastas"), Tr(L"Imagens"), Tr(L"Músicas e Filmes"), Tr(L"Outros") };
+    else if (g_mode == 2 || (g_mode == 0 && LiqGolden())) v = { Tr(L"Documentos"), Tr(L"Pastas"), Tr(L"Imagens"), Tr(L"Músicas e Filmes"), Tr(L"Outros") };
     return v;
 }
-bool HasChips() { return (ModePanel() && g_mode != 3) || (liquid::Golden() && g_mode == 0 && !g_query.empty()); }
+bool HasChips() { return (ModePanel() && g_mode != 3) || (LiqGolden() && g_mode == 0 && !g_query.empty()); }
 // macOS 27: com fichas, a lista começa 6 abaixo delas (fichas de 26 com o centro a 33 do alto do painel)
-float ListTop() { if (liquid::Leopard()) return FIELD_H + 1; return liquid::Golden() && HasChips() ? FIELD_H + GG_GAP + 52 : FIELD_H + 1 + GG_GAP + (HasChips() ? CHIPS_H : 0); }
+float ListTop() { if (liquid::Leopard()) return FIELD_H + 1; return LiqGolden() && HasChips() ? FIELD_H + GG_GAP + 52 : FIELD_H + 1 + GG_GAP + (HasChips() ? CHIPS_H : 0); }
 bool ChipAllows(Kind k, const std::wstring& name) {
-    bool ggAll = liquid::Golden() && g_mode == 0;  // macOS 27: as fichas também no Spotlight comum
+    bool ggAll = LiqGolden() && g_mode == 0;  // macOS 27: as fichas também no Spotlight comum
     if (!g_chip || (!ModePanel() && !ggAll)) return true;
     if (g_mode == 1) return k != K_APP || launchpad::Category(name) == g_chip;
     if (g_mode == 2 || ggAll) {
@@ -984,7 +987,7 @@ void BuildMode() {
             std::stable_sort(v.begin(), v.end(), [&](const Result& a, const Result& b) { return rk(a) < rk(b); });
         }
         // macOS 27 (Apps.png): a primeira fileira são os 7 apps mais usados, separada do resto por uma linha fina
-        if (liquid::Golden() && !g_appsList && g_chip == 0 && v.size() > 14) {
+        if (LiqGolden() && !g_appsList && g_chip == 0 && v.size() > 14) {
             std::vector<Result> top = v;
             std::stable_sort(top.begin(), top.end(), [](const Result& a, const Result& b) { return a.score > b.score; });
             for (int k = 0; k < 7; k++) { g_res.push_back(top[k]); Row s{ L"", (int)g_res.size() - 1, R_APP }; s.sect = 7; g_rows.push_back(s); }
@@ -1029,7 +1032,7 @@ void Rebuild() {
     while (!q.empty() && q.back() == L' ') q.pop_back();
     if (q.empty()) {
         if (ModePanel()) BuildMode();
-        else if (liquid::Golden() && g_mode == 0) {
+        else if (LiqGolden() && g_mode == 0) {
             // macOS 27 (vídeo do MacVince, 5:56): com o campo vazio, a lista mostra os modos com os atalhos à direita
             for (int k = 0; k < 4; k++) { Row m; m.type = R_MODE; m.sect = k; g_rows.push_back(m); }
         }
@@ -1108,7 +1111,7 @@ void Rebuild() {
     }
     // macOS 27 Golden Gate: uma lista só, sem cabeçalhos, sem o cartão do melhor resultado e sem miniaturas (cada
     // resultado numa linha de 63,5 com o nome e, embaixo, o tipo e o lugar em cinza)
-    const bool flat = liquid::Golden();
+    const bool flat = LiqGolden();
     for (size_t g = 0; g < groups.size(); g++) {
         auto& [head, list] = groups[g];
         bool card = hasTop && g == 0 && !flat;   // melhor resultado: cartão, sem cabeçalho
@@ -1139,7 +1142,7 @@ float Layout() {
         }
         return y + 4;
     }
-    const bool gg = liquid::Golden();
+    const bool gg = LiqGolden();
     float y = gg ? (g_mode == 1 ? 17.5f : HasChips() ? 7.5f : 8.f) : 8, x = PAD;  // (a lista já começa 6 abaixo das fichas)
     bool inTiles = false;
     // macOS 27 (Apps.png): 7 colunas de 115 a 18,5 da borda, fileiras de 102, linha de 15 depois dos mais usados
@@ -1163,7 +1166,7 @@ float Layout() {
             continue;
         }
         if (inTiles) { y += TILE + TILE_GAP; inTiles = false; }
-        float h = row.type == R_MODE ? 47.f : row.type == R_HEAD ? HEAD_H : row.type == R_CARD ? CARD_H : liquid::Golden() ? CARD_H : ROW_H;
+        float h = row.type == R_MODE ? 47.f : row.type == R_HEAD ? HEAD_H : row.type == R_CARD ? CARD_H : LiqGolden() ? CARD_H : ROW_H;
         row.r = D2D1::RectF(PAD, y, W - PAD, y + h);
         y += h + (row.type == R_CARD ? 4 : 0);
     }
@@ -1180,8 +1183,12 @@ float Sc() { return ui::Scale(g_wnd); }
 
 struct Pal { D2D1_COLOR_F tint, text, text2, sep, sel, hi, card, place; };
 Pal Colors() {
+    if (ui::ArkeUI()) {  // Arke: overlay panel, ink text, muted secondary, hairlines; the keyboard row on the accent wash
+        const arke::Look& k = ui::K();
+        return { arke::Alpha(k.overlay, 0.97f), k.ink, k.muted, k.line, k.signal, k.signalWash, k.card, k.subtle };
+    }
     // macOS 27: o Spotlight é sempre escuro e esfumado, com texto branco, também no modo claro (captura e vídeo)
-    if (liquid::Golden())
+    if (LiqGolden())
         return { D2D1::ColorF(0.09f, 0.07f, 0.06f, 0.42f), D2D1::ColorF(1, 1, 1, 0.95f), D2D1::ColorF(1, 1, 1, 0.55f),
                  D2D1::ColorF(1, 1, 1, 0.10f), D2D1::ColorF(0.04f, 0.45f, 0.96f, 1), D2D1::ColorF(1, 1, 1, 0.14f),
                  D2D1::ColorF(1, 1, 1, 0.08f), D2D1::ColorF(1, 1, 1, 0.50f) };
@@ -1291,7 +1298,7 @@ void Transition(float& fade, float& scale);
 // altura) seguida de 4 círculos de vidro do tamanho da altura: Aplicativos, Arquivos, Ações e Área de
 // Transferência. Escolher um círculo põe o campo nesse modo (só aquele tipo de resultado).
 // (g_mode: declarado antes de Rebuild; a área de transferência abre a do Windows)
-bool Compact() { return liquid::On() && !liquid::Golden() && g_query.empty() && g_mode == 0 && g_h <= FIELD_H + 1.5f; }
+bool Compact() { return LiqOn() && !LiqGolden() && g_query.empty() && g_mode == 0 && g_h <= FIELD_H + 1.5f; }
 // Tahoe (vídeo do macOS 26, quadro a quadro): o Spotlight abre como uma cápsula comprida, sem círculos. Com o
 // ponteiro em cima, a ponta direita recua rápido (passa um pouco e volta, numa mola) e o que sobra vira uma gota
 // ondulada que se divide nos quatro círculos: eles saem juntos, quase encostados, e se afastam um depois do outro;
@@ -1311,7 +1318,7 @@ float CircE(int i) {  // 0 = ainda na gota, 1 = no lugar (medido no vídeo: se s
 bool GooAnimating() { return g_reveal && anim::Now() - g_revealAt < 950; }
 unsigned g_broken;           // pescoços da gosma que já romperam (não religam)
 float PillW() { return W - 4 * (FIELD_H + CIRC_GAP); }
-float MorphT() { return liquid::On() && !liquid::Golden() && g_pill >= 0 ? std::clamp((g_pill - PillW()) / (W - PillW()), 0.f, 1.f) : 1.f; }  // 0 cápsula, 1 painel
+float MorphT() { return LiqOn() && !LiqGolden() && g_pill >= 0 ? std::clamp((g_pill - PillW()) / (W - PillW()), 0.f, 1.f) : 1.f; }  // 0 cápsula, 1 painel
 D2D1_RECT_F CircleRect(int i) { float x = PillW() + CIRC_GAP + i * (FIELD_H + CIRC_GAP); return D2D1::RectF(x, 0, x + FIELD_H, FIELD_H); }
 // o círculo i agora (DIP): começa agrupado logo depois da ponta da cápsula (a gota), cresce e vai para o lugar
 D2D1_RECT_F CircleNow(int i, float cdx) {
@@ -1332,7 +1339,7 @@ float CapEnd(float pw) {
     float e = anim::Spring(Since(), 0.20f, 0.64f);  // recua ~50% em 70 ms, passa um pouco em ~170 ms e assenta em ~400
     return W - (W - pw) * e;
 }
-const wchar_t* ModeName(int m) { return m == 1 ? Tr(L"Aplicativos") : m == 2 ? Tr(L"Arquivos") : m == 3 ? Tr(L"Ações") : liquid::Golden() ? Tr(L"Pesquisar ou Perguntar") : Tr(L"Busca do Spotlight"); }
+const wchar_t* ModeName(int m) { return m == 1 ? Tr(L"Aplicativos") : m == 2 ? Tr(L"Arquivos") : m == 3 ? Tr(L"Ações") : LiqGolden() ? Tr(L"Pesquisar ou Perguntar") : Tr(L"Busca do Spotlight"); }
 const wchar_t* ModeSymbol(int m) { return m == 1 ? L"square.grid.2x2" : m == 2 ? L"folder" : m == 3 ? L"slider.horizontal.3" : L"magnifyingglass"; }
 bool ModeAllows(int k) {
     if (g_mode == 1) return k == K_APP || k == K_CALC;
@@ -1343,7 +1350,7 @@ bool ModeAllows(int k) {
 
 // Tahoe: o campo sozinho é uma cápsula; com resultados, o vidro cresce com cantos grandes
 float SpotR(float H) {
-    if (!liquid::On()) return RADIUS;
+    if (!LiqOn()) return ui::ArkeUI() ? 12.f : RADIUS;  // Arke: floating surfaces r 12
     float k = std::clamp((H - FIELD_H) / 40.f, 0.f, 1.f);
     return FIELD_H / 2 + (26.f - FIELD_H / 2) * k;  // cápsula recolhida (28) → 26 com resultados (guia, seção 28.2)
 }
@@ -1464,7 +1471,8 @@ void Paint() {
     float sc = Sc();
     int wpx = (int)std::lround(W * sc), hpx = (int)std::lround(WIN_H * sc);
     // desenho dentro do vidro (mesmo quadro que ele); a janela de cima fica vazia, só para o mouse e o teclado
-    ID2D1DeviceContext* dc = g_glass ? backdrop::ContentBegin(g_back, wpx, hpx, sc) : nullptr;
+    // Arke design: drawn opaque in the top window (no glass behind: the field and the panel are solid Arke surfaces)
+    ID2D1DeviceContext* dc = g_glass && !ui::ArkeUI() ? backdrop::ContentBegin(g_back, wpx, hpx, sc) : nullptr;
     const bool inGlass = dc != nullptr;
     static bool swapCleared;
     if (inGlass && !swapCleared) {  // apaga o que a janela de cima mostrava do jeito antigo
@@ -1485,8 +1493,8 @@ void Paint() {
     }
     // borda do vidro: 1 px claro por dentro (escuro) / escuro (claro)
     const float R = SpotR(H);
-    const float mt = MorphT(), pw = liquid::On() ? std::max(PillW(), std::min(W, g_pill)) : W;
-    const bool compact = liquid::On() && mt < 0.995f;  // cápsula + círculos (ou no meio da passagem para o painel)
+    const float mt = MorphT(), pw = LiqOn() ? std::max(PillW(), std::min(W, g_pill)) : W;
+    const bool compact = LiqOn() && mt < 0.995f;  // cápsula + círculos (ou no meio da passagem para o painel)
     const float ca = 1 - mt, cdx = pw - PillW();     // círculos: somem e deslizam com a borda da cápsula
     if (compact) {  // cápsula + 4 círculos: contorno fino em cada peça e os símbolos
         bool dark = ui::Dark();
@@ -1530,19 +1538,34 @@ void Paint() {
             simbolo::Draw(dc, sym[i], D2D1::RectF(cx - s, FIELD_H / 2 - s, cx + s, FIELD_H / 2 + s), br);
         }
         if (ca > 0.01f) dc->PopLayer();
-    } else if (liquid::On()) {
-        if ((!backdrop::Liquid() || backdrop::Real()) && !liquid::Golden()) liquid::Rim(dc, D2D1::RectF(0, 0, W, H), R, ui::Dark());  // vidro real em peças: o contorno é nosso (Golden Gate: cada peça tem o seu)
+    } else if (LiqOn()) {
+        if ((!backdrop::Liquid() || backdrop::Real()) && !LiqGolden()) liquid::Rim(dc, D2D1::RectF(0, 0, W, H), R, ui::Dark());  // vidro real em peças: o contorno é nosso (Golden Gate: cada peça tem o seu)
     } else {
-    br->SetColor(ui::Dark() ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.10f));
+    br->SetColor(ui::ArkeUI() ? ui::K().lineStrong : ui::Dark() ? D2D1::ColorF(1, 1, 1, 0.14f) : D2D1::ColorF(0, 0, 0, 0.10f));
     dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), R - 0.5f, R - 0.5f), br, 1);
     }
 
     // Golden Gate: a barra é uma cápsula escura e esfumada (preto 88 % em cima -> 62 % embaixo), com texto branco, e
     // fica centrada quando o painel é mais largo (Apps)
-    const bool gg = liquid::Golden();
+    const bool gg = LiqGolden();
     const float fpw = gg ? std::min(W, GG_BAR_W) : pw, fx0 = gg ? (W - fpw) / 2 : 0;
     Pal pf = p;
     D2D1_MATRIX_3X2_F fieldOld; dc->GetTransform(&fieldOld);
+    if (gg && ui::ArkeUI()) {  // Arke: the field and the results are two overlay surfaces, r 12, hairline edges
+        const arke::Look& k = ui::K();
+        pf.text = k.ink; pf.text2 = k.muted; pf.place = k.subtle;
+        D2D1_RECT_F bar = D2D1::RectF(fx0, 0, fx0 + fpw, FIELD_H);
+        br->SetColor(k.overlay);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(bar, arke::R12, arke::R12), br);
+        liquid::Rim(dc, bar, arke::R12, k.dark, 1);
+        if (H > FIELD_H + 1.5f) {
+            D2D1_RECT_F pan = D2D1::RectF(0, FIELD_H + GG_GAP, W, H);
+            br->SetColor(k.overlay);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(pan, arke::R12, arke::R12), br);
+            liquid::Rim(dc, pan, arke::R12, k.dark, 1);
+        }
+        dc->SetTransform(D2D1::Matrix3x2F::Translation(fx0 + 18, 0) * fieldOld);
+    } else
     if (gg) {
         pf.text = D2D1::ColorF(1, 1, 1, 0.96f); pf.text2 = D2D1::ColorF(1, 1, 1, 0.62f); pf.place = D2D1::ColorF(1, 1, 1, 0.50f);
         D2D1_RECT_F bar = D2D1::RectF(fx0, 0, fx0 + fpw, FIELD_H);
@@ -1564,7 +1587,7 @@ void Paint() {
     if (!gg) simbolo::Draw(dc, ModeSymbol(g_mode), D2D1::RectF(20, FIELD_H / 2 - 12, 44, FIELD_H / 2 + 12), br);
     else if (g_query.empty() && g_mode != 0) simbolo::Draw(dc, ModeSymbol(g_mode), D2D1::RectF(13.5f, FIELD_H / 2 - 12, 37.5f, FIELD_H / 2 + 12), br);
     D2D1_RECT_F field = gg ? D2D1::RectF(g_query.empty() && g_mode != 0 ? 58.f : 20.f, 0, fpw - 38, FIELD_H) : D2D1::RectF(56, 0, fpw - 20, FIELD_H);
-    static IDWriteTextFormat* tfFieldGG = ui::Format(22, DWRITE_FONT_WEIGHT_NORMAL);
+    static IDWriteTextFormat* tfFieldGG = ui::Format(ui::ArkeUI() ? 18.f : 22.f, DWRITE_FONT_WEIGHT_NORMAL);
     IDWriteTextFormat* const tfF = gg && tfFieldGG ? tfFieldGG : g_tfField;
     if (g_query.empty() && gg && g_mode == 0) {  // macOS 27: microfone (contorno) a ~50 da borda direita, só com o campo vazio
         float mx = fpw - 50 - 18, my = FIELD_H / 2;
@@ -1628,7 +1651,7 @@ void Paint() {
     if (H > FIELD_H + 1.5f) {
         br->SetColor(p.sep);
         if (gg) {}  // Golden Gate: barra e painel separados, sem divisa
-        else if (liquid::On()) dc->FillRectangle(D2D1::RectF(20, FIELD_H, W - 20, FIELD_H + 1), br);  // Tahoe: divisa solta das bordas
+        else if (LiqOn()) dc->FillRectangle(D2D1::RectF(20, FIELD_H, W - 20, FIELD_H + 1), br);  // Tahoe: divisa solta das bordas
         else dc->FillRectangle(D2D1::RectF(0, FIELD_H, W, FIELD_H + 1), br);
         float listTop = ListTop();
         Layout();
@@ -1656,10 +1679,12 @@ void Paint() {
                 D2D1_RECT_F c = D2D1::RectF(x, cy - ch, x + tw + (gg ? 24 : 26), cy + ch);  // pílulas de 24 de altura (guia, seção 39)
                 if (c.right > W - PAD) break;
                 bool on = g_chip == i + 1;
-                br->SetColor(on ? D2D1::ColorF(p.sel.r, p.sel.g, p.sel.b, 0.85f) : dark ? D2D1::ColorF(1, 1, 1, 0.07f) : D2D1::ColorF(1, 1, 1, 0.38f));
-                dc->FillRoundedRectangle(D2D1::RoundedRect(c, ch, ch), br);
-                if (!on) liquid::Rim(dc, c, ch, dark, 0.6f);
-                Text(dc, chips[i], tfC, c, br, on ? D2D1::ColorF(1, 1, 1, 1) : gg ? p.text : p.text2);
+                const bool ak = ui::ArkeUI();  // Arke: filter buttons (r 8): the wash, the accent when chosen
+                const float cr = ak ? 8.f : ch;
+                br->SetColor(ak ? (on ? ui::K().signal : ui::K().wash) : on ? D2D1::ColorF(p.sel.r, p.sel.g, p.sel.b, 0.85f) : dark ? D2D1::ColorF(1, 1, 1, 0.07f) : D2D1::ColorF(1, 1, 1, 0.38f));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(c, cr, cr), br);
+                if (!on) liquid::Rim(dc, c, cr, dark, 0.6f);
+                Text(dc, chips[i], tfC, c, br, on ? (ak ? ui::K().onSignal : D2D1::ColorF(1, 1, 1, 1)) : gg ? p.text : p.text2);
                 g_chipR.push_back(c);
                 x = c.right + 8;
             }
@@ -1678,8 +1703,8 @@ void Paint() {
         float oy = listTop - g_scrollNow;
         // destaque que desliza entre as linhas
         if (g_sel >= 0 && g_rows[g_sel].type == R_ROW && g_selBot > g_selTop) {
-            br->SetColor(gg ? (ui::Dark() ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(1, 1, 1, 0.30f)) : p.hi);  // Golden Gate: pílula clara
-            float hr = gg ? std::min(22.f, (g_selBot - g_selTop) / 2) : liquid::On() ? std::min(16.f, (g_selBot - g_selTop) / 2) : 9.f;  // Tahoe: destaque em cápsula
+            br->SetColor(gg && !ui::ArkeUI() ? (ui::Dark() ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(1, 1, 1, 0.30f)) : p.hi);  // Golden Gate: pílula clara (Arke: the accent wash)
+            float hr = gg && ui::ArkeUI() ? 8.f : gg ? std::min(22.f, (g_selBot - g_selTop) / 2) : LiqOn() ? std::min(16.f, (g_selBot - g_selTop) / 2) : ui::ArkeUI() ? 8.f : 9.f;  // Tahoe: destaque em cápsula
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(PAD, g_selTop + oy, W - PAD, g_selBot + oy), hr, hr), br);
         }
         for (int i = 0; i < (int)g_rows.size(); i++) {
@@ -1713,7 +1738,7 @@ void Paint() {
             const Result& res = g_res[row.res];
             if (row.type == R_APP) {  // ícone grande e o nome embaixo (duas linhas no máximo)
                 if (gg && row.sect == 8) {  // macOS 27: a linha fina entre os mais usados e o resto
-                    br->SetColor(D2D1::ColorF(1, 1, 1, 0.24f));
+                    br->SetColor(ui::ArkeUI() ? ui::K().line : D2D1::ColorF(1, 1, 1, 0.24f));
                     dc->FillRectangle(D2D1::RectF(18.5f, r.top - 8, W - 18.5f, r.top - 7), br);
                 }
                 if (g_dragging && i == g_press) continue;  // o arrastado vai por cima, no ponteiro
@@ -1778,10 +1803,10 @@ void Paint() {
             }
             bool card = row.type == R_CARD;
             if (card) {  // cartão do melhor resultado: fundo claro e borda fina
-                float cr = liquid::On() ? 20.f : 14.f;
+                float cr = LiqOn() ? 20.f : 14.f;
                 br->SetColor(s ? p.hi : p.card);
                 dc->FillRoundedRectangle(D2D1::RoundedRect(r, cr, cr), br);
-                if (liquid::On()) liquid::Rim(dc, r, cr, ui::Dark(), 0.7f);
+                if (LiqOn()) liquid::Rim(dc, r, cr, ui::Dark(), 0.7f);
                 else {
                 br->SetColor(p.sep);
                 dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 13.5f, 13.5f), br, 1);
@@ -1802,7 +1827,7 @@ void Paint() {
                 if (!sub.empty()) Text(dc, sub, tfS, D2D1::RectF(r.left + 68, r.top + 33, r.right - 14, r.top + 53), br, p.text2);
                 continue;
             }
-            float ic = card ? (liquid::On() ? 38.f : 40.f) : 24.f, cy = (r.top + r.bottom) / 2;
+            float ic = card ? (LiqOn() ? 38.f : 40.f) : 24.f, cy = (r.top + r.bottom) / 2;
             if (card) {  // ícone num círculo, como no cartão do Mac (apps ficam com o ícone deles)
                 if (res.kind != K_APP) {
                     br->SetColor(p.hi);
@@ -1835,12 +1860,15 @@ void Paint() {
     double tp1 = anim::Now();
     struct TimeLog { double t0, &t1; ~TimeLog() { double t2 = anim::Now(); static int n; if (t2 - t0 > 10 && n++ < 60) Log(L"spotlight: quadro lento %.1f ms (desenho %.1f, vidro %.1f)", t2 - t0, t1 - t0, t2 - t1); } } tlog{ tp0, tp1 };
     // o vidro acompanha: mesma altura, opacidade e escala
+    if (g_glass && ui::ArkeUI()) {  // Arke design: no glass behind (the surfaces are drawn opaque above)
+        backdrop::Set(g_back, 0, 0, 0, p.tint);
+    } else
     if (g_glass) {
         // Tahoe: Spotlight é vidro leitoso (branco ~80% no claro), como a cápsula das capturas do macOS 26
         // Tahoe (vídeo do macOS 26): vidro claro e leitoso que pega a cor do fundo (a cápsula fica azulada sobre o azul)
         // Tahoe: medido na tela (guia, seções 52 e 60): escuro 0,19 × fundo + 0,12 (81 % de 0,148); claro 0,26 × fundo
         // + 0,73 (74 % de 0,986): o Spotlight do macOS 26 é quase opaco, o "líquido" fica na borda
-        D2D1_COLOR_F tint = !liquid::On() ? p.tint : ui::Dark() ? D2D1::ColorF(0.148f, 0.148f, 0.155f, 0.81f) : D2D1::ColorF(0.986f, 0.986f, 0.99f, 0.74f);
+        D2D1_COLOR_F tint = !LiqOn() ? p.tint : ui::Dark() ? D2D1::ColorF(0.148f, 0.148f, 0.155f, 0.81f) : D2D1::ColorF(0.986f, 0.986f, 0.99f, 0.74f);
         if (compact && backdrop::Real()) {  // cada peça com a lente dela; os círculos saem da cápsula (e encolhem até sumir)
             float cw = CapEnd(pw);
             std::vector<backdrop::Piece> pcs;
@@ -1868,7 +1896,7 @@ void Paint() {
             std::vector<backdrop::Piece> pcs{ { D2D1::RectF(fx2 * sc, 0, (fx2 + fpw2) * sc, FIELD_H * sc), FIELD_H / 2 * sc } };
             if (H > FIELD_H + 1.5f) pcs.push_back({ D2D1::RectF(0, (FIELD_H + GG_GAP) * sc, W * sc, H * sc), 30 * sc });
             backdrop::SetPieces(g_back, W * sc, H * sc, pcs, tint, 10.f);  // o desfoque segue o controle (mínimo igual ao do Tahoe)
-        } else if (liquid::On() && backdrop::Real()) {  // Tahoe: vidro claro atrás do texto, como o Spotlight do macOS 26
+        } else if (LiqOn() && backdrop::Real()) {  // Tahoe: vidro claro atrás do texto, como o Spotlight do macOS 26
             std::vector<backdrop::Piece> pcs{ { D2D1::RectF(0, 0, pw * sc, H * sc), SpotR(H) * sc } };
             backdrop::SetPieces(g_back, W * sc, H * sc, pcs, tint, 10.f);
         } else backdrop::Set(g_back, pw * sc, H * sc, SpotR(H) * sc, tint);
@@ -1887,7 +1915,7 @@ void Place() {
     GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTOPRIMARY), &mi);
     RECT m = mi.rcMonitor;
     // no Mac (Sequoia) o campo fica a ~22% da altura da tela; no Tahoe a 30 % (guia, seção 39); o painel cresce para baixo
-    int x = m.left + (m.right - m.left - wpx) / 2, y = m.top + (int)((m.bottom - m.top) * (liquid::On() ? 0.30f : 0.22f));
+    int x = m.left + (m.right - m.left - wpx) / 2, y = m.top + (int)((m.bottom - m.top) * (LiqOn() ? 0.30f : 0.22f));
     if (liquid::Leopard()) { x = m.right - wpx - 2; y = m.top + menubar::Height(); }  // Leopard: desce da lupa, na ponta direita
     SetWindowPos(g_wnd, HWND_TOPMOST, x, y, wpx, hpx, SWP_NOACTIVATE);
     SetWindowPos(g_back, g_wnd, x, y, wpx, hpx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1906,7 +1934,7 @@ bool Step() {
         return true;
     };
     bool moving = false;
-    if (liquid::On()) moving |= g_spLuz.Passo(g_spHover.y >= 0 && g_spHover.y < FIELD_H ? g_spHover.x : -1, g_spHover.y >= 0 && g_spHover.y < FIELD_H ? g_spHover.y : -1, dt);
+    if (LiqOn()) moving |= g_spLuz.Passo(g_spHover.y >= 0 && g_spHover.y < FIELD_H ? g_spHover.x : -1, g_spHover.y >= 0 && g_spHover.y < FIELD_H ? g_spHover.y : -1, dt);
     Layout();
     if (g_edit || !g_cellAt.empty()) {  // Apps tremendo: cada célula desliza até o lugar novo
         for (auto& row : g_rows) {
@@ -1921,14 +1949,14 @@ bool Step() {
         moving |= g_edit;  // tremendo: o relógio segue
     }
     {  // a cápsula alarga até o painel (ou volta), junto com a altura
-        float tw = liquid::On() && Compact() && g_reveal ? PillW() : W;  // sem o ponteiro em cima, a cápsula fica comprida
+        float tw = LiqOn() && Compact() && g_reveal ? PillW() : W;  // sem o ponteiro em cima, a cápsula fica comprida
         if (g_pill < 0) g_pill = tw;
         moving |= ease(g_pill, tw, 0.055f);
         moving |= now - g_listIn < 260;  // conteúdo entrando
     }
     float targetH = PanelH();
     float listH = std::max(0.f, targetH - ListTop());
-    if (liquid::Golden()) {
+    if (LiqGolden()) {
         // macOS 27 (vídeo, 5:58,8–5:58,9, quadro a quadro): o painel não cresce; aparece já do tamanho final, esmaecido e
         // desfocado, e fica nítido em ~140 ms. Ao mudar de tamanho (digitando), troca direto
         if (g_h <= FIELD_H + 1.5f && targetH > FIELD_H + 1.5f) g_panelInAt = now + (now - g_openAt < 100 ? 110 : 0);  // ao abrir, a barra vem antes e a lista ~110 ms depois (vídeo)
@@ -1955,7 +1983,7 @@ bool Step() {
     moving |= ease(g_scrollNow, g_scroll, 0.06f);
     if (g_open) {
         moving |= now - g_openAt < 520;  // a mola de abrir assenta
-        if (liquid::On()) moving |= GooAnimating();  // os círculos saindo da cápsula
+        if (LiqOn()) moving |= GooAnimating();  // os círculos saindo da cápsula
     } else if (g_visible) {
         // fechando. Antes este ramo também pegava o Spotlight ABERTO sem o Liquid Glass (Sequoia): a janela
         // sumia no 2º quadro e o relógio de quadros ficava ligado para sempre (11/11/2026, VM com liquid_glass=0)
@@ -2475,13 +2503,13 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_MOUSEMOVE: {
-        if (liquid::On() && g_open) {  // o brilho do círculo sob o ponteiro segue o mouse
+        if (LiqOn() && g_open) {  // o brilho do círculo sob o ponteiro segue o mouse
             D2D1_POINT_2F np = Pt(l);
             bool was = g_spHover.y >= 0 && g_spHover.y < FIELD_H, now = np.y < FIELD_H;
             g_spHover = np;
             if ((was || now) && g_reveal && !GooAnimating()) Animate();  // a luz persegue o ponteiro (Step)
         }
-        if (liquid::On() && g_open && !g_reveal && g_query.empty() && g_mode == 0 && Pt(l).y < FIELD_H + 8) {
+        if (LiqOn() && g_open && !g_reveal && g_query.empty() && g_mode == 0 && Pt(l).y < FIELD_H + 8) {
             // Tahoe: o ponteiro em cima da cápsula solta os círculos (a gosma)
             g_reveal = true;
             g_revealAt = anim::Now();
