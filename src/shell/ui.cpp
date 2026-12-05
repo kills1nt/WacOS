@@ -31,16 +31,25 @@ static bool HasFamily(const wchar_t* name) {
 bool ui::Init() {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d))) return false;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dw))) return false;
-    for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; }
+    if (shell::Setting(L"wacos_ui", L"1") != L"0") { for (auto f : { L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; } }  // Arke's type
+    else for (auto f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) if (HasFamily(f)) { family = f; break; }
     if (!HasFamily(L"Segoe Fluent Icons")) iconFamily = L"Segoe MDL2 Assets";
     Log(L"fonte: %ls, ícones: %ls", family.c_str(), iconFamily.c_str());
     return true;
+}
+
+bool ui::ArkeUI() { return shell::Setting(L"wacos_ui", L"1") != L"0"; }
+
+const arke::Look& ui::K() {
+    std::wstring t = shell::Setting(L"tema", L"auto");
+    return arke::Get(t == L"claro" ? 0 : t == L"escuro" ? 1 : -1);  // auto: Arke's own theme (or Windows' without Arke)
 }
 
 bool ui::Dark() {  // ajuste "tema": auto (segue o Windows), claro ou escuro
     std::wstring t = shell::Setting(L"tema", L"auto");
     if (t == L"claro") return false;
     if (t == L"escuro") return true;
+    if (ArkeUI()) return K().dark;  // auto under the Arke design: the theme Arke shows
     DWORD v = 1, cb = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                  L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &cb);
@@ -293,6 +302,7 @@ std::vector<Clock*> g_clocks;
 
 // ---- Estilo dos ícones do macOS 26 (Aparência > Estilo de ícones e widgets)
 D2D1_COLOR_F ui::Accent() {
+    if (ArkeUI()) return K().signal;  // Arke's accent, made legible for this theme the way Arke does
     static const std::pair<const wchar_t*, UINT32> acc[] = { { L"azul", 0x007AFF }, { L"roxo", 0x953D96 }, { L"rosa", 0xF74F9E }, { L"vermelho", 0xE0383E },
         { L"laranja", 0xF7821B }, { L"amarelo", 0xFCB827 }, { L"verde", 0x62BA46 }, { L"grafite", 0x8C8C8C }, { L"lavanda", 0x98A8D9 } };  // lavanda: a 10ª cor do macOS 27
     std::wstring d = shell::Setting(L"destaque", L"azul");
@@ -784,7 +794,28 @@ void ui::TrimToSquare(UINT& w, UINT& h, std::vector<BYTE>& bgra) {
 }
 
 // Pasta azul (as mesmas cores medidas do Arquivos), com símbolo opcional.
+// Arke design: a place as Arke draws it in its sidebar and on Home: a quiet square on the overlay color with a
+// hairline edge and one line glyph (Segoe Fluent Icons, the closest system set to Arke's icons) in the text color.
+void ui::ArkeTile(ID2D1RenderTarget* rt, D2D1_RECT_F box, wchar_t glyph, bool accent) {
+    const arke::Look& k = K();
+    float S = box.right - box.left, in = S * 0.06f, r = S * 0.24f;
+    D2D1_RECT_F q{ box.left + in, box.top + in, box.right - in, box.bottom - in };
+    ID2D1SolidColorBrush* br = nullptr;
+    rt->CreateSolidColorBrush(accent ? k.signal : k.overlay, &br);
+    rt->FillRoundedRectangle(D2D1::RoundedRect(q, r, r), br);
+    br->SetColor(accent ? arke::Alpha(k.ink, 0.10f) : k.lineStrong);
+    rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(q.left + 0.5f, q.top + 0.5f, q.right - 0.5f, q.bottom - 0.5f), r, r), br, 1.0f);
+    if (glyph) {
+        IDWriteTextFormat* tf = Format(std::round(0.40f * S), DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+        br->SetColor(accent ? k.onSignal : k.ink);
+        rt->DrawTextW(&glyph, 1, tf, q, br);
+        tf->Release();
+    }
+    br->Release();
+}
+
 void ui::DrawFolder(ID2D1RenderTarget* rt, D2D1_RECT_F box, wchar_t glyph) {
+    if (ArkeUI()) { ArkeTile(rt, box, glyph ? glyph : 0xE8B7); return; }
     float S = box.right - box.left, x0 = box.left, y0 = box.top;
     auto R = [&](float a, float b, float c, float d) { return D2D1::RectF(x0 + a * S, y0 + b * S, x0 + c * S, y0 + d * S); };
     float rad = 0.06f * S;
@@ -814,6 +845,16 @@ void ui::DrawFolder(ID2D1RenderTarget* rt, D2D1_RECT_F box, wchar_t glyph) {
 
 // Lixeira: cesto de tela translúcido (vazio) ou com papéis (cheio).
 void ui::DrawTrash(ID2D1RenderTarget* rt, D2D1_RECT_F box, bool full) {
+    if (ArkeUI()) {  // Arke: the Delete glyph; something inside = a small accent dot in the corner
+        ArkeTile(rt, box, 0xE74D);
+        if (full) {
+            float S = box.right - box.left, d = S * 0.09f;
+            ID2D1SolidColorBrush* b = nullptr; rt->CreateSolidColorBrush(K().signal, &b);
+            rt->FillEllipse(D2D1::Ellipse({ box.right - S * 0.22f, box.top + S * 0.22f }, d, d), b);
+            b->Release();
+        }
+        return;
+    }
     float S = box.right - box.left, cx = (box.left + box.right) / 2;
     float top = box.top + 0.14f * S, bottom = box.bottom - 0.04f * S;
     float wt = 0.62f * S, wb = 0.50f * S;

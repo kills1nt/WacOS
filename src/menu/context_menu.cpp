@@ -35,6 +35,7 @@
 #include <windows.ui.composition.interop.h>
 #include "../comum/idioma.h"
 #include "../comum/vidro.h"
+#include "../comum/arke.h"  // the Arke look (Arke design = wacos_ui)
 #pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "CoreMessaging.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -599,13 +600,13 @@ static bool Selectable(const MItem& m) { return !m.sep && !m.header && !m.search
 // com a coluna de ícones (SF Symbol 13×15 em x 16), atalho terminando 8 antes da borda, destaque em cápsula de
 // raio ~8. Bolinhas das etiquetas: 12 a cada 20, numa linha de 22.
 static float SepH() { return Tahoe() ? 11.f : M::SEP_H; }
-static float ItemH() { return Wac() ? 32.f : Tahoe() ? 24.f : M::ITEM_H; }
-static float PadY() { return Wac() ? 6.f : Golden() ? 5.5f : Tahoe() ? 5.f : M::PAD_Y; }
-static float Inset() { return Wac() ? 6.f : Golden() ? 5.5f : M::INSET; }
+static float ItemH() { return Wac() ? 30.f : Tahoe() ? 24.f : M::ITEM_H; }  // Arke: menu rows of 30
+static float PadY() { return Wac() ? 4.f : Golden() ? 5.5f : Tahoe() ? 5.f : M::PAD_Y; }
+static float Inset() { return Wac() ? 4.f : Golden() ? 5.5f : M::INSET; }  // Arke menu_inset: 12 - 4 = the rows' 8
 const float SEARCH_H = 40;
 const float DOT_D = 12, DOT_PITCH = 20, DOT_ROW_H = 22, ICON_CX = 23, ICON_TEXT_L = 34;
 static float IconCx() { return Wac() ? 24.f : Golden() ? 23.f : Tahoe() ? 22.5f : ICON_CX; }   // ícone 13 de largura começando em x 16
-static float HotR() { return Golden() ? 7.f : Tahoe() ? 8.f : M::RADIUS; }
+static float HotR() { return Wac() ? 8.f : Golden() ? 7.f : Tahoe() ? 8.f : M::RADIUS; }
 
 // Bolinha da fileira sob o x (pixels da janela) ou -1
 static int DotAt(const Level& L, const MItem& m, float x) {
@@ -625,7 +626,7 @@ static winrt::Windows::System::DispatcherQueueController g_wdq{ nullptr };
 static ID2D1Device* g_wd2d;
 static bool g_wcTried, g_wcOk;
 const float CARD_R_TAHOE = 12;  // raio do canto do menu (DIP)
-#define CARD_R (Wac() ? 14.f : Golden() ? 11.f : CARD_R_TAHOE)  // macOS 27: 11 (medido)
+#define CARD_R (Wac() ? 12.f : Golden() ? 11.f : CARD_R_TAHOE)  // Arke: floating surfaces r_12  // macOS 27: 11 (medido)
 
 static bool CompReady() {
     if (g_wcTried) return g_wcOk;
@@ -1125,10 +1126,28 @@ static void DrawLevel(Session& s, int li) {
     rt->CreateSolidColorBrush(dkT ? D2D1::ColorF(1, 1, 1, 0.45f) : D2D1::ColorF(0, 0, 0, 0.45f), &hdr);
     rt->CreateSolidColorBrush(MenuAccent(dk), &accent);
     rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &white);
+    const bool ark = Wac();
+    ID2D1SolidColorBrush* hotFill = accent;  // Arke: rows hover on the ink wash and keep their text color
+    ID2D1SolidColorBrush* iconBr = nullptr;
+    if (ark) {
+        const arke::Look& k = arke::Get(dk ? 1 : 0);
+        bg = arke::Alpha(k.overlay, 0.98f);
+        text->SetColor(k.ink); dim->SetColor(k.subtle); sep->SetColor(k.line); hdr->SetColor(k.muted);
+        accent->SetColor(k.signal);
+        rt->CreateSolidColorBrush(k.washStrong, &hotFill);
+        rt->CreateSolidColorBrush(k.muted, &iconBr);
+    }
 
     if (!L.comp) rt->BeginDraw();
     rt->Clear(bg);
     float W = L.rects.empty() ? 0 : L.rects[0].right;
+    if (ark) {  // Arke: one hairline inside the edge (elev_2), no glass light
+        D2D1_SIZE_F sz = L.comp ? D2D1::SizeF(L.mw, L.mh) : rt->GetSize();
+        float rr = (L.comp ? CARD_R : 8) * sc;
+        ID2D1SolidColorBrush* edge = nullptr;
+        rt->CreateSolidColorBrush(arke::Get(dk ? 1 : 0).lineStrong, &edge);
+        if (edge) { rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f * sc, 0.5f * sc, sz.width - 0.5f * sc, sz.height - 0.5f * sc), rr - 0.5f * sc, rr - 0.5f * sc), edge, sc); edge->Release(); }
+    } else
     if (Tahoe()) {  // Liquid Glass: borda escurecida e brilho especular nos cantos (comum/vidro.h)
         D2D1_SIZE_F sz = L.comp ? D2D1::SizeF(L.mw, L.mh) : rt->GetSize();
         vidro::Borda(rt, D2D1::RectF(0, 0, sz.width, sz.height), (L.comp ? CARD_R : 8) * sc, sc, dk);
@@ -1168,8 +1187,8 @@ static void DrawLevel(Session& s, int li) {
         }
         if (m.search) {  // rounded field with a magnifier; the typed query or a dim placeholder
             D2D1_RECT_F fr = D2D1::RectF(Inset() * sc, r.top + 2 * sc, W - Inset() * sc, r.bottom - 6 * sc);
-            sep->SetOpacity(dk ? 0.6f : 0.5f);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(fr, 9 * sc, 9 * sc), sep);
+            sep->SetOpacity(ark ? 1.f : dk ? 0.6f : 0.5f);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(fr, (ark ? 8.f : 9.f) * sc, (ark ? 8.f : 9.f) * sc), ark ? hotFill : sep);
             sep->SetOpacity(1);
             if (L.tfIcon) rt->DrawTextW(L"\xE721", 1, L.tfIcon, D2D1::RectF((IconCx() - 10) * sc, fr.top, (IconCx() + 10) * sc, fr.bottom), dim);
             const std::wstring& q = g_ses ? g_ses->query : std::wstring();
@@ -1197,19 +1216,19 @@ static void DrawLevel(Session& s, int li) {
         } else
         if (hot && !m.disabled) {
             D2D1_ROUNDED_RECT rr{ D2D1::RectF(Inset() * sc, r.top, W - Inset() * sc, r.bottom), HotR() * sc, HotR() * sc };
-            rt->FillRoundedRectangle(rr, accent);
+            rt->FillRoundedRectangle(rr, hotFill);
         }
-        ID2D1SolidColorBrush* fg = m.disabled ? dim : (hot ? white : text);
+        ID2D1SolidColorBrush* fg = m.disabled ? dim : (hot && !ark ? white : text);
         rt->DrawTextW(m.label.c_str(), (UINT32)m.label.size(), L.tf, tr, fg, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (!m.shortcut.empty()) {
             float sw = TextWidth(L.tf, m.shortcut);
             D2D1_RECT_F sr = D2D1::RectF(W - L.textR - sw, r.top, W - L.textR + 2 * sc, r.bottom);
-            rt->DrawTextW(m.shortcut.c_str(), (UINT32)m.shortcut.size(), L.tf, sr, (hot && !m.disabled) ? white : dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            rt->DrawTextW(m.shortcut.c_str(), (UINT32)m.shortcut.size(), L.tf, sr, (hot && !m.disabled && !ark) ? white : dim, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         float cy = (r.top + r.bottom) / 2;
         if (m.icon && !m.checked && L.tfIcon) {  // ícone do Tahoe na coluna da esquerda
             wchar_t g[2] = { m.icon, 0 };
-            rt->DrawTextW(g, 1, L.tfIcon, D2D1::RectF((IconCx() - 10) * sc, r.top, (IconCx() + 10) * sc, r.bottom), fg);
+            rt->DrawTextW(g, 1, L.tfIcon, D2D1::RectF((IconCx() - 10) * sc, r.top, (IconCx() + 10) * sc, r.bottom), ark && iconBr && !m.disabled ? iconBr : fg);  // Arke: icons muted
         }
         if (m.swatch && !m.checked) {  // amostra de cor: quadradinho de 12 com canto 3 e contorno fino
             D2D1_ROUNDED_RECT sw{ D2D1::RectF((IconCx() - 6) * sc, cy - 6 * sc, (IconCx() + 6) * sc, cy + 6 * sc), 3 * sc, 3 * sc };
@@ -1246,6 +1265,8 @@ static void DrawLevel(Session& s, int li) {
     }
     if (L.comp) {
         for (auto* b : { text, dim, sep, hdr, accent, white }) b->Release();
+        if (hotFill != accent) hotFill->Release();
+        if (iconBr) iconBr->Release();
         cdc->PopAxisAlignedClip();
         cdc->Release();
         csi->EndDraw();
@@ -1253,6 +1274,8 @@ static void DrawLevel(Session& s, int li) {
     }
     HRESULT hr = rt->EndDraw();
     for (auto* b : { text, dim, sep, hdr, accent, white }) b->Release();
+    if (hotFill != accent) hotFill->Release();
+    if (iconBr) iconBr->Release();
     if (FAILED(hr)) {
         Log(L"  aviso: EndDraw falhou (hr=0x%08X), repintando", (unsigned)hr);
         L.rt->Release(); L.rt = nullptr;
@@ -1543,7 +1566,10 @@ static HRESULT InvokeCmd(HWND h, ShellMenu& sm, UINT cmd, POINT pt, const std::w
 static void PickFont() {
     IDWriteFontCollection* fc = nullptr;
     if (FAILED(g_dw->GetSystemFontCollection(&fc))) return;
-    for (const wchar_t* f : { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI" }) {  // SF Pro só se instalada
+    static const wchar_t* const macFams[] = { L"SF Pro Text", L"Inter", L"Segoe UI Variable Text", L"Segoe UI", nullptr };
+    static const wchar_t* const arkeFams[] = { L"Segoe UI Variable Text", L"Segoe UI", nullptr };  // Arke's type
+    for (const wchar_t* const* p = Wac() ? arkeFams : macFams; *p; p++) {  // SF Pro só se instalada
+        const wchar_t* f = *p;
         UINT32 idx; BOOL exists = FALSE;
         fc->FindFamilyName(f, &idx, &exists);
         if (exists) { g_font = f; break; }

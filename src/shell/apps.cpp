@@ -277,7 +277,9 @@ void apps::Load(const std::wstring& finderExe) {
     g_finderExe = finderExe;
     list.clear();
     App fin;
-    fin.id = Lower(finderExe); fin.exe = fin.id; fin.launch = finderExe; fin.name = L"Finder";
+    // the file manager item, first in the Dock: Arke (or the Explorer without it)
+    fin.id = Lower(finderExe); fin.exe = fin.id; fin.launch = finderExe;
+    fin.name = fin.id.size() >= 8 && fin.id.compare(fin.id.size() - 8, 8, L"arke.exe") == 0 ? L"Arke" : L"Explorer";
     fin.pinned = fin.finder = true;
     list.push_back(fin);
 
@@ -538,49 +540,6 @@ static void AvisarIconeMudou() {
 void apps::ChooseIcon(const std::wstring& name, const std::wstring& exe) {
     // numa thread própria (STA): a janela de Abrir é modal e a interface do Shell não pode parar (o vigia o reiniciaria)
     std::thread([name, exe] {
-        // Primeiro o Finder em modo escolher (a janela de Abrir do Mac, issue #8): o mesmo exe que atende o
-        // Abrir/Salvar dos outros programas; ele passa o pedido para a reserva e devolve 0 = escolheu.
-        // Sem o Finder (ou se ele não abrir), cai na janela de Abrir do Windows, como antes.
-        std::wstring finder = shell::dir + L"\\" EXE_FINDER;
-        if (GetFileAttributesW(finder.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            wchar_t tmp[MAX_PATH], res[MAX_PATH];
-            GetTempPathW(MAX_PATH, tmp);
-            GetTempFileNameW(tmp, L"ico", 0, res);
-            PWSTR pics = nullptr; std::wstring start;
-            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics))) { start = pics; CoTaskMemFree(pics); }
-            auto q = [](const std::wstring& s) { return L"\"" + s + L"\""; };
-            std::wstring tipos = std::wstring(Tr(L"Imagens")) + L"|*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic||" +
-                                 Tr(L"Ícones e programas") + L"|*.ico;*.exe;*.dll";
-            std::wstring cmd = q(finder) + L" " + q(start) + L" --escolher abrir --tipos " + q(tipos) + L" --tipo 0 --ok " + q(Tr(L"Escolher")) +
-                               L" --resultado " + q(res);
-            STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
-            if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-                AllowSetForegroundWindow(pi.dwProcessId);
-                CloseHandle(pi.hThread);
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
-                CloseHandle(pi.hProcess);
-                std::wstring path;
-                if (code == 0) {
-                    FILE* f = nullptr;
-                    if (!_wfopen_s(&f, res, L"r, ccs=UTF-8") && f) {
-                        wchar_t line[2048];
-                        while (path.empty() && fgetws(line, 2048, f)) {
-                            std::wstring l = line;
-                            while (!l.empty() && (l.back() == L'\n' || l.back() == L'\r')) l.pop_back();
-                            if (!l.empty() && l.rfind(L"tipo=", 0) != 0) path = l;
-                        }
-                        fclose(f);
-                    }
-                }
-                DeleteFileW(res);
-                Log(L"ícone próprio: Finder escolher terminou (%lu)%ls", code, path.empty() ? L"" : L", arquivo escolhido");
-                if (!path.empty() && SaveCustomIcon(name, exe, path)) AvisarIconeMudou();
-                return;
-            }
-            DeleteFileW(res);
-            Log(L"ícone próprio: Finder não abriu (%lu); janela do Windows", GetLastError());
-        }
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         IFileOpenDialog* dlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
@@ -636,7 +595,8 @@ void apps::ReloadIcons() {
 
 static std::wstring PackIconFor(const App& a) {
     // ícone escolhido pelo usuário (acima) vem antes de tudo
-    if (std::wstring own = apps::CustomIcon(a.finder ? L"Finder" : a.name, a.finder ? L"" : (a.exe.empty() ? a.id : a.exe)); !own.empty()) return own;
+    if (std::wstring own = apps::CustomIcon(a.name, a.exe.empty() ? a.id : a.exe); !own.empty()) return own;
+    if (ui::ArkeUI()) return L"";  // Arke design: apps keep their own Windows icons (no macOS icon pack)
     static std::map<std::wstring, std::wstring> pack;  // nome normalizado -> arquivo
     static int loaded = -1;  // tema com que a lista foi montada (Tahoe usa icones\tahoe antes do Sequoia)
     int tema = liquid::Leopard() ? 3 : liquid::Golden() ? 2 : liquid::On() ? 1 : 0;  // Golden Gate usa icones\goldengate antes do Tahoe; Leopard, icones\leopard antes do Sequoia
@@ -663,7 +623,7 @@ static std::wstring PackIconFor(const App& a) {
         }
     }
     if (pack.empty()) return L"";
-    if (a.finder) return pack.count(L"finder") ? pack[L"finder"] : L"";
+    if (a.finder) return L"";  // Arke keeps its own icon
     static const std::map<std::wstring, std::wstring> alias = {
         { L"msedge", L"edge" }, { L"code", L"vscode" }, { L"winword", L"word" }, { L"powerpnt", L"powerpoint" },
         { L"chrome", L"googlechrome" }, { L"notepad", L"textedit" }, { L"mspaint", L"paint" }, { L"calculatorapp", L"calculator" }, { L"calculadora", L"calculator" },
@@ -692,7 +652,6 @@ void apps::EnsureIcon(App& a, int px) {
     if (!a.icon.empty() && (a.mac || (int)std::max(a.iw, a.ih) >= px)) return;
     std::wstring png = PackIconFor(a);
     if (!png.empty() && ui::LoadPng(png, a.iw, a.ih, a.icon)) { a.mac = true; return; }
-    if (a.finder) return;
     if (!ui::ShellImage(a.launch, px, a.iw, a.ih, a.icon, true))
         if (!ui::ShellImage(a.launch, px, a.iw, a.ih, a.icon, false) && !a.exe.empty())
             ui::ShellImage(a.exe, px, a.iw, a.ih, a.icon, true);
@@ -1214,5 +1173,5 @@ void apps::ShowInFinder(const App& a) {
         std::wstring aumid; ReadLink(a.launch, target, aumid);
     }
     if (target.empty()) target = a.launch;
-    ShellExecuteW(nullptr, L"open", g_finderExe.c_str(), (L"\"" + target + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    shell::AbrirFinder(target);  // Arke, with the file selected
 }

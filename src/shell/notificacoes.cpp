@@ -709,7 +709,7 @@ ID2D1Bitmap* IconFor(ID2D1DeviceContext* dc, const Group& g) {
     for (auto& a : apps::list) {
         bool same = !_wcsicmp(a.name.c_str(), g.app.c_str()) || !_wcsicmp(a.id.c_str(), (L"aumid:" + g.aumid).c_str()) ||
                     (!exe.empty() && a.exe.size() >= exe.size() && !_wcsicmp(a.exe.c_str() + a.exe.size() - exe.size(), exe.c_str()));
-        if (same) { own = apps::CustomIcon(a.finder ? L"Finder" : a.name, a.finder ? L"" : (a.exe.empty() ? a.id : a.exe)); break; }
+        if (same) { own = apps::CustomIcon(a.name, a.exe.empty() ? a.id : a.exe); break; }
     }
     if (own.empty()) own = apps::CustomIcon(g.app, exe);
     bool ok = !own.empty() && ui::LoadPng(own, w, h, px);

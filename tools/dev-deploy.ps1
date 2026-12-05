@@ -8,7 +8,7 @@ $src  = Join-Path $root 'bin'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\WacOS'
 if (-not (Test-Path "$dest\bin\WacOSShell.exe")) { throw "WacOS is not installed in $dest (install the release package first)" }
 
-$progs = 'WacOSShell.exe', 'WacOSFinder.exe', 'WacOSSettings.exe', 'WacOSActivityMonitor.exe', 'WacOSTerminal.exe',
+$progs = 'WacOSShell.exe', 'WacOSSettings.exe', 'WacOSActivityMonitor.exe', 'WacOSTerminal.exe',
          'WacOSCalculator.exe', 'WacOSNotes.exe', 'WacOSScreenshot.exe', 'WacOSPreview.exe', 'WacOSReminders.exe',
          'WacOSCalendar.exe', 'WacOSTextEdit.exe', 'WacOSClock.exe', 'WacOSWeather.exe', 'WacOSContacts.exe',
          'WacOSPhotos.exe', 'WacOSTimeMachine.exe', 'WacOSMusic.exe', 'WacOSQuickTime.exe', 'WacOSForceQuit.exe',

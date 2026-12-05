@@ -374,7 +374,6 @@ void LoadApps() {
     struct Own { const wchar_t* exe; const wchar_t* name; const wchar_t* words; };
     static const Own own[] = {
         { EXE_SETTINGS, L"Ajustes do Sistema", L"ajustes settings system settings configuracoes preferencias opcoes painel de controle" },
-        { EXE_FINDER, L"Finder", L"arquivos explorador explorer pastas files gerenciador de arquivos" },
         { EXE_MONITOR, L"Monitor de Atividade", L"activity monitor gerenciador de tarefas task manager processos" },
         { EXE_TERMINAL, L"Terminal", L"prompt cmd powershell console linha de comando" },
         { EXE_NOTES, L"Notas", L"notes anotacoes bloco" },
@@ -2032,7 +2031,7 @@ void Close(bool restore = false) {
 void ShowInFinder(const std::wstring& path) {
     for (auto& a : apps::list)
         if (a.finder) { ShellExecuteW(nullptr, L"open", a.launch.c_str(), (L"\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL); return; }
-    ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    shell::AbrirFinder(path);  // Arke, with it selected
 }
 
 void Open(int row, bool reveal) {
@@ -2577,7 +2576,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // "Mostrar no Finder" (abrir o local do arquivo), como no menu do Spotlight do Mac
         bool onDisk = path.find(L":\\") != std::wstring::npos;
         std::vector<ctxmenu::Item> extra;
-        if (onDisk) extra.push_back({ Tr(L"Mostrar no Finder"), 1, false, false, false, L"Ctrl+Enter", {}, 0xE838 });
+        if (onDisk) extra.push_back({ Tr(L"Mostrar no Arke"), 1, false, false, false, L"Ctrl+Enter", {}, 0xE838 });
         if (r.kind == K_APP && g_mode == 1) extra.push_back({ Tr(L"Ocultar do Launchpad"), 2, false, false, false, L"", {}, 0xED1A });  // painel Apps
         if (!extra.empty()) ctxmenu::ExtraNext(extra);
         auto res = ctxmenu::Show(h, sp, folder, { path }, GetKeyState(VK_SHIFT) < 0);

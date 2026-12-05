@@ -10,7 +10,6 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 # nome do arquivo | descrição (Gerenciador de Tarefas) | PNG do pacote
 $itens = @(
     'WacOSShell|WacOS (Menu Bar, Dock and Spotlight)|Launchpad.png',
-    'WacOSFinder|Finder|Finder.png',
     'WacOSSettings|System Settings|Settings.png',
     'WacOSActivityMonitor|Activity Monitor|Activity Monitor.png',
     'WacOSTerminal|Terminal|Terminal.png',

@@ -579,9 +579,6 @@ static void TurnShellOff() {
     if (r != IDOK) return;
     SetShellAutoStart(false);
     g_autoStart = 0;
-    RunHidden(L"\"" + BinDir() + L"\\WacOSFinder.exe\" --padrao off --quieto");  // pastas voltam para o Explorador
-    SetSetting(L"finder_padrao", L"0");
-    SetSetting(L"finder_volta", L"1");  // o Shell, ao abrir de novo, religa o Finder (issue #1: o Win+E ficava no Explorador)
     if (HWND h = FindWindowW(L"ShellMensagens", nullptr)) PostMessageW(h, WM_HOTKEY, 1, 0);  // o mesmo do "sair do Shell"
 }
 
@@ -637,11 +634,6 @@ Page Geral() {
                            Uri(L"Histórico de Arquivos", L"control.exe /name Microsoft.FileHistory", 0xE81C, C_GREEN),
                            Uri(L"Transferir ou Redefinir", L"ms-settings:recovery", 0xE777, C_GRAY) }));
     p.groups.push_back(G({ Toggle(L"Abrir ao entrar no Windows", [] { return ShellAutoStartCached(); }, [](bool on) { SetShellAutoStartAsync(on); }),
-                           Toggle(L"Abrir pastas no Finder", [] { return Setting(L"finder_padrao", L"1") == L"1"; },
-                                  [](bool on) {
-                                      SetSetting(L"finder_padrao", on ? L"1" : L"0");
-                                      RunHidden(L"\"" + BinDir() + L"\\WacOSFinder.exe\" --quieto --padrao " + (on ? L"on" : L"off"));
-                                  }, L"Downloads do navegador, \"Mostrar na pasta\" e o Win+E também"),
                            // Só o Dock e a barra de menus (modo=dock, shell::SoDock): o resto fica com o Windows. Pastas voltam ao
                            // Explorador (o "Abrir pastas no Finder" de antes é guardado e volta no modo completo). Reinicia o Shell.
                            Popup(L"Modo do WacOS", { L"Completo", L"Só o Dock e a barra de menus" },
@@ -649,14 +641,6 @@ Page Geral() {
                                  [](int i) {
                                      bool dock = i == 1;
                                      if (dock == (Setting(L"modo", L"completo") == L"dock")) return;
-                                     if (dock) {
-                                         SetSetting(L"finder_padrao_antes", Setting(L"finder_padrao", L"1"));
-                                         SetSetting(L"finder_padrao", L"0");
-                                         RunHidden(L"\"" + BinDir() + L"\\WacOSFinder.exe\" --quieto --padrao off");
-                                     } else if (Setting(L"finder_padrao_antes", L"1") == L"1") {
-                                         SetSetting(L"finder_padrao", L"1");
-                                         RunHidden(L"\"" + BinDir() + L"\\WacOSFinder.exe\" --quieto --padrao on");
-                                     }
                                      SetSetting(L"modo", dock ? L"dock" : L"completo");
                                      static UINT msg = RegisterWindowMessageW(L"ShellReiniciar");
                                      HWND sh = FindWindowExW(HWND_MESSAGE, nullptr, L"ShellMensagens", nullptr);
@@ -1662,9 +1646,6 @@ Page MesaDock() {
                                  [] { std::wstring v = Setting(L"clique_mostra_mesa", L"palco"); return v == L"1" ? 0 : v == L"0" ? 2 : 1; },
                                  [](int i) { SetSetting(L"clique_mostra_mesa", i == 0 ? L"1" : i == 2 ? L"0" : L"palco"); }) }, L"Área de Trabalho"));
     p.groups.push_back(G({ Toggle(L"Arrastar janelas para as bordas da tela para organizar", [] { return sys::SnapEnabled(); }, [](bool on) { sys::SetSnapEnabled(on); }),
-                           // issue #4: como no Mac, o Finder fica no Alt+Tab mesmo sem janela; desligado, só com janela aberta
-                           Toggle(L"Mostrar o Finder no Alt+Tab mesmo sem janelas", [] { return Setting(L"seletor_finder", L"1") != L"0"; },
-                                  [](bool v) { SetSetting(L"seletor_finder", v ? L"1" : L"0"); }),
                            // "Botões do Mac nos apps com barra própria" (barra_mac_propria) sai daqui enquanto está em testes (build-25)
                            Uri(L"Navegador padrão", L"ms-settings:defaultapps") }, L"Janelas"));
     // Organizador Visual (Stage Manager): só o app da frente na tela, os outros numa faixa à esquerda

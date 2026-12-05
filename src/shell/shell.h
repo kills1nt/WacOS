@@ -12,6 +12,7 @@
 #include <functional>
 #include "../comum/idioma.h"
 #include "../comum/vsync.h"  // animation timers in step with the display (144/165 Hz)
+#include "../comum/arke.h"   // the Arke look (theme, accent, palette) the shell follows
 #include <cstdio>
 
 struct IDXGISwapChain1;
@@ -56,6 +57,8 @@ extern std::wstring family;       // SF Pro Text / Inter / Segoe UI
 extern std::wstring iconFamily;   // Segoe Fluent Icons / MDL2
 bool Init();
 bool Dark();                      // tema escuro (ajuste "tema" ou o do Windows)
+bool ArkeUI();                    // the Arke design (wacos_ui, on by default): flat Arke surfaces, Segoe UI Variable, no glass
+const arke::Look& K();            // the current Arke colors (Arke's theme and accent; the shell's "tema" wins when set)
 float Scale(HWND h);              // DPI / 96
 
 // Superfície: desenhe em DIPs entre Begin e End.
@@ -132,6 +135,7 @@ bool LoadPhoto(const std::wstring& path, UINT maxSide, UINT& w, UINT& h, std::ve
 std::wstring PackIcon(const std::wstring& name);  // "icones\sequoia\<nome>.png" se existir, senão ""
 
 void DrawFolder(ID2D1RenderTarget* rt, D2D1_RECT_F box, wchar_t glyph);   // pasta azul do Arquivos
+void ArkeTile(ID2D1RenderTarget* rt, D2D1_RECT_F box, wchar_t glyph, bool accent = false);  // Arke design: a square with one line glyph
 void DrawTrash(ID2D1RenderTarget* rt, D2D1_RECT_F box, bool full);          // lixeira de tela
 }
 
@@ -634,10 +638,11 @@ bool SoDock();
 // nao e administrador); o pedido pelo menu de sistema dela (WM_SYSCOMMAND) passa.
 inline void Restaurar(HWND h) { ShowWindow(h, SW_RESTORE); if (IsIconic(h)) PostMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0); }
 int RodarNativo(HINSTANCE dll, const std::wstring& dirBin, const std::wstring& logPath);
-// abre o Finder com estes argumentos: no nativo, no Finder de dentro do explorer (MacFinder.dll); senão o WacOSFinder.exe
+// Arke (github.com/Koimsurai/Arke) is the file manager: opens a folder, a shell: page or a file (shown selected
+// in its folder) there; empty = a new Arke window. Without Arke installed, the Windows Explorer.
 void AbrirFinder(const std::wstring& args);
-// abre o Finder com estes argumentos: no nativo, no Finder de dentro do explorer (MacFinder.dll); senão o WacOSFinder.exe
-void AbrirFinder(const std::wstring& args);
+std::wstring ArkeExe();         // arke.exe of this machine ("" = not installed)
+std::wstring FileManagerExe();  // arke.exe, or explorer.exe without Arke
 DWORD SemProprio();             // WINEVENT_SKIPOWNPROCESS fora do modo nativo (no nativo, o processo é o explorer)
 bool Nossa(HWND h);             // janela do próprio Shell (no nativo: só as criadas pelo Shell, não as do explorer)
 extern HINSTANCE inst;

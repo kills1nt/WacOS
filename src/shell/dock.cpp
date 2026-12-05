@@ -66,7 +66,7 @@ const DWORD ACR_DARK = 0x401E1C1C, ACR_LIGHT = 0x40F6F6F6;  // AABBGGRR
 #define SEP_W (g_tile * (TAHOE_DOCK ? 0.484f : LEO_DOCK ? 0.80f : 0.40f))  // Leopard: o vão largo da faixa zebrada (~0,85 ícone na captura)
 // Leopard (comparado com as fotos de referência): passo de ~1,17 ícone entre os desenhos
 #define SLOT (g_tile * (TAHOE_DOCK ? 1.0625f : LEO_DOCK ? 1.17f : 1.076f) + g_espaco)  // Leopard: passo de ~1,17 ícone (medido nas fotos de referência do usuário)
-#define DOCK_RADIUS (g_raioPct >= 0 ? (g_tile + PAD_TOP + PAD_BOTTOM) * 0.5f * g_raioPct : g_tile * (shell::Setting(L"wacos_ui", L"1") != L"0" ? 0.36f : TAHOE_DOCK ? 0.40f : 0.28f))  // WacOS: 18 at 48  // Tahoe: 0,5 A (medido); Sequoia: 0,3 A
+#define DOCK_RADIUS (g_raioPct >= 0 ? (g_tile + PAD_TOP + PAD_BOTTOM) * 0.5f * g_raioPct : g_tile * (ui::ArkeUI() ? 0.25f : TAHOE_DOCK ? 0.40f : 0.28f))  // Arke: 12 at 48 (its floating surfaces)  // Tahoe: 0,5 A (medido); Sequoia: 0,3 A
 const float ART_PACK_0 = 1.0f;   // PNGs do pacote: já têm a margem do Mac (desenho = 80%)
 const float ART_WIN_0 = 0.80f;   // ícones do Windows (recortados): mesmo corpo visual
 // Leopard: o desenho do ícone ocupa o espaço inteiro (no 10.5 os ícones quase se encostam, sem a margem de hoje)
@@ -424,6 +424,7 @@ void Layout() {
 
 // Ícone do pacote do Sequoia por nome (Downloads, Lixeira), em cache por render target.
 ID2D1Bitmap* PackBitmap(ID2D1RenderTarget* rt, const std::wstring& name) {
+    if (ui::ArkeUI()) return nullptr;  // Arke design: no macOS icon pack (Downloads, Trash, Launchpad are Arke tiles)
     if (g_bmpRt != rt) { for (auto& [k, b] : g_bmps) if (b) b->Release(); g_bmps.clear(); g_bmpRt = rt; }
     // Tahoe: estilo dos ícones na chave — só para apps (o Launchpad/Apps); a pasta Downloads e a Lixeira ficam como são
     // (como no macOS 26, o estilo Transparente/Tingido não muda as pastas nem a Lixeira do Dock)
@@ -593,8 +594,8 @@ void MenusPorCima() {
 // nome do .exe (chrome.png, discord.png) ou o nome do app como aparece no Dock (Google Chrome.png). Vale como os do
 // pacote do Mac (o desenho já tem a margem). Vazio = sem ícone próprio.
 // Desde a build-18 também pelo botão direito no app > Opções > Alterar Ícone… (apps.cpp, vale no Launchpad e no Alt+Tab).
-std::wstring IconName(const App& a) { return a.finder ? L"Finder" : a.name; }
-std::wstring IconExe(const App& a) { return a.finder ? L"" : a.exe.empty() ? a.id : a.exe; }
+std::wstring IconName(const App& a) { return a.name; }
+std::wstring IconExe(const App& a) { return a.exe.empty() ? a.id : a.exe; }
 std::wstring CustomIconPath(const App& a) { return apps::CustomIcon(IconName(a), IconExe(a)); }
 std::map<std::wstring, bool> g_customIcon;  // app -> tem ícone próprio (desenhado como os do pacote)
 
@@ -727,7 +728,7 @@ void PaintBack() {
         // no escuro (39 % de um cinza 0,28 por cima do fundo desfocado); no claro a média sobe ~0,11 (cinza 0,56)
         if (TAHOE_DOCK) tint = dark ? D2D1::ColorF(0.28f, 0.28f, 0.29f, 0.39f) : D2D1::ColorF(0.56f, 0.56f, 0.57f, 0.39f);
         // WacOS design: a deeper smoked glass, like the window Mica (icons read better, less "bubble")
-        if (shell::Setting(L"wacos_ui", L"1") != L"0") tint = dark ? D2D1::ColorF(0.11f, 0.105f, 0.125f, 0.62f) : D2D1::ColorF(0.96f, 0.955f, 0.97f, 0.58f);
+        if (ui::ArkeUI()) tint = arke::Alpha(ui::K().surface, 0.94f);  // Arke: its paper color, nearly solid (no glass)
         // (16-17/11/2026: a tinta preta do Dock foi desfeita a pedido; o filtro do Transparente é só nos ícones)
         // Personalizar o Dock: cor (clara, escura ou a de destaque) e quanto a tinta cobre o desfoque
         if (g_vidroCor == 1) tint = D2D1::ColorF(0.97f, 0.97f, 0.98f, tint.a);
@@ -973,11 +974,13 @@ void Paint() {
     // quase transparente: só para o fundo do Dock receber o clique
     rt->FillRoundedRectangle(D2D1::RoundedRect(g_bg, rad, rad), br);
     float px = 1 / sc;
-    if (shell::Setting(L"wacos_ui", L"1") != L"0") {  // WacOS design: a hairline edge and a faint top light, like the mockup
-        br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.10f) : D2D1::ColorF(0, 0, 0, 0.08f));
+    if (ui::ArkeUI()) {  // Arke's floating edge (elev_2): a dark outline outside (dark theme) and the ink hairline inside
+        if (dark) {
+            br->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_bg.left - px / 2, g_bg.top - px / 2, g_bg.right + px / 2, g_bg.bottom + px / 2), rad + px / 2, rad + px / 2), br, px);
+        }
+        br->SetColor(ui::K().line);
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(g_bg.left + px / 2, g_bg.top + px / 2, g_bg.right - px / 2, g_bg.bottom - px / 2), rad - px / 2, rad - px / 2), br, px);
-        br->SetColor(D2D1::ColorF(1, 1, 1, dark ? 0.06f : 0.35f));
-        rt->DrawLine({ g_bg.left + rad, g_bg.top + 1.5f * px }, { g_bg.right - rad, g_bg.top + 1.5f * px }, br, px);
     }
     // bordas do vidro (como no Sequoia): 1 px escuro por fora, 1 px claro logo por dentro
     // (com o Liquid Glass quem desenha o contorno especular é o próprio vidro, em backdrop.cpp)
@@ -1096,8 +1099,7 @@ void Paint() {
             float bs = s2 * 0.40f;  // ícone do app, no canto de baixo à direita
             D2D1_RECT_F br2{ tr.right - bs * 0.78f, tr.bottom - bs * 0.78f, tr.right + bs * 0.22f, tr.bottom + bs * 0.22f };
             rt->SetTransform(base);  // a miniatura e o ícone do app ficam em pé
-            if (a.finder) ui::DrawFolder(rt, br2, 0xE8B7);
-            else if (ID2D1Bitmap* b = IconBitmap(rt, a)) {
+            if (ID2D1Bitmap* b = IconBitmap(rt, a)) {
                 float art2 = (br2.right - br2.left) * (a.mac ? ART_PACK : ART_WIN);
                 float cx2 = (br2.left + br2.right) / 2, cy2 = (br2.top + br2.bottom) / 2;
                 rt->DrawBitmap(b, D2D1::RectF(cx2 - art2 / 2, cy2 - art2 / 2, cx2 + art2 / 2, cy2 + art2 / 2), 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
@@ -1141,8 +1143,16 @@ void Paint() {
         {   // o ícone, o número e o escurecido do clique em pé (dos lados o Dock gira, os ícones não)
             D2D1_RECT_F iw = Up(ir);
             rt->SetTransform(base);
+            if (ui::ArkeUI() && i == g_hover && !g_dragging && g_mouseX >= 0) {  // Arke: the hovered item sits on a wash (pressed: stronger)
+                bool down = i == g_press && GetKeyState(VK_LBUTTON) < 0;
+                float pad = s * 0.10f, rr = std::min(8.f, s * 0.2f);
+                br->SetColor(down ? ui::K().washStrong : ui::K().wash);
+                D2D1_POINT_2F c{ (iw.left + iw.right) / 2, (iw.top + iw.bottom) / 2 };
+                float hs = s / 2 + pad - s * 0.06f;
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - hs, c.y - hs, c.x + hs, c.y + hs), rr, rr), br);
+            }
             if (b) rt->DrawBitmap(b, iw, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);  // reduz 256 px sem serrilhar
-            else if (it.kind == I_APP) { if (apps::list[it.app].finder) ui::DrawFolder(rt, iw, 0xE8B7); }
+            else if (it.kind == I_LAUNCHPAD) ui::ArkeTile(rt, iw, 0xE71D);
             else if (it.kind == I_DOWNLOADS) ui::DrawFolder(rt, iw, 0xE896);
             else if (it.kind == I_TRASH) ui::DrawTrash(rt, iw, g_trashFull);
             if (it.kind == I_APP) if (int n = BadgeCount(apps::list[it.app])) {
@@ -1156,7 +1166,7 @@ void Paint() {
             rt->SetTransform(dockT);
         }
         // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if (it.kind == I_APP && (!apps::list[it.app].wins.empty() || apps::list[it.app].finder) && shell::Setting(L"indicadores", L"1") == L"1") {
+        if (it.kind == I_APP && !apps::list[it.app].wins.empty() && shell::Setting(L"indicadores", L"1") == L"1") {
             if (leo) {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente (miolo branco e o brilho
                 // azul-ciano espalhado para os lados)
@@ -1182,7 +1192,7 @@ void Paint() {
                 bool act = false;
                 for (auto& w : apps::list[it.app].wins) if (w.hwnd == fg || w.hwnd == fgRoot) act = true;
                 float hw = g_tile * (act ? 0.15f : 0.06f), th = std::max(1.5f, g_tile * 0.03f);
-                if (act) br->SetColor(ui::Accent());
+                br->SetColor(act ? ui::K().signal : ui::K().subtle);  // Arke: the accent marks the current one
                 rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(it.cx - hw, dy - th, it.cx + hw, dy + th), th, th), br);
             } else
             if (g_indicador == 1) {  // traço (Personalizar o Dock): uma barrinha arredondada de ~1/3 do ícone
@@ -1225,6 +1235,15 @@ void Paint() {
             rt->DrawRoundedRectangle(D2D1::RoundedRect(q, rr2, rr2), br, 0.8f);
             br->SetColor(D2D1::ColorF(1, 1, 1, 0.97f));
             rt->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfLabel, r, br);
+        } else if (ui::ArkeUI()) {  // Arke's tooltip: the overlay color, a hairline, no arrow
+            const arke::Look& k = ui::K();
+            D2D1_RECT_F q{ r.left, r.top + 1, r.right, r.bottom - 1 };
+            br->SetColor(k.overlay);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(q, arke::R8 - 2, arke::R8 - 2), br);
+            br->SetColor(k.lineStrong);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(q, arke::R8 - 2, arke::R8 - 2), br, 1 / Sc());
+            br->SetColor(k.ink);
+            rt->DrawTextW(t.c_str(), (UINT32)t.size(), g_tfLabel, r, br);
         } else {
         br->SetColor(dark ? D2D1::ColorF(0.17f, 0.17f, 0.18f, 0.92f) : D2D1::ColorF(0.94f, 0.94f, 0.95f, 0.95f));
         rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6, 6), br);
@@ -1254,8 +1273,7 @@ void Paint() {
         float mx = (c.x - strip.left) / sc, my = (c.y - strip.top) / sc;  // na janela (em pé)
         float art = g_tile * (a.mac ? ART_PACK : ART_WIN);
         D2D1_RECT_F ir{ mx - art / 2, my - art / 2, mx + art / 2, my + art / 2 };
-        if (a.finder) ui::DrawFolder(rt, ir, L'');
-        else if (ID2D1Bitmap* b = IconBitmap(rt, a)) rt->DrawBitmap(b, ir, g_dragOut ? 0.5f : 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                if (ID2D1Bitmap* b = IconBitmap(rt, a)) rt->DrawBitmap(b, ir, g_dragOut ? 0.5f : 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
         if (g_dragOut && !a.finder) {
             std::wstring t = Tr(L"Remover");
             float tw = ui::TextWidth(g_tfLabel, t) + 22;
@@ -1303,10 +1321,7 @@ int HitTest(float x, float y) {
 }
 
 // ---- menus de botão direito
-void OpenFinder(const std::wstring& args) {
-    if (shell::nativo) { shell::AbrirFinder(args); return; }
-    for (auto& a : apps::list) if (a.finder) { ShellExecuteW(nullptr, L"open", a.launch.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL); return; }
-}
+void OpenFinder(const std::wstring& args) { shell::AbrirFinder(args); }  // Arke
 
 ctxmenu::Item MI(const std::wstring& l, int id, bool checked = false, bool disabled = false) {
     ctxmenu::Item i; i.label = l; i.id = id; i.checked = checked; i.disabled = disabled; return i;
@@ -1421,14 +1436,14 @@ void ContextMenu(int i) {
             m.push_back(MSep());
         }
     }
-    if (a.finder) { m.push_back(MI(Tr(L"Nova Janela do Finder"), 20)); m.push_back(MI(Tr(L"Buscar…"), 21)); m.push_back(MSep()); }
+    if (a.finder) { m.push_back(MI(Tr(L"Nova janela"), 20)); m.push_back(MSep()); }
     ctxmenu::Item opts = MI(Tr(L"Opções"), 0);
     if (!a.finder) {
         if (a.pinned || (a.recent && a.wins.empty())) opts.sub.push_back(MI(Tr(L"Remover do Dock"), 17));  // fixos e recentes, como no Mac
         if (!a.pinned || !a.wins.empty()) opts.sub.push_back(MI(Tr(L"Manter no Dock"), 10, a.pinned));
     }
     opts.sub.push_back(MI(Tr(L"Abrir ao Iniciar Sessão"), 11, apps::OpenAtLogin(a)));
-    opts.sub.push_back(MI(Tr(L"Mostrar no Finder"), 12));
+    opts.sub.push_back(MI(Tr(L"Mostrar no Arke"), 12));
     // ícone próprio (pedido do Reddit, 20/11/2026): escolher uma imagem ou voltar ao original
     opts.sub.push_back(MSep());
     opts.sub.push_back(MI(Tr(L"Alterar Ícone…"), 18));
@@ -1459,8 +1474,7 @@ void ContextMenu(int i) {
     case 14: apps::Hide(*ap); break;
     case 15: apps::Quit(*ap); break;
     case 16: apps::Launch(*ap); dock::Update(); break;
-    case 20: OpenFinder(L""); break;
-    case 21: OpenFinder(L"--spotlight"); break;
+    case 20: OpenFinder(L"--new-window"); break;
     }
     if (id >= 6000 && id - 6000 < (int)jl.size()) { atalhos::Run(jl[id - 6000]); return; }
     if (id >= 7000 && id <= 7002) { atalhos::MediaCommand(mExe, mAumid, id - 7000); return; }
@@ -1552,7 +1566,7 @@ void LeftClick(int i) {
         for (int k = 0; k < (int)files.size(); k++) m.push_back(MI(files[k].substr(files[k].find_last_of(L'\\') + 1), 5000 + k));
         if (m.empty()) m.push_back(MI(Tr(L"Nenhum item"), 0, false, true));
         m.push_back(MSep());
-        m.push_back(MI(Tr(L"Abrir no Finder"), 30));
+        m.push_back(MI(Tr(L"Abrir no Arke"), 30));
         int id = ShowMenu(i, m);
         if (id == 30) OpenFinder(L"shell:Downloads");
         else if (id >= 5000 && id - 5000 < (int)files.size()) ShellExecuteW(nullptr, L"open", files[id - 5000].c_str(), nullptr, nullptr, SW_SHOWNORMAL);

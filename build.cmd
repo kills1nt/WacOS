@@ -3,7 +3,6 @@ rem Compila o shell proprio (C++ Win32 + Direct2D, Build Tools 2022).
 rem Os programas tem nomes em ingles com prefixo Sequoia (src\comum\nomes.h) e icone + descricao
 rem gerados por tools\recursos.ps1 (bin\obj\res).
 rem   build.cmd           compila tudo
-rem   build.cmd finder    so o Finder (WacOSFinder.exe)
 rem   build.cmd menu      so a bancada do menu (MenuTeste.exe)
 rem   build.cmd shell     so o shell (WacOSShell.exe: barra de menus + Dock)
 rem   build.cmd ajustes   so o Ajustes do Sistema (WacOSSettings.exe)
@@ -33,7 +32,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\versao.ps1 >nul 2>nul
 rem icones e descricoes (VERSIONINFO) de cada programa
 set "RES=bin\obj\res"
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\recursos.ps1 -Out %RES% >nul || exit /b 1
-for %%n in (WacOSShell WacOSFinder WacOSSettings WacOSActivityMonitor WacOSTerminal WacOSCalculator WacOSNotes WacOSScreenshot WacOSPreview WacOSReminders WacOSCalendar WacOSTextEdit WacOSClock WacOSWeather WacOSContacts WacOSPhotos WacOSTimeMachine WacOSMusic WacOSQuickTime WacOSForceQuit WacOSTitleBars WacOSSetup WacOSWindow WacOSWindow32) do (
+for %%n in (WacOSShell WacOSSettings WacOSActivityMonitor WacOSTerminal WacOSCalculator WacOSNotes WacOSScreenshot WacOSPreview WacOSReminders WacOSCalendar WacOSTextEdit WacOSClock WacOSWeather WacOSContacts WacOSPhotos WacOSTimeMachine WacOSMusic WacOSQuickTime WacOSForceQuit WacOSTitleBars WacOSSetup WacOSWindow WacOSWindow32) do (
   rc /nologo /fo %RES%\%%n.res %RES%\%%n.rc >nul || exit /b 1
 )
 

@@ -597,18 +597,73 @@ static void Screenshot(int kind, bool clip) {
     Log(L"Captura de Tela aberta agora (%ls)", args.c_str());
 }
 
-void shell::AbrirFinder(const std::wstring& args) {
-    if (shell::nativo) {
-        HMODULE m = GetModuleHandleW(L"MacFinder.dll");
-        auto pedir = m ? (BOOL(WINAPI*)(const wchar_t*))GetProcAddress(m, "FinderPedir") : nullptr;
-        if (pedir && pedir(args.c_str())) { Log(L"Finder (nativo): %ls", args.c_str()); return; }
-        Log(L"Finder nativo indisponível, abrindo o exe: %ls", args.c_str());
+std::wstring shell::ArkeExe() {
+    static std::wstring cached;
+    static DWORD at;
+    if (!cached.empty() && GetFileAttributesW(cached.c_str()) != INVALID_FILE_ATTRIBUTES) return cached;
+    if (at && GetTickCount() - at < 10000) return cached;  // not installed: look again at most every 10 s
+    at = GetTickCount() | 1;
+    cached.clear();
+    std::vector<std::wstring> cand;
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = sizeof(buf);
+    // the folder verb Arke registers with "Open folders in Arke": "<dir>\arke.exe" "%1"
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Folder\\shell\\open\\command", nullptr, RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS) {
+        std::wstring s = buf;
+        size_t a = s.find(L'"'), b = a == std::wstring::npos ? a : s.find(L'"', a + 1);
+        if (b != std::wstring::npos) cand.push_back(s.substr(a + 1, b - a - 1));
     }
-    ShellExecuteW(nullptr, L"open", (shell::dir + L"\\" EXE_FINDER).c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+    if (GetEnvironmentVariableW(L"ProgramFiles", buf, MAX_PATH)) cand.push_back(std::wstring(buf) + L"\\Arke\\arke.exe");
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH)) cand.push_back(std::wstring(buf) + L"\\Programs\\Arke\\arke.exe");
+    for (auto& c : cand) {
+        std::wstring l = c; for (auto& ch : l) ch = towlower(ch);
+        if (l.size() >= 8 && l.compare(l.size() - 8, 8, L"arke.exe") == 0 && GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) { cached = c; break; }
+    }
+    return cached;
+}
+
+std::wstring shell::FileManagerExe() {
+    std::wstring a = ArkeExe();
+    if (!a.empty()) return a;
+    wchar_t w[MAX_PATH]; GetWindowsDirectoryW(w, MAX_PATH);
+    return std::wstring(w) + L"\\explorer.exe";
+}
+
+void shell::AbrirFinder(const std::wstring& args) {
+    std::wstring arg = args;
+    while (!arg.empty() && arg.back() == L' ') arg.pop_back();
+    while (!arg.empty() && arg.front() == L' ') arg.erase(0, 1);
+    if (arg.size() >= 2 && arg.front() == L'"' && arg.back() == L'"') arg = arg.substr(1, arg.size() - 2);
+    std::wstring exe = FileManagerExe();
+    bool arke = !ArkeExe().empty();
+    AllowSetForegroundWindow(ASFW_ANY);
+    if (arg.empty() || arg == L"--spotlight" || arg == L"--new-window") {
+        ShellExecuteW(nullptr, L"open", exe.c_str(), arke && arg == L"--new-window" ? L"--new-window" : nullptr, nullptr, SW_SHOWNORMAL);
+        Log(L"arke: %ls", arg.empty() ? L"nova janela" : arg.c_str());
+        return;
+    }
+    DWORD attr = GetFileAttributesW(arg.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {  // a file: its folder, with it selected
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED(SHParseDisplayName(arg.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
+            SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);  // Arke takes the Explorer window over and selects the file
+            CoTaskMemFree(pidl);
+            Log(L"arke: mostrar %ls", arg.c_str());
+            return;
+        }
+    }
+    if (arke && attr != INVALID_FILE_ATTRIBUTES) {  // a folder on disk: straight to Arke
+        ShellExecuteW(nullptr, L"open", exe.c_str(), (L"\"" + arg + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        Log(L"arke: %ls", arg.c_str());
+        return;
+    }
+    // shell:Downloads, shell:RecycleBinFolder, ::{CLSID}: the folder verb, which "Open folders in Arke" points at Arke
+    ShellExecuteW(nullptr, L"open", arg.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    Log(L"arke (verbo de pasta): %ls", arg.c_str());
 }
 
 static void EnsureReserve() {
-    if (shell::nativo) return;  // no nativo a reserva é a janela do Finder dentro do explorer (MacFinder.dll)
+    if (true) return;  // no Finder any more (Arke is the file manager): nothing to keep warm
     static DWORD lastSpawn;
     if (FindWindowW(L"ArquivosJanela", L"​ArquivosReserva")) return;
     if (lastSpawn && GetTickCount() - lastSpawn < 4000) return;  // um por vez
@@ -1054,7 +1109,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!a) a = apps::OfWindow(root);
         if (!a) { Log(L"atalho Win+%lc: janela da frente sem app no Dock", (wchar_t)w); return 0; }
         if (w == 'Q') {
-            if (a->finder) return 0;  // como no Mac: o Finder não se encerra
+            if (a->finder && shell::ArkeExe().empty()) return 0;  // the Explorer item (no Arke) does not quit
             Log(L"atalho Win+Q: encerrando %ls", a->name.c_str());
             apps::Quit(*a);
         } else {
@@ -1152,21 +1207,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     // Voltando depois de "Desligar o WacOS" (Ajustes > Geral): o desligar mandou as pastas e o Win+E de volta para o
     // Explorador (finder_padrao=0). Abrir o WacOS de novo devolve ao Finder; antes o 0 ficava e o Win+E abria o
     // Explorador até apagar os ajustes (issue #1). Quem desligar "Abrir pastas no Finder" à mão continua com o 0.
-    if (shell::Setting(L"finder_volta", L"") == L"1") {
-        shell::SetSetting(L"finder_volta", L"");
-        std::wstring finder = shell::dir + L"\\" EXE_FINDER;
-        if (GetFileAttributesW(finder.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            shell::SetSetting(L"finder_padrao", L"1");
-            ShellExecuteW(nullptr, L"open", finder.c_str(), L"--quieto --padrao on", nullptr, SW_HIDE);
-            Log(L"finder: de volta depois do Desligar (finder_padrao=1, --padrao on)");
-        }
-    }
+    // (the Finder came back here after "Turn off WacOS"; Arke is the file manager now and keeps its own folder verb)
     boot::Show(hi);  // tela de inicialização do Mac (só logo depois do login)
     SetUnhandledExceptionFilter(OnCrash);
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &g_origWork, 0);
 
     simbolo::Dir() = shell::dir.substr(0, shell::dir.find_last_of(L'\\')) + L"\\icones\\simbolos";  // SF Symbols da barra de menus
-    apps::Load(shell::dir + L"\\" EXE_FINDER);
+    apps::Load(shell::FileManagerExe());
     apps::Refresh();
 
     WNDCLASSW mc{}; mc.lpfnWndProc = MsgProc; mc.hInstance = hi; mc.lpszClassName = L"ShellMensagens";
@@ -1200,11 +1247,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     tray::Start([] { menubar::Update(); });
     mesa::Start(hi, g_msg);  // ajuste explorer=0: a mesa é nossa e o explorer.exe sai (só Dock: a do Windows, mas o vigia fica)
     menus::Start();
-    if (!soDock) dialogs::Start();
+    // (dialogs::Start swapped the Windows Open/Save dialog for the Finder; without the Finder it stays the Windows one)
     if (!soDock) janelas::Start();
     if (!soDock) encaixe::Start();  // arrastar até a borda: metade, quarto, preencher (com a prévia)
     if (!soDock) memoria::Start();  // pressão de memória, soneca de apps (App Nap), memória descartável
-    if (!soDock) pastas::Start();  // janelas de pasta do Explorador viram o Finder
+    // (pastas::Start turned Explorer folder windows into the Finder; Arke takes them over itself now)
     limites::Start();  // janelas não cruzam a barra de menus nem o Dock
     if (!soDock) sombras::Start();
     HideTaskbars();
@@ -1267,7 +1314,7 @@ int shell::RodarNativo(HINSTANCE hi, const std::wstring& dirBin, const std::wstr
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &g_origWork, 0);
 
     simbolo::Dir() = shell::dir.substr(0, shell::dir.find_last_of(L'\\')) + L"\\icones\\simbolos";
-    apps::Load(shell::dir + L"\\" EXE_FINDER);
+    apps::Load(shell::FileManagerExe());
     apps::Refresh();
 
     WNDCLASSW mc{}; mc.lpfnWndProc = MsgProc; mc.hInstance = hi; mc.lpszClassName = L"ShellMensagens";
@@ -1292,8 +1339,7 @@ int shell::RodarNativo(HINSTANCE hi, const std::wstring& dirBin, const std::wstr
     cantos::Start();
     tray::Start([] { menubar::Update(); });  // nativo: sem janela; os ícones chegam por tray::DoExplorer
     menus::Start();
-    dialogs::Start();
-    pastas::Start();
+    // (no dialogs::Start / pastas::Start: Arke is the file manager)
     if (GetFileAttributesW(L"C:\\Users\\Public\\MacMesa-desligada.txt") == INVALID_FILE_ATTRIBUTES)
         mesa::Start(hi, g_msg);  // nativo: a mesa do projeto por cima da do Explorador (mesmo processo)
     else Log(L"MacMesa-desligada.txt: a mesa fica com o Windows");

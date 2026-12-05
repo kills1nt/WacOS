@@ -1210,13 +1210,14 @@ void PaintTahoe() {
     dc->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), t), layer);
     g_hits.clear();
     tglass::Begin();
-    if (shell::Setting(L"wacos_ui", L"1") != L"0") {  // WacOS design: one dark matte sheet (frost + smoke) with a thin edge
-        tglass::Rect(D2D1::RectF(0, 0, W * sc, H * sc), 14 * sc, D2D1::ColorF(0.105f, 0.10f, 0.12f, 0.82f));
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), 13.5f, 13.5f), br, 1);
+    const arke::Look& AK = ui::K();
+    if (ui::ArkeUI()) {  // Arke: one floating panel in its overlay color, r 12, a hairline edge
+        tglass::Rect(D2D1::RectF(0, 0, W * sc, H * sc), 12 * sc, arke::Alpha(AK.overlay, 0.97f));
+        br->SetColor(AK.lineStrong);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, W - 0.5f, H - 0.5f), 11.5f, 11.5f), br, 1);
     }
     // texto e símbolos brancos sobre o vidro (como nas capturas); a tinta escurece um pouco o fundo
-    const D2D1_COLOR_F white = D2D1::ColorF(1, 1, 1, 0.96f), white2 = D2D1::ColorF(1, 1, 1, 0.72f);
+    const D2D1_COLOR_F white = ui::ArkeUI() ? AK.ink : D2D1::ColorF(1, 1, 1, 0.96f), white2 = ui::ArkeUI() ? AK.muted : D2D1::ColorF(1, 1, 1, 0.72f);
     // vidro "claro" dos módulos (capturas do macOS 26): no claro, branco leitoso leve sobre o fundo saturado;
     // no escuro, grafite; o texto branco continua legível por causa do fosco forte
     // vidro "clear" da Apple (Central do macOS 26): a cor do fundo passa forte; só um pouco de tinta para o texto
@@ -1224,7 +1225,7 @@ void PaintTahoe() {
     // 31 % de um cinza 0,29 por cima do fundo desfocado, igual nos dois modos
     const D2D1_COLOR_F tint = dark ? D2D1::ColorF(0.29f, 0.29f, 0.30f, 0.31f) : D2D1::ColorF(0.27f, 0.27f, 0.28f, 0.33f);
 
-    const D2D1_COLOR_F blue = D2D1::ColorF(0.04f, 0.52f, 1, 1);
+    const D2D1_COLOR_F blue = ui::ArkeUI() ? AK.signal : D2D1::ColorF(0.04f, 0.52f, 1, 1);  // Arke: the accent
     const bool wac = shell::Setting(L"wacos_ui", L"1") != L"0";  // WacOS design: smoked tiles, accent toggles, Fluent icons
     Pal p = Colors();
     const bool real = backdrop::Real();  // vidro real (refração): as peças vão para o backdrop, cada uma com a lente dela
@@ -1240,11 +1241,12 @@ void PaintTahoe() {
             r.left -= gx; r.right += gx; r.top -= gy; r.bottom += gy; rad += std::min(gx, gy);
         }
         D2D1_RECT_F pr = D2D1::RectF(r.left * sc, r.top * sc, r.right * sc, r.bottom * sc);
-        if (wac) {  // WacOS design: a flat layer tile on the one matte panel (no glass per tile)
+        if (wac) {  // Arke: a card on the panel (card fill + hairline, r 8); the pointer adds the wash
             rad = std::min(rad, 8.f);
-            br->SetColor(D2D1::ColorF(1, 1, 1, hov ? 0.10f : 0.06f));
+            br->SetColor(AK.card);
             dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br);
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.05f));
+            if (hov) { br->SetColor(prs ? AK.washStrong : AK.wash); dc->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), br); }
+            br->SetColor(AK.line);
             dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad - 0.5f, rad - 0.5f), br, 1);
             return;
         }
@@ -1259,13 +1261,12 @@ void PaintTahoe() {
         liquid::Rim(dc, r, rad, dark, 1.0f, spec, lx, ly);  // fio branco em volta toda; os cantos só acendem com o ponteiro
     };
     auto circleBtn = [&](D2D1_POINT_2F c, float r, bool on, const wchar_t* sym, wchar_t fb, D2D1_COLOR_F onColor, float gk = 0.56f) {
-        if (wac) {  // WacOS design: an accent rounded square with a white glyph when on, a soft one when off
-            D2D1_COLOR_F ac = ui::Accent();
-            br->SetColor(on ? ac : D2D1::ColorF(1, 1, 1, 0.08f));
+        if (wac) {  // Arke: an accent square with the on-accent glyph when on, the ink wash when off
+            br->SetColor(on ? AK.signal : AK.washStrong);
             float q = r * 0.92f;
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(c.x - q, c.y - q, c.x + q, c.y + q), 8, 8), br);
             float s = r * gk * 0.9f;
-            Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), white);
+            Sym(dc, br, sym, fb, D2D1::RectF(c.x - s, c.y - s, c.x + s, c.y + s), on ? AK.onSignal : AK.ink);
             return;
         }
         if (on) {  // ligado: círculo branco com o símbolo colorido
@@ -1354,9 +1355,9 @@ void PaintTahoe() {
         float kx = tr.left + KN_W / 2 + std::clamp(v, 0.f, 1.f) * (tr.right - tr.left - KN_W);
         auto drawTrack = [&] {
             // trilho #E8E8E8 / #232323 e a parte cheia branca (guia, seção 21, lido do ControlCenter.car)
-            br->SetColor(dark ? D2D1::ColorF(0x23 / 255.f, 0x23 / 255.f, 0x23 / 255.f, 1) : D2D1::ColorF(0xE8 / 255.f, 0xE8 / 255.f, 0xE8 / 255.f, 1));
+            br->SetColor(wac ? AK.lineStrong : dark ? D2D1::ColorF(0x23 / 255.f, 0x23 / 255.f, 0x23 / 255.f, 1) : D2D1::ColorF(0xE8 / 255.f, 0xE8 / 255.f, 0xE8 / 255.f, 1));  // Arke: the strong line
             dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 2.5f, 2.5f), br);
-            br->SetColor(wac ? ui::Accent() : D2D1::ColorF(1, 1, 1, 1));  // o que já está cheio, branco (WacOS: o acento)
+            br->SetColor(wac ? AK.signal : D2D1::ColorF(1, 1, 1, 1));  // o que já está cheio, branco (WacOS: o acento)
             dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.left, tr.top, std::max(kx, tr.left + 5), tr.bottom), 2.5f, 2.5f), br);
         };
         drawTrack();
@@ -1457,7 +1458,7 @@ void PaintTahoe() {
             Sym(dc, br, sl, fl, D2D1::RectF(L, cy - 7, L + 14, cy + 7), white);
             Sym(dc, br, sr, fr, D2D1::RectF(R - 16, cy - 8, R, cy + 8), white);
             D2D1_RECT_F tr = D2D1::RectF(L + 24, cy - 2.5f, R - 26, cy + 2.5f);
-            br->SetColor(dark ? D2D1::ColorF(0x23 / 255.f, 0x23 / 255.f, 0x23 / 255.f, 1) : D2D1::ColorF(0xE8 / 255.f, 0xE8 / 255.f, 0xE8 / 255.f, 1));
+            br->SetColor(wac ? AK.lineStrong : dark ? D2D1::ColorF(0x23 / 255.f, 0x23 / 255.f, 0x23 / 255.f, 1) : D2D1::ColorF(0xE8 / 255.f, 0xE8 / 255.f, 0xE8 / 255.f, 1));  // Arke: the strong line
             dc->FillRoundedRectangle(D2D1::RoundedRect(tr, 2.5f, 2.5f), br);
             float kx = tr.left + KN_W / 2 + std::clamp(v, 0.f, 1.f) * (tr.right - tr.left - KN_W);
             br->SetColor(D2D1::ColorF(1, 1, 1, 1));

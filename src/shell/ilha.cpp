@@ -1950,7 +1950,7 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             pk.title = Tr(L"Download concluído");
             pk.sub = full.substr(full.find_last_of(L'\\') + 1);
             pk.glyph = 0xE896; pk.color = D2D1::ColorF(0.35f, 0.65f, 1.f, 1);
-            pk.click = [full] { ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + full + L"\"").c_str(), nullptr, SW_SHOWNORMAL); };
+            pk.click = [full] { shell::AbrirFinder(full); };
             ShowPeek(pk, 4000);
         }
         return 0;

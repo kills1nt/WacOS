@@ -61,7 +61,7 @@ void Collect() {
     for (auto& a : apps::list) if (!a.wins.empty()) add(&a);  // minimizados
     // o Finder está sempre na lista, como no Mac; seletor_finder=0 (Ajustes): só com janela aberta (issue #4: fechado,
     // ele seguia no Alt+Tab e atrapalhava voltar ao app anterior)
-    if (shell::Setting(L"seletor_finder", L"1") != L"0")
+    if (shell::Setting(L"seletor_finder", L"0") == L"1")
         for (auto& a : apps::list) if (a.finder) add(&a);
     {   // fechou a janela da frente (ou o foco está na mesa/Dock): ninguém está "na frente" e o 1º da lista já é o app
         // anterior. Antes o Tab pulava para o 2º e caía no Finder (issue #4)

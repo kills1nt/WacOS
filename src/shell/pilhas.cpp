@@ -161,7 +161,7 @@ void PaintLeopard() {
         }
     }
     D2D1_RECT_F b = BtnRect();  // "Abrir no Finder ›" numa pílula escura com fio claro
-    std::wstring btn = std::wstring(Tr(L"Abrir no Finder")) + L"  ›";
+    std::wstring btn = std::wstring(Tr(L"Abrir no Arke")) + L"  ›";
     float tw = ui::TextWidth(g_tfBtn, btn) + 24, bc = (b.left + b.right) / 2;
     D2D1_RECT_F pill = D2D1::RectF(bc - tw / 2, (b.top + b.bottom) / 2 - 10, bc + tw / 2, (b.top + b.bottom) / 2 + 10);
     br->SetColor(g_hover == -1 ? D2D1::ColorF(1, 1, 1, 0.22f) : D2D1::ColorF(1, 1, 1, 0.10f));
@@ -246,7 +246,7 @@ void Paint() {
     }
     D2D1_RECT_F b = BtnRect();  // rodapé: "Abrir no Finder", um link discreto como no Mac (azul com o mouse em cima)
     br->SetColor(g_hover == -1 ? D2D1::ColorF(0.25f, 0.56f, 1.f, 1.f) : (dark ? D2D1::ColorF(1, 1, 1, 0.62f) : D2D1::ColorF(0, 0, 0, 0.55f)));
-    std::wstring btn = std::wstring(Tr(L"Abrir no Finder")) + L"  \u203A";
+    std::wstring btn = std::wstring(Tr(L"Abrir no Arke")) + L"  \u203A";
     dc->DrawTextW(btn.c_str(), (UINT32)btn.size(), g_tfBtn, b, br);
     br->Release();
     if (g_inGlass) backdrop::ContentEnd(g_back); else ui::GpuEnd(g_s);
@@ -294,7 +294,7 @@ void PaintFan() {
         std::wstring name;
         bool hot = i == g_hover || (i == n && g_hover == -1);
         if (i == n) {  // topo: "Abrir no Finder" (círculo com a seta)
-            name = Tr(L"Abrir no Finder");
+            name = Tr(L"Abrir no Arke");
             br->SetColor(dark ? D2D1::ColorF(0.30f, 0.30f, 0.32f, 0.95f) : D2D1::ColorF(0.96f, 0.96f, 0.97f, 0.98f));
             dc->FillEllipse(D2D1::Ellipse(c, 17, 17), br);
             br->SetColor(dark ? D2D1::ColorF(1, 1, 1, 0.9f) : D2D1::ColorF(0, 0, 0, 0.75f));
@@ -333,7 +333,7 @@ int HitAt(LPARAM l) {
         int n = (int)g_files.size();
         for (int i = 0; i <= n; i++) {
             D2D1_POINT_2F c = FanPos(i);
-            D2D1_RECT_F lr = FanLabel(nullptr, i == n ? std::wstring(Tr(L"Abrir no Finder")) : g_files[i].name, c);
+            D2D1_RECT_F lr = FanLabel(nullptr, i == n ? std::wstring(Tr(L"Abrir no Arke")) : g_files[i].name, c);
             if (y >= c.y - FAN_ITEM / 2 && y < c.y + FAN_ITEM / 2 && x >= lr.left && x < c.x + FAN_ICON / 2) return i == n ? -1 : i;
         }
         return -2;
@@ -346,8 +346,7 @@ int HitAt(LPARAM l) {
 }
 
 void OpenDownloadsInFinder() {
-    std::wstring finder = shell::dir + L"\\" EXE_FINDER;
-    ShellExecuteW(nullptr, L"open", finder.c_str(), g_apps ? L"shell:Programs" : L"shell:Downloads", nullptr, SW_SHOWNORMAL);
+    shell::AbrirFinder(g_apps ? L"shell:Programs" : L"shell:Downloads");
 }
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -521,7 +520,7 @@ void ShowList(POINT anchor) {
     for (int k = 0; k < (int)files.size(); k++) { ctxmenu::Item i; i.label = files[k].substr(files[k].find_last_of(L'\\') + 1); i.id = 5000 + k; m.push_back(i); }
     if (m.empty()) { ctxmenu::Item i; i.label = Tr(L"Nenhum item"); i.disabled = true; m.push_back(i); }
     ctxmenu::Item sep; sep.separator = true; m.push_back(sep);
-    ctxmenu::Item op; op.label = Tr(L"Abrir no Finder"); op.id = 30; m.push_back(op);
+    ctxmenu::Item op; op.label = Tr(L"Abrir no Arke"); op.id = 30; m.push_back(op);
     ctxmenu::PlainNext();
     SetForegroundWindow(g_wnd);
     POINT pt = MenuPt(anchor, (int)std::lround((m.size() * 22 + 14) * Sc()));

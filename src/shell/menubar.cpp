@@ -50,7 +50,7 @@ HWND Cur() { return g_cur ? g_cur : g_bar; }
 #define g_hits (g_state[Cur()].hits)
 int g_open = -1;                 // índice em g_hits do item com menu aberto (na barra g_openBar)
 HWND g_fg;                       // janela do app ativo (fora as nossas)
-std::wstring g_appName = L"Finder";
+std::wstring g_appName = L"Arke";
 std::vector<std::wstring> g_titles;   // menus do app ativo
 HMENU g_hmenu;                   // menu Win32 real do app (se tiver)
 bool g_finderActive = true;
@@ -689,7 +689,7 @@ void Render() {
     IDWriteTextFormat* tfN = leo ? tfLeo : g_tf;
     IDWriteTextFormat* tfB = leo ? tfLeoB : g_tfBold;
     const bool wac = shell::Setting(L"wacos_ui", L"1") != L"0" && !leo;  // WacOS design: smoked underlay, Fluent icons
-    if (wac) dark = true;
+    if (wac) dark = ui::K().dark;  // Arke: its theme
     if (leo) dark = false;  // Leopard: a barra é sempre clara, com texto preto (o 10.5 não tinha modo escuro)
     // Menubar Image do macOS 26 (guia, seção 31: catálogos Aqua/DarkAqua): branco 90 % no escuro, preto 85 % no claro
     D2D1_COLOR_F fgc = dark ? D2D1::ColorF(1, 1, 1, liquid::On() ? 0.90f : 0.92f) : D2D1::ColorF(0, 0, 0, 0.85f);
@@ -701,7 +701,7 @@ void Render() {
     D2D1_COLOR_F veil = dark ? D2D1::ColorF(0.06f, 0.06f, 0.07f, 0.18f) : D2D1::ColorF(1, 1, 1, 0.26f);
     if (liquid) veil.a = backdrop::Current().tinted ? veil.a : veil.a * 0.35f;
     if (!bgOn || leo) veil.a = 0;  // sem fundo (Tahoe): só o papel de parede atrás; Leopard: o degradê do Render é o fundo todo
-    if (wac) { veil = D2D1::ColorF(0.04f, 0.04f, 0.055f, blurNow ? 0.55f : 0.38f); fgc = D2D1::ColorF(1, 1, 1, 0.93f); }
+    if (wac) { veil = arke::Alpha(ui::K().ground, blurNow ? 0.97f : 0.90f); fgc = ui::K().ink; }  // Arke: the frame color, nearly solid
     rt->CreateSolidColorBrush(veil, &br);
     rt->FillRectangle(D2D1::RectF(0, 0, W, H), br);  // tinta leve por cima do acrílico
     if (leo) {
@@ -725,8 +725,8 @@ void Render() {
         br->SetColor(D2D1::ColorF(0, 0, 0, 0.62f));
         rt->FillRectangle(D2D1::RectF(0, H - px, W, H), br);
     }
-    if (wac) {  // WacOS design: a hairline under the smoked bar
-        br->SetColor(D2D1::ColorF(1, 1, 1, 0.06f));
+    if (wac) {  // Arke: the frame's hairline under the bar
+        br->SetColor(ui::K().line);
         rt->FillRectangle(D2D1::RectF(0, H - 1 / sc, W, H), br);
     } else
     if (liquid && bgOn) {  // Liquid Glass: sem degradê branco; só um fio fraco embaixo, como no Tahoe
@@ -748,8 +748,8 @@ void Render() {
             if (gs) gs->Release();
             return;
         }
-        if (wac) {  // WacOS design: a soft rounded plate, Windows-style
-            br->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
+        if (wac) {  // Arke: the neutral selection wash of its sidebar rows
+            br->SetColor(ui::K().selection);
             rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 1, 3, r.right - 1, H - 3), 6, 6), br);
             return;
         }
@@ -777,6 +777,11 @@ void Render() {
     add(D2D1::RectF(x, 0, x + 34, H), K_LOGO, 0);
     br->SetColor(litNow ? D2D1::ColorF(1, 1, 1) : fgc);
     if (DrawHermesLogo(rt, D2D1::RectF(x + 6, H / 2 - 10.5f, x + 27, H / 2 + 10.5f), litNow ? D2D1::ColorF(1, 1, 1) : fgc)) {}
+    else if (wac) {  // Arke design: no apple; the system menu is a plain menu glyph
+        static IDWriteTextFormat* tfm = ui::Format(15, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+        br->SetColor(fgc);
+        rt->DrawTextW(L"\xE700", 1, tfm, D2D1::RectF(x, 0, x + 34, H), br);
+    }
     else if (leo && !litNow) {
         // Leopard: a maçã grafite brilhante do 10.5 (a azul era a do Tiger): cinza claro em cima, quase preto embaixo;
         // aberta, fica branca
@@ -1216,10 +1221,7 @@ void Open(const wchar_t* what, const wchar_t* args = nullptr) {
     ShellExecuteW(nullptr, L"open", what, args, nullptr, SW_SHOWNORMAL);
 }
 
-void OpenFinder(const std::wstring& args) {
-    if (shell::nativo) { shell::AbrirFinder(args); return; }
-    for (auto& a : apps::list) if (a.finder) { ShellExecuteW(nullptr, L"open", a.launch.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL); return; }
-}
+void OpenFinder(const std::wstring& args) { shell::AbrirFinder(args); }  // Arke
 
 void Run(int id, App* app) {
     for (auto& k : g_keyCmds) if (k.id == id) {  // atalho de teclado para o app ativo
@@ -1675,8 +1677,8 @@ bool menubar::Create(HINSTANCE hi) {
     DWORD corner = 1;  // sem cantos arredondados
     DwmSetWindowAttribute(g_bar, 33, &corner, sizeof(corner));
     BarGlass(g_bar);
-    g_tf = ui::Format(13.5f, DWRITE_FONT_WEIGHT_MEDIUM);  // o Mac desenha a barra com vibrância: as letras parecem mais cheias
-    g_tfBold = ui::Format(13.5f, DWRITE_FONT_WEIGHT_BOLD);
+    g_tf = ui::Format(13.5f, ui::ArkeUI() ? DWRITE_FONT_WEIGHT_NORMAL : DWRITE_FONT_WEIGHT_MEDIUM);  // o Mac desenha a barra com vibrância: as letras parecem mais cheias
+    g_tfBold = ui::Format(13.5f, ui::ArkeUI() ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_BOLD);  // Arke: semibold for emphasis
     g_tfBadge = ui::Format(10, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER);  // sem negrito (issue #8)
     if (g_tfBadge) g_tfBadge->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     g_tfIcon = ui::Format(14, DWRITE_FONT_WEIGHT_NORMAL, true, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1704,7 +1706,7 @@ void menubar::Update() {
         }
     }
     App* a = ActiveApp();
-    g_appName = a ? a->name : L"Finder";
+    g_appName = a ? a->name : L"Arke";
     if (wchar_t cls[32] = {}; g_fg && GetClassNameW(g_fg, cls, 32) && !wcscmp(cls, L"AjustesJanela")) g_appName = TrPick(L"Ajustes do Sistema", L"System Settings");
     g_hmenu = (g_fg && !g_finderActive) ? GetMenu(g_fg) : nullptr;
     if (!g_hmenu && g_fg && !g_finderActive) g_hmenu = (HMENU)GetPropW(g_fg, L"MacJanelaMenu");  // tirada da janela pela MacJanela.dll

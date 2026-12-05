@@ -265,7 +265,7 @@ static bool TaskLogon(const wchar_t* name, const wstring& exe, const wchar_t* de
 // ============================================================ o que dá para instalar
 struct AppInfo { const wchar_t* exe; const wchar_t* name; bool on; };
 static std::vector<AppInfo> g_apps = {
-    { L"WacOSFinder", L"Finder", true }, { L"WacOSSettings", L"System Settings", true }, { L"WacOSActivityMonitor", L"Activity Monitor", true },
+    { L"WacOSSettings", L"System Settings", true }, { L"WacOSActivityMonitor", L"Activity Monitor", true },
     { L"WacOSTerminal", L"Terminal", true }, { L"WacOSCalculator", L"Calculator", true }, { L"WacOSNotes", L"Notes", true },
     { L"WacOSScreenshot", L"Screenshot", true }, { L"WacOSPreview", L"Preview", true }, { L"WacOSReminders", L"Reminders", true },
     { L"WacOSCalendar", L"Calendar", true }, { L"WacOSTextEdit", L"TextEdit", true }, { L"WacOSClock", L"Clock", true },
@@ -493,11 +493,8 @@ static void DoInstall(bool update) {
     if (full) {
         // 5. ajustes de um PC novo: área de trabalho e pastas do Mac
         wstring cfg = Env(L"APPDATA") + L"\\Shell", aj = cfg + L"\\ajustes.txt";
-        if (!Exists(aj)) { MkDirs(cfg); WriteText(aj, L"explorer=fundo\r\nfinder_padrao=1\r\n"); Anota(L"ajuste: " + aj + L" (padrões: explorer=fundo, finder_padrao=1)"); }
-        if (ReadText(aj).find(L"finder_padrao=0") == wstring::npos && Exists(g_dest + L"\\bin\\WacOSFinder.exe")) {
-            RunWait(g_dest + L"\\bin\\WacOSFinder.exe", L"--quieto --padrao on", 30000);
-            Anota(L"pastas no Finder: WacOSFinder.exe --padrao on");
-        }
+        // the file manager is Arke (github.com/Koimsurai/Arke, its own "Open folders in Arke"): no folder verb of ours
+        if (!Exists(aj)) { MkDirs(cfg); WriteText(aj, L"explorer=fundo\r\nfinder_padrao=0\r\n"); Anota(L"ajuste: " + aj + L" (padrões: explorer=fundo)"); }
         wstring exe = g_dest + L"\\bin\\WacOSShell.exe";
         if (Shortcut(progs + L"\\WacOS.lnk", exe, L"WacOS")) Anota(L"atalho: " + progs + L"\\WacOS.lnk");
         RemoveDirectoryW((progs + L"\\WacOS").c_str());
