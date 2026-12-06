@@ -544,11 +544,15 @@ struct Station { std::wstring name, kind; float soc = 0, inW = 0, outW = 0; bool
                  double minutes = -1; };  // minutes: how long it lasts at the house load in an outage (power-hub's chain())
 struct Slot { int start = 0, end = 0; bool maybe = false; };  // minutes from local midnight
 struct Day { long long startMs = 0; std::vector<Slot> slots; };
+// An AC outlet the widget can switch (power-hub POST /v1/control): DELTA 2 "ac", DELTA Lite (STREAM) "relay2"/"relay3".
+// on: 1/0, -1 = unknown; pending: a command is on its way (shown with the wanted state); failed: the last one failed.
+struct Outlet { std::wstring sn, key, label, kind; int on = -1; bool pending = false, failed = false; float watts = -1; };
 struct Power { bool configured = false, ok = false, grid = false; std::wstring error, group; std::vector<Station> st;
-               double minutes = -1, loadW = 0; std::vector<Day> days; };  // minutes: all stations together
+               double minutes = -1, loadW = 0; std::vector<Day> days; std::vector<Outlet> outlets; };  // minutes: all stations together
 struct Down { std::wstring app, name; float progress = -1; double speed = 0; };  // progress 0..1 (-1: unknown); speed B/s
 void Start(HWND notify, UINT msg);  // msg is posted to notify when something changed
 Power PowerNow();
+void SetOutlet(const std::wstring& sn, const std::wstring& key, bool on);  // the owner clicked it: sends, refreshes soon after
 std::vector<Down> DownloadsNow();
 }
 namespace letra {  // letra.cpp: .lrc nosso, senão o NetEase, guardado em %APPDATA%\\Shell\\letras (issue #342)

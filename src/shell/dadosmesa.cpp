@@ -191,6 +191,32 @@ bool Get(Http& h, const std::wstring& path, bool secure, const std::wstring& hea
     WinHttpCloseHandle(req);
     return ok;
 }
+// one POST with a JSON body (the certificate pin was checked by a GET on the same session just before)
+bool PostJson(Http& h, const std::wstring& path, bool secure, const std::wstring& headers, const std::string& data, DWORD& status, std::string& body) {
+    status = 0; body.clear();
+    HINTERNET req = WinHttpOpenRequest(h.con, L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                       secure ? WINHTTP_FLAG_SECURE : 0);
+    if (!req) return false;
+    if (secure) {
+        DWORD f = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+        WinHttpSetOption(req, WINHTTP_OPTION_SECURITY_FLAGS, &f, sizeof(f));
+    }
+    std::wstring hd = headers + L"\r\nContent-Type: application/json";
+    bool ok = WinHttpSendRequest(req, hd.c_str(), (DWORD)-1L, (LPVOID)data.data(), (DWORD)data.size(), (DWORD)data.size(), 0) &&
+              WinHttpReceiveResponse(req, nullptr);
+    if (ok) {
+        DWORD sz = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
+        DWORD avail = 0;
+        while (WinHttpQueryDataAvailable(req, &avail) && avail && body.size() < 65536) {
+            std::string chunk(avail, '\0'); DWORD got = 0;
+            if (!WinHttpReadData(req, chunk.data(), avail, &got) || !got) break;
+            body.append(chunk.data(), got);
+        }
+    }
+    WinHttpCloseHandle(req);
+    return ok;
+}
 
 // ---------------------------------------------------------------- Power Hub
 // The owner's cascade (power-hub src/lib/derive.ts chain()): wall -> DELTA Lite (STREAM) -> DELTA 2 -> PC, the AC50P
@@ -229,31 +255,50 @@ void Chain(dadosmesa::Power& r, const std::vector<const J*>& raws) {
     r.minutes = liteMin + d2Min;
 }
 
-void FetchPower() {
+// The power-hub server, opened and checked: /health first without the token, the certificate pinned, only then the
+// token goes out (FetchPower and SetOutlet). error: "" ok, "url", "offline", "cert".
+struct Hub { Http h; std::wstring base, auth; bool secure = false, configured = false; std::wstring error; };
+void OpenHub(Hub& c) {
     auto kv = ReadKv(AppData() + L"\\Shell\\powerhub.txt");
-    dadosmesa::Power r;
     std::wstring url = kv[L"url"], token = kv[L"token"], pin = kv[L"cert_sha256"];
-    r.configured = !url.empty() && !token.empty();
-    if (!r.configured) { std::lock_guard<std::mutex> l(g_mx); g_power = r; return; }
+    c.configured = !url.empty() && !token.empty();
+    if (!c.configured) return;
     URL_COMPONENTS uc{ sizeof(uc) };
     wchar_t host[256] = {}, path[1024] = {};
     uc.lpszHostName = host; uc.dwHostNameLength = 256; uc.lpszUrlPath = path; uc.dwUrlPathLength = 1024;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { r.error = L"url"; std::lock_guard<std::mutex> l(g_mx); g_power = r; return; }
-    std::wstring base = path; while (!base.empty() && base.back() == L'/') base.pop_back();
-    bool secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
-    Http h;
-    h.ses = WinHttpOpen(L"WacOS-Widgets/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (h.ses) {
-        WinHttpSetTimeouts(h.ses, 5000, 5000, 8000, 15000);
-        DWORD dec = WINHTTP_DECOMPRESSION_FLAG_ALL; WinHttpSetOption(h.ses, WINHTTP_OPTION_DECOMPRESSION, &dec, sizeof(dec));
-        h.con = WinHttpConnect(h.ses, host, uc.nPort, 0);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) { c.error = L"url"; return; }
+    c.base = path; while (!c.base.empty() && c.base.back() == L'/') c.base.pop_back();
+    c.secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
+    c.auth = L"Authorization: Bearer " + token;
+    c.h.ses = WinHttpOpen(L"WacOS-Widgets/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (c.h.ses) {
+        WinHttpSetTimeouts(c.h.ses, 5000, 5000, 8000, 15000);
+        DWORD dec = WINHTTP_DECOMPRESSION_FLAG_ALL; WinHttpSetOption(c.h.ses, WINHTTP_OPTION_DECOMPRESSION, &dec, sizeof(dec));
+        c.h.con = WinHttpConnect(c.h.ses, host, uc.nPort, 0);
     }
     DWORD st = 0; std::string body, sha;
-    if (!h.con || !Get(h, base + L"/health", secure, L"", st, body, secure ? &sha : nullptr) || st != 200) r.error = L"offline";
-    else if (secure && (pin.empty() || _wcsicmp(W(sha).c_str(), pin.c_str()) != 0)) {
-        r.error = L"cert";
+    if (!c.h.con || !Get(c.h, c.base + L"/health", c.secure, L"", st, body, c.secure ? &sha : nullptr) || st != 200) c.error = L"offline";
+    else if (c.secure && (pin.empty() || _wcsicmp(W(sha).c_str(), pin.c_str()) != 0)) {
+        c.error = L"cert";
         Log(L"widgets: Power Hub: o certificado do servidor não confere com cert_sha256 (%hs)", sha.c_str());
-    } else if (!Get(h, base + L"/v1/snapshot", secure, L"Authorization: Bearer " + token, st, body) || st != 200) {
+    }
+}
+
+// Outlet commands in flight ("sn|key" -> the state asked for). PowerNow shows the wanted state until the snapshot
+// agrees or 25 s pass; a failed one shows "failed" for 6 s.
+struct Want { int on = 0; ULONGLONG until = 0, failUntil = 0; };
+std::map<std::wstring, Want> g_want;
+std::atomic<ULONGLONG> g_powerAt{ 0 };  // next snapshot fetch (0 = now)
+HANDLE g_wake;
+
+void FetchPower() {
+    dadosmesa::Power r;
+    Hub c; OpenHub(c);
+    r.configured = c.configured;
+    if (!c.configured || !c.error.empty()) { r.error = c.error; std::lock_guard<std::mutex> l(g_mx); g_power = r; return; }
+    Http& h = c.h; std::wstring base = c.base; bool secure = c.secure;
+    DWORD st = 0; std::string body;
+    if (!Get(h, base + L"/v1/snapshot", secure, c.auth, st, body) || st != 200) {
         r.error = st == 401 ? L"token" : L"offline";
     } else {
         J j;
@@ -270,6 +315,30 @@ void FetchPower() {
                     x.online = s.flag("online") && !(s.get("error") && s.get("error")->t == J::STR);
                     if (auto* m = s.get("minutes_left"); m && m->t == J::NUM) x.minLeft = (int)m->n;
                     if (auto* m = s.get("minutes_to_full"); m && m->t == J::NUM) x.minFull = (int)m->n;
+                    {   // the AC outlets the widget switches (power-hub model.rs WATCH: DELTA 2 "ac", STREAM "relay2/3")
+                        const J* raw = s.get("raw");
+                        auto rawOn = [&](const char* k) -> int {
+                            const J* v = raw ? raw->get(k) : nullptr;
+                            if (!v) return -1;
+                            if (v->t == J::BOOL) return v->b ? 1 : 0;
+                            if (v->t == J::NUM) return v->n != 0 ? 1 : 0;
+                            return -1;
+                        };
+                        auto rawW = [&](const char* k) { const J* v = raw ? raw->get(k) : nullptr; return v && v->t == J::NUM ? (float)v->n : -1.f; };
+                        std::wstring sn = W(s.str("sn"));
+                        if (!sn.empty() && x.kind == L"delta2") {
+                            int on = rawOn("mppt.cfgAcEnabled"); if (on < 0) on = rawOn("inv.cfgAcEnabled");
+                            dadosmesa::Outlet o; o.sn = sn; o.key = L"ac"; o.label = L"DELTA 2"; o.kind = x.kind; o.on = x.online ? on : -1; o.watts = rawW("inv.outputWatts");
+                            r.outlets.push_back(o);
+                        } else if (!sn.empty() && x.kind == L"stream") {
+                            const char* f[2] = { "relay2Onoff", "relay3Onoff" };
+                            for (int i = 0; i < 2; i++) {
+                                dadosmesa::Outlet o; o.sn = sn; o.key = i ? L"relay3" : L"relay2"; o.label = i ? L"Lite 2" : L"Lite 1"; o.kind = x.kind;
+                                o.on = x.online ? rawOn(f[i]) : -1;
+                                r.outlets.push_back(o);
+                            }
+                        }
+                    }
                     r.st.push_back(std::move(x));
                     raws.push_back(&s);
                 }
@@ -440,12 +509,13 @@ bool SameDowns(const std::vector<dadosmesa::Down>& a, const std::vector<dadosmes
 
 void Worker() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    ULONGLONG lastPower = 0;
     for (;;) {
         ULONGLONG now = GetTickCount64();
-        if (!lastPower || now - lastPower > 30000) {
-            lastPower = now;
+        if (now >= g_powerAt.load()) {
             FetchPower();
+            bool pending = false;
+            { std::lock_guard<std::mutex> l(g_mx); for (auto& [k, w] : g_want) if (now < w.until) pending = true; }
+            g_powerAt = GetTickCount64() + (pending ? 2500 : 30000);  // an outlet command waiting: look again soon
             { std::lock_guard<std::mutex> l(g_mx); static std::wstring lastErr = L"-"; if (g_power.error != lastErr) { lastErr = g_power.error; Log(L"widgets: Power Hub %ls (%zu estações)", g_power.ok ? L"ok" : g_power.configured ? g_power.error.c_str() : L"sem powerhub.txt", g_power.st.size()); } }
             Changed();
         }
@@ -462,7 +532,7 @@ void Worker() {
             }
             if (changed) Changed();
         }
-        Sleep(2000);
+        WaitForSingleObject(g_wake, 2000);  // SetOutlet wakes it
     }
 }
 
@@ -471,7 +541,54 @@ void Worker() {
 void dadosmesa::Start(HWND notify, UINT msg) {
     g_notify = notify; g_msg = msg;
     if (g_started.exchange(true)) return;
+    g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::thread(Worker).detach();
 }
-dadosmesa::Power dadosmesa::PowerNow() { std::lock_guard<std::mutex> l(g_mx); return g_power; }
+dadosmesa::Power dadosmesa::PowerNow() {
+    std::lock_guard<std::mutex> l(g_mx);
+    dadosmesa::Power p = g_power;
+    ULONGLONG now = GetTickCount64();
+    for (auto it = g_want.begin(); it != g_want.end();) {
+        Want& w = it->second;
+        bool live = now < w.until, failed = now < w.failUntil;
+        if (!live && !failed) { it = g_want.erase(it); continue; }
+        bool confirmed = false;
+        for (auto& o : p.outlets) {
+            if (o.sn + L"|" + o.key != it->first) continue;
+            if (failed) o.failed = true;
+            else if (o.on == w.on) confirmed = true;
+            else { o.on = w.on; o.pending = true; }
+        }
+        if (confirmed) it = g_want.erase(it); else ++it;
+    }
+    return p;
+}
+
+// The owner clicked an outlet in the widget (the widget asks again before turning one off): POST /v1/control on its
+// own thread, the server sends it to the station and writes it in the action log as coming from this PC.
+void dadosmesa::SetOutlet(const std::wstring& sn, const std::wstring& key, bool on) {
+    {
+        std::lock_guard<std::mutex> l(g_mx);
+        Want& w = g_want[sn + L"|" + key];
+        w.on = on ? 1 : 0; w.until = GetTickCount64() + 25000; w.failUntil = 0;
+    }
+    Changed();
+    std::thread([sn, key, on] {
+        Hub c; OpenHub(c);
+        DWORD st = 0; std::string body;
+        std::string data = "{\"sn\":\"" + std::string(sn.begin(), sn.end()) + "\",\"key\":\"" + std::string(key.begin(), key.end()) +
+                           "\",\"value\":" + (on ? "1" : "0") + ",\"who\":\"ПК · віджет WacOS\"}";
+        bool ok = c.configured && c.error.empty() && PostJson(c.h, c.base + L"/v1/control", c.secure, c.auth, data, st, body) && (st == 204 || st == 200);
+        Log(L"widgets: Power Hub: %ls %ls -> %ls: %ls (HTTP %lu %hs)", sn.c_str(), key.c_str(), on ? L"on" : L"off", ok ? L"ok" : L"falhou",
+            st, body.substr(0, 160).c_str());
+        if (!ok) {
+            std::lock_guard<std::mutex> l(g_mx);
+            Want& w = g_want[sn + L"|" + key];
+            w.until = 0; w.failUntil = GetTickCount64() + 6000;
+        }
+        g_powerAt = GetTickCount64() + (ok ? 1500 : 0);
+        if (g_wake) SetEvent(g_wake);
+        Changed();
+    }).detach();
+}
 std::vector<dadosmesa::Down> dadosmesa::DownloadsNow() { std::lock_guard<std::mutex> l(g_mx); return g_downs; }

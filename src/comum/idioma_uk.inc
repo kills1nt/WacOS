@@ -928,6 +928,8 @@
 { L"Apagadas Recentemente", L"Нещодавно видалені" },
 { L"Todo o iCloud", L"Усе в iCloud" },
 { L"Todas as notas", L"Усі нотатки" },
+{ L"Desligar?", L"Вимкнути?" },
+{ L"Desliga o PC?", L"Вимкне ПК?" },
 { L"No Meu Mac", L"На моєму Mac" },
 { L"Fixadas", L"Закріплені" },
 { L"7 Dias Anteriores", L"Попередні 7 днів" },

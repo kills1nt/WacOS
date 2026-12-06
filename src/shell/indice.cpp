@@ -73,6 +73,18 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     return s;
 }
 
+// Folders whose own entry is indexed but whose contents are not (12/2026: 95% of the 585 thousand items were the
+// Unreal Engine install, build output and caches: tens of MB of memory, and every cargo/UE build made the index
+// re-read folders). Nobody looks for a file inside target\debug or an engine's Binaries from the Spotlight.
+bool NoDescend(const wchar_t* n, bool top, bool profile) {
+    for (auto s : { L"target", L"build", L"builds", L"cache", L"caches", L"obj", L"Intermediate", L"DerivedDataCache", L"Binaries",
+                    L"site-packages", L"venv", L"env", L"gradle", L"dist-release", L"packages", L"vendor", L"bower_components",
+                    L"steamapps", L"shadercache", L"GPUCache", L"Code Cache", L"CachedData" })
+        if (!_wcsicmp(n, s)) return true;
+    if (top && profile && (!_wcsicmp(n, L"Epic Games") || !_wcsicmp(n, L"scoop") || !_wcsicmp(n, L"go"))) return true;  // engine/tool installs
+    return false;
+}
+
 // raízes: a pasta do usuário e todos os discos fixos (SSDs, HDs, o externo). No disco do Windows ficam
 // de fora as pastas do sistema e a pasta Users (a do usuário já é uma raiz, sem a AppData)
 std::vector<std::pair<std::wstring, bool>> Roots() {
@@ -121,7 +133,7 @@ void CrawlFrom(Index& ix, uint32_t parentRef, const std::wstring& path, bool top
             uint32_t id = (uint32_t)ix.nodes.size();
             ix.nodes.push_back({ t.id, (uint32_t)ix.names.size(), (uint16_t)len, (uint16_t)dir, mt });
             ix.names.append(n, len);
-            if (dir) stack.push_back({ id | (t.id & 0x80000000u), t.path + L"\\" + n, false });
+            if (dir && !NoDescend(n, t.top, profile)) stack.push_back({ id | (t.id & 0x80000000u), t.path + L"\\" + n, false });
         });
     }
 }
@@ -224,7 +236,7 @@ bool Relevant(const std::wstring& rel, bool profile) {
         size_t e = rel.find(L'\\', pos);
         std::wstring comp = rel.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos);
         if (e == std::wstring::npos) return !NoiseFile(comp) && !SkipDir(comp.c_str(), top, profile);
-        if (comp.empty() || SkipDir(comp.c_str(), top, profile)) return false;
+        if (comp.empty() || SkipDir(comp.c_str(), top, profile) || NoDescend(comp.c_str(), top, profile)) return false;  // inside one: not indexed
         top = false;
         pos = e + 1;
     }
@@ -301,7 +313,7 @@ bool Incremental(const std::vector<std::wstring>& dirs) {
             uint32_t id = (uint32_t)add.nodes.size();
             add.nodes.push_back({ t.id, (uint32_t)add.names.size(), (uint16_t)len, (uint16_t)dir, mt });
             add.names.append(n, len);
-            if (dir) CrawlFrom(add, id | LOCAL, t.path + L"\\" + std::wstring(n, len), false, t.profile);
+            if (dir && !NoDescend(n, t.top, t.profile)) CrawlFrom(add, id | LOCAL, t.path + L"\\" + std::wstring(n, len), false, t.profile);
         });
         for (auto& [k, v] : old) if (!seen.count(k)) gone.push_back(v.id);
     }

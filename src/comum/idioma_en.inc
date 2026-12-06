@@ -937,6 +937,8 @@
 { L"Todo o iCloud", L"All iCloud" },
 { L"No Meu Mac", L"On My Mac" },
 { L"Todas as notas", L"All Notes" },
+{ L"Desligar?", L"Turn off?" },
+{ L"Desliga o PC?", L"PC goes off?" },
 { L"Fixadas", L"Pinned" },
 { L"7 Dias Anteriores", L"Previous 7 Days" },
 { L"30 Dias Anteriores", L"Previous 30 Days" },

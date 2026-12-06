@@ -877,8 +877,65 @@ std::wstring OutageLine(const dadosmesa::Power& p, long long now, bool* off) {
     return p.days.empty() ? L"" : Tr(L"Sem desligamentos previstos");
 }
 
+// Outlet switches (12/2026): DELTA 2 AC and the DELTA Lite's two outlets. A click turns one on; turning one off takes
+// a second click within 4 s (the chip asks first: the PC runs on the DELTA 2's AC). Each command goes to the
+// power-hub server, which logs it as coming from this PC (dadosmesa::SetOutlet).
+struct PowerBtn { D2D1_RECT_F r{}; std::wstring sn, key; int on = -1; };
+std::vector<PowerBtn> g_powerBtn;
+std::wstring g_powerArm;      // "sn|key" waiting for the second click
+ULONGLONG g_powerArmAt = 0;
+const ULONGLONG ARM_MS = 4000;
+void OutletRow(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const dadosmesa::Power& p, float x0, float x1, float y, float hh, bool tight) {
+    g_powerBtn.clear();
+    const arke::Look& k = AK();
+    int n = (int)p.outlets.size();
+    if (!n) return;
+    float gap = 6, bw = (x1 - x0 - gap * (n - 1)) / n;
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < n; i++) {
+        const auto& o = p.outlets[i];
+        D2D1_RECT_F r = D2D1::RectF(x0 + i * (bw + gap), y, x0 + i * (bw + gap) + bw, y + hh);
+        bool armed = g_powerArm == o.sn + L"|" + o.key && now - g_powerArmAt < ARM_MS;
+        bool on = o.on == 1, unknown = o.on < 0;
+        br->SetColor(armed ? arke::Alpha(k.danger, 0.18f) : on ? k.signalWash : k.wash);
+        dc->FillRoundedRectangle(D2D1::RoundedRect(r, 8, 8), br);
+        if (armed || on) {
+            br->SetColor(armed ? arke::Alpha(k.danger, 0.6f) : k.signalLine);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 7.5f, 7.5f), br, 1);
+        }
+        // state dot: filled = on, ring = off, gray = unknown / station offline, red = the last command failed
+        D2D1_POINT_2F c = D2D1::Point2F(r.left + (tight ? 9.f : 12.f), (r.top + r.bottom) / 2);
+        D2D1_COLOR_F dot = o.failed || armed ? k.danger : unknown ? k.subtle : on ? k.signal : k.muted;
+        br->SetColor(dot);
+        if (on && !o.pending) dc->FillEllipse(D2D1::Ellipse(c, 3.5f, 3.5f), br);
+        else dc->DrawEllipse(D2D1::Ellipse(c, 3.f, 3.f), br, 1.2f);
+        std::wstring t = armed ? Tr(o.kind == L"delta2" ? L"Desliga o PC?" : L"Desligar?") : o.failed ? std::wstring(Tr(L"Erro")) : o.label;
+        if (!armed && !o.failed && !tight && o.key == L"ac") t += L" AC";
+        if (o.pending && !armed) t += L" …";
+        Ellip(dc, br, t, tight ? 10.5f : 11.5f, on || armed ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+              D2D1::RectF(c.x + 7, r.top, r.right - 4, r.bottom), armed ? k.danger : unknown ? k.subtle : on ? k.ink : k.muted);
+        g_powerBtn.push_back({ r, o.sn, o.key, o.on });
+    }
+}
+// true when the click hit an outlet chip (then it never opens the app)
+bool PowerClick(D2D1_POINT_2F p) {
+    for (auto& b : g_powerBtn) {
+        if (p.x < b.r.left || p.x >= b.r.right || p.y < b.r.top - 2 || p.y >= b.r.bottom + 2) continue;
+        if (b.on < 0) return true;  // state unknown (station offline): nothing to do
+        std::wstring id = b.sn + L"|" + b.key;
+        ULONGLONG now = GetTickCount64();
+        if (b.on == 1) {
+            if (g_powerArm == id && now - g_powerArmAt < ARM_MS) { g_powerArm.clear(); dadosmesa::SetOutlet(b.sn, b.key, false); }
+            else { g_powerArm = id; g_powerArmAt = now; SetTimer(g_timer, 4, (UINT)ARM_MS + 50, nullptr); }  // repaint when it lapses
+        } else { g_powerArm.clear(); dadosmesa::SetOutlet(b.sn, b.key, true); }
+        return true;
+    }
+    return false;
+}
+
 void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float h) {
     dadosmesa::Power p = dadosmesa::PowerNow();
+    g_powerBtn.clear();
     const arke::Look& k = AK();
     std::wstring right = !p.ok ? L"" : p.grid ? Tr(L"Com luz") : Tr(L"Sem luz");
     Header(dc, br, 0xE945, L"Power Hub", right, w);
@@ -891,6 +948,7 @@ void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float
     bool off = false;
     std::wstring outage = OutageLine(p, now, &off);
     bool compact = w < SMALL + 1, large = h > SMALL + 1;
+    const bool outs = !p.outlets.empty();  // room for the outlet switches: the rows pack a little tighter
     auto stationRow = [&](const dadosmesa::Station& s, float y, float rowH, bool barBelow) {
         D2D1_COLOR_F ink = s.online ? k.ink : k.subtle;
         wchar_t pct[16]; swprintf_s(pct, L"%.0f%%", s.soc);
@@ -898,9 +956,10 @@ void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float
         IDWriteTextFormat* tr = F(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
         IDWriteTextFormat* tm = F(12, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
         if (compact) {
-            Ellip(dc, br, s.name, 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, w * 0.5f, y + 16), ink);
-            if (tm) { br->SetColor(k.muted); dc->DrawText(hrs.c_str(), (UINT32)hrs.size(), tm, D2D1::RectF(w * 0.45f, y, w - 14, y + 16), br); }
-            Bar(dc, br, D2D1::RectF(14, y + 18, w - 14, y + 21), s.soc / 100.f, !s.online ? k.subtle : s.soc < 20 ? k.danger : k.signal);
+            float lh = outs ? 15.f : 16.f, by = outs ? 16.f : 18.f;
+            Ellip(dc, br, s.name, 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, w * 0.5f, y + lh), ink);
+            if (tm) { br->SetColor(k.muted); dc->DrawText(hrs.c_str(), (UINT32)hrs.size(), tm, D2D1::RectF(w * 0.45f, y, w - 14, y + lh), br); }
+            Bar(dc, br, D2D1::RectF(14, y + by, w - 14, y + by + 3), s.soc / 100.f, !s.online ? k.subtle : s.soc < 20 ? k.danger : k.signal);
             return;
         }
         Ellip(dc, br, s.name, 12.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, y, 110, y + 18), ink);
@@ -921,16 +980,20 @@ void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float
         std::wstring t = p.minutes > 0 ? L"≈ " + Dur(p.minutes) : L"—";
         Ellip(dc, br, t, 18, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(14, 36, w - 14, 60), k.ink);
         Ellip(dc, br, outage, 10.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, 60, w - 14, 76), off ? k.danger : k.muted);
-        float y = 82;
-        for (auto& s : p.st) { if (y + 22 > h - 4) break; stationRow(s, y, 26, true); y += 27; }
+        float y = outs ? 80.f : 82.f;
+        float bottom = outs ? h - 28 : h - 4, pitch = outs ? 21.f : 27.f;
+        for (auto& s : p.st) { if (y + 20 > bottom) break; stationRow(s, y, pitch, true); y += pitch; }
+        if (outs) OutletRow(dc, br, p, 14, w - 14, h - 25, 18, true);
         return;
     }
     if (!large) {  // 2 cells: the stations (bar, %, hours), the total, today's 24 hours
-        float y = 38;
-        for (int i = 0; i < (int)p.st.size() && i < 3; i++, y += 20) stationRow(p.st[i], y, 20, false);
-        totalRow(y + 2);
-        if (today) HoursGrid(dc, br, *today, 14, w - 14, h - 34, 11, true, now);
-        else Ellip(dc, br, outage, 11, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, h - 34, w - 14, h - 16), k.muted);
+        float y = outs ? 36.f : 38.f, pitch = outs ? 18.f : 20.f;
+        for (int i = 0; i < (int)p.st.size() && i < 3; i++, y += pitch) stationRow(p.st[i], y, pitch, false);
+        totalRow(y + (outs ? 1.f : 2.f));
+        float gy = outs ? h - 30 : h - 34;
+        if (outs) OutletRow(dc, br, p, 14, w - 14, y + 23, 18, false);
+        if (today) HoursGrid(dc, br, *today, 14, w - 14, gy, 11, true, now);
+        else Ellip(dc, br, outage, 11, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, gy, w - 14, gy + 18), k.muted);
         return;
     }
     // 4 cells: the outage line, the stations with bars, the total, today and tomorrow (each hour labelled)
@@ -954,6 +1017,7 @@ void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float
     };
     dayBlock(today, L"Hoje", y);
     dayBlock(tomorrow, L"Amanhã", y + 46);
+    if (outs) OutletRow(dc, br, p, 14, w - 14, h - 42, 26, false);
 }
 
 // qBittorrent without its Web UI: the speed from its tray tooltip ("DL speed: 1.2 MiB/s ..." in its language)
@@ -1308,7 +1372,8 @@ void Click(Widget& wd, D2D1_POINT_2F p) {
             }
         }
         return;
-    case K_POWER: {  // the Power Hub app (its Start menu shortcut)
+    case K_POWER: {  // an outlet chip, or else the Power Hub app (its Start menu shortcut)
+        if (PowerClick(p)) { Paint(wd); return; }
         PWSTR pp = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &pp))) {
             std::wstring lnk = std::wstring(pp) + L"\\Power Hub.lnk"; CoTaskMemFree(pp);
@@ -1517,6 +1582,7 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_WX_READY) { for (auto& w : g_w) if (w.kind == K_WEATHER || w.kind == K_SUN) Paint(w); return 0; }
     if (m == WM_DM_READY) { for (auto& w : g_w) if (w.kind == K_POWER || w.kind == K_DOWN) Paint(w); return 0; }
     if (m == WM_TIMER && wp == 3) { KillTimer(h, 3); for (auto& w : g_w) if (w.kind == K_MEDIA) Paint(w); return 0; }
+    if (m == WM_TIMER && wp == 4) { KillTimer(h, 4); for (auto& w : g_w) if (w.kind == K_POWER) Paint(w); return 0; }  // the "turn off?" ask lapsed
     if (m == WM_TIMER && wp == 1) {
         SYSTEMTIME t; GetLocalTime(&t);
         SetTimer(h, 1, 1000 - t.wMilliseconds + 5, nullptr);  // na virada do segundo
