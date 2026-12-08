@@ -553,6 +553,19 @@ struct Down { std::wstring app, name; float progress = -1; double speed = 0; }; 
 void Start(HWND notify, UINT msg);  // msg is posted to notify when something changed
 Power PowerNow();
 void SetOutlet(const std::wstring& sn, const std::wstring& key, bool on);  // the owner clicked it: sends, refreshes soon after
+// Гарт (the owner's training app, ~/Projects/gart): read-only from its local SQLite (%APPDATA%\ua.kills1nt.gart), the
+// numbers computed the way its core does (api.rs state(), food.rs targets(), trend.rs smooth()).
+struct Gart {
+    bool ok = false; std::wstring error;               // error: "none" (no app data), "profile" (no profile yet), "db"
+    std::wstring split, next, time;                     // program split, next workout's name, training time "17:00"
+    int week = 0, weeks = 0, cycle = 0, exercises = 0, daysAhead = -1, nextWd = -1, todayWd = 0, total = 0;
+    bool trainToday = false, doneToday = false, open = false, easy = false;
+    bool planned[7]{}, done[7]{};                       // this week, Monday first
+    float kcal = 0, protein = 0, kcalT = 0, proteinT = 0; bool measured = false;
+    float lastKg = -1, trendKg = -1, trend7 = 0; bool hasWeek = false; std::wstring lastDay;  // hasWeek: weigh-ins a week apart
+    std::vector<float> trend;                           // the smoothed weight, one value per day, last 30 days
+};
+Gart GartNow();
 std::vector<Down> DownloadsNow();
 }
 namespace letra {  // letra.cpp: .lrc nosso, senão o NetEase, guardado em %APPDATA%\\Shell\\letras (issue #342)

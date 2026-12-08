@@ -934,8 +934,9 @@ void SetTrayModeOverride(const std::wstring& key, const std::wstring& mode) {
     }
     shell::SetSetting(L"barra_icone_modos", out);
 }
-bool TrayStyleIsMinimal() { return shell::Setting(L"barra_icone_estilo", L"minimal") == L"minimal"; }
-bool TrayOriginalGrayscale() { return shell::Setting(L"barra_icone_cinza", L"1") != L"0"; }
+// 12/2026: tray icons in their own colors by default (the owner: "make the tray icons colored")
+bool TrayStyleIsMinimal() { return shell::Setting(L"barra_icone_estilo", L"original") == L"minimal"; }
+bool TrayOriginalGrayscale() { return shell::Setting(L"barra_icone_cinza", L"0") != L"0"; }
 
 enum TrayVisualKind { TV_ORIGINAL, TV_STYLIZED, TV_CUSTOM };
 struct TrayVisual { TrayVisualKind kind = TV_ORIGINAL; std::wstring path; };
@@ -2638,7 +2639,7 @@ void RenderIfChanged() {
     sig += std::to_wstring(rc.right) + L"x" + std::to_wstring(rc.bottom);
     for (HWND b : g_extras) { GetClientRect(b, &rc); sig += L"|" + std::to_wstring(rc.right) + L"x" + std::to_wstring(IsWindowVisible(b)); }
     sig += L"|" + std::to_wstring(g_vaoE) + L"-" + std::to_wstring(g_vaoD);
-    sig += L"|" + shell::Setting(L"barra_icone_estilo", L"minimal") + L"|" + shell::Setting(L"barra_icone_cinza", L"1")
+    sig += L"|" + shell::Setting(L"barra_icone_estilo", L"original") + L"|" + shell::Setting(L"barra_icone_cinza", L"0")
          + L"|" + shell::Setting(L"barra_icone_modos", L"") + L"|" + shell::Setting(L"barra_icones_ordem", L"") + L"|" + std::to_wstring(g_trayIconRev.load()) + L"|" + std::to_wstring(g_dragTrayIdx);
     if (sig == last) return;
     last = sig;

@@ -20,6 +20,9 @@
 #include <thread>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "crypt32.lib")
+#include <winsqlite/winsqlite3.h>  // the system's SQLite (Windows 10+): reads Гарт's database
+#pragma comment(lib, "winsqlite3.lib")
+#include <climits>
 #ifndef WINHTTP_OPTION_DECOMPRESSION
 #define WINHTTP_OPTION_DECOMPRESSION 118
 #define WINHTTP_DECOMPRESSION_FLAG_ALL 3
@@ -359,6 +362,180 @@ void FetchPower() {
     g_power = r;
 }
 
+// ---------------------------------------------------------------- Гарт
+// The training app keeps everything in one SQLite file (table doc: kind, id, day, data JSON, deleted). It is opened
+// read-only through the system's winsqlite3 (WAL: Гарт may write at the same time). Re-read when the file changes.
+long long DayNum(int y, int m, int d) {  // days since 1970-01-01 (civil calendar), like gart date::parse
+    y -= m <= 2; long long era = (y >= 0 ? y : y - 399) / 400; unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
+long long ParseDay(const std::string& s) {
+    int y = 0, m = 0, d = 0;
+    if (s.size() < 10 || sscanf_s(s.c_str(), "%d-%d-%d", &y, &m, &d) != 3) return LLONG_MIN;
+    return DayNum(y, m, d);
+}
+std::string FmtDay(long long n) {
+    n += 719468; long long era = (n >= 0 ? n : n - 146096) / 146097; unsigned doe = (unsigned)(n - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; long long y = (long long)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100); unsigned mp = (5 * doy + 2) / 153;
+    unsigned d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9; y += m <= 2;
+    char b[16]; sprintf_s(b, "%04lld-%02u-%02u", y, m, d); return b;
+}
+int Weekday(long long n) { return (int)(((n + 3) % 7 + 7) % 7); }  // 0 = Monday
+
+struct Doc { std::string kind, id, day; J data; };
+std::wstring GartDb() { return AppData() + L"\\ua.kills1nt.gart\\gart.sqlite3"; }
+ULONGLONG GartStamp() {  // the newest write time of the database and its WAL
+    ULONGLONG t = 0;
+    for (const wchar_t* s : { L"", L"-wal" }) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (GetFileAttributesExW((GartDb() + s).c_str(), GetFileExInfoStandard, &fa))
+            t = std::max(t, ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime);
+    }
+    return t;
+}
+dadosmesa::Gart g_gart;
+ULONGLONG g_gartStamp = 0, g_gartAt = 0;
+
+void FetchGart() {
+    dadosmesa::Gart r;
+    std::wstring file = GartDb();
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) { r.error = L"none"; std::lock_guard<std::mutex> l(g_mx); g_gart = r; return; }
+    sqlite3* db = nullptr;
+    std::string uri;  // sqlite3_open_v2 takes a UTF-8 path
+    {
+        int n = WideCharToMultiByte(CP_UTF8, 0, file.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        if (n > 1) { uri.resize(n - 1); WideCharToMultiByte(CP_UTF8, 0, file.c_str(), -1, uri.data(), n, nullptr, nullptr); }
+    }
+    std::vector<Doc> docs;
+    if (sqlite3_open_v2(uri.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 1500);
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT kind, id, day, data FROM doc WHERE deleted = 0 AND kind IN ('profile','meta','program','session','weight','eat') ORDER BY kind, day, updated", -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                Doc d;
+                auto col = [&](int i) { const unsigned char* t = sqlite3_column_text(st, i); return t ? std::string((const char*)t) : std::string(); };
+                d.kind = col(0); d.id = col(1); d.day = col(2);
+                if (ParseJson(col(3), d.data)) docs.push_back(std::move(d));
+            }
+            sqlite3_finalize(st);
+        } else r.error = L"db";
+    } else r.error = L"db";
+    if (db) sqlite3_close(db);
+    if (!r.error.empty()) { std::lock_guard<std::mutex> l(g_mx); g_gart = r; return; }
+
+    const J* prof = nullptr; const J* meta = nullptr;
+    for (auto& d : docs) { if (d.kind == "profile" && d.id == "me") prof = &d.data; if (d.kind == "meta" && d.id == "state") meta = &d.data; }
+    if (!prof) { r.error = L"profile"; std::lock_guard<std::mutex> l(g_mx); g_gart = r; return; }
+    SYSTEMTIME now; GetLocalTime(&now);
+    long long t = DayNum(now.wYear, now.wMonth, now.wDay);
+    std::string today = FmtDay(t);
+    r.todayWd = Weekday(t);
+    r.time = W(prof->str("time"));
+    if (const J* ds = prof->get("days"); ds && ds->t == J::ARR) for (auto& x : ds->a) if (x.t == J::NUM && x.n >= 0 && x.n < 7) r.planned[(int)x.n] = true;
+    int nDays = 0; for (bool b : r.planned) nDays += b;
+
+    // the program: the one meta points to, else the newest
+    std::string progId = meta ? meta->str("program") : std::string();
+    const J* prog = nullptr;
+    for (auto& d : docs) if (d.kind == "program" && (progId.empty() || d.id == progId)) prog = &d.data;
+    // workouts: one in progress today wins over the pointer (api.rs state())
+    const J* open = nullptr;
+    for (auto& d : docs) if (d.kind == "session") {
+        const J* f = d.data.get("finished");
+        bool finished = f && f->t == J::NUM;
+        if (finished) r.total++;
+        if (!finished && d.data.str("day") == today) open = &d.data;
+        long long dn = ParseDay(d.data.str("day"));
+        if (finished && dn != LLONG_MIN) {
+            long long monday = t - r.todayWd;
+            if (dn >= monday && dn < monday + 7) r.done[dn - monday] = true;
+            if (dn == t) r.doneToday = true;
+        }
+    }
+    r.open = open != nullptr;
+    if (prog) {
+        r.split = W(prog->str("split"));
+        int weeks = (int)prog->num("weeks", 1); if (weeks < 1) weeks = 1;
+        long long start = ParseDay(prog->str("start")); if (start == LLONG_MIN) start = t;
+        long long since = std::max(0LL, t - start);
+        r.weeks = weeks; r.week = (int)((since / 7) % weeks) + 1; r.cycle = (int)((since / 7) / weeks) + 1;
+        if (const J* days = prog->get("days"); days && days->t == J::ARR && !days->a.empty()) {
+            size_t idx = open ? (size_t)open->num("prog_day") : (size_t)(meta ? meta->num("pointer") : 0);
+            idx %= days->a.size();
+            r.next = W(days->a[idx].str("name"));
+            if (const J* it = days->a[idx].get("items"); it && it->t == J::ARR) r.exercises = (int)it->a.size();
+        }
+    }
+    if (meta) if (const J* e = meta->get("easy"); e && e->t == J::OBJ) { long long u = ParseDay(e->str("until")); r.easy = u != LLONG_MIN && t <= u; }
+    r.trainToday = r.planned[r.todayWd];
+    if (r.open || (r.trainToday && !r.doneToday)) { r.daysAhead = 0; r.nextWd = r.todayWd; }
+    else for (int k = 1; k <= 7; k++) if (r.planned[(r.todayWd + k) % 7]) { r.daysAhead = k; r.nextWd = (r.todayWd + k) % 7; break; }
+
+    // weight: the smoothed trend (trend.rs: exponential, alpha 0.10 per elapsed day)
+    std::vector<std::pair<long long, float>> pts;
+    for (auto& d : docs) if (d.kind == "weight") { long long n = ParseDay(d.day); if (n != LLONG_MIN && n <= t && d.data.num("kg") > 0) pts.push_back({ n, (float)d.data.num("kg") }); }
+    std::sort(pts.begin(), pts.end());
+    std::vector<std::pair<long long, float>> tr;
+    if (!pts.empty()) {
+        float v = pts[0].second; long long prev = pts[0].first;
+        for (auto& [n, kg] : pts) { long long steps = std::max(1LL, n - prev); float a = 1 - std::pow(1 - 0.10f, (float)steps); v += a * (kg - v); prev = n; tr.push_back({ n, v }); }
+        r.lastKg = pts.back().second; r.lastDay = W(FmtDay(pts.back().first)); r.trendKg = tr.back().second;
+        float ref = tr.front().second;
+        for (auto& [n, v2] : tr) if (n <= tr.back().first - 7) { ref = v2; r.hasWeek = true; }
+        r.trend7 = tr.back().second - ref;
+        // one value per day for the sparkline (gaps carry the last value)
+        size_t j = 0; float cur = tr.front().second;
+        for (long long n = t - 29; n <= t; n++) { while (j < tr.size() && tr[j].first <= n) cur = tr[j++].second; if (n >= tr.front().first) r.trend.push_back(cur); }
+    }
+    // food today and the targets (food.rs targets(): Mifflin-St Jeor, then the diary + trend once there is enough)
+    float kg = tr.empty() ? (float)prof->num("weight_kg", 70) : tr.back().second, cm = (float)prof->num("height_cm", 170);
+    bool female = prof->str("sex") == "female";
+    float age = (float)(now.wYear - (int)prof->num("birth_year", now.wYear - 30));
+    float bmr = 10 * kg + 6.25f * cm - 5 * age + (female ? -161.f : 5.f);
+    float act = nDays <= 1 ? 1.3f : nDays <= 3 ? 1.4f : nDays <= 5 ? 1.5f : 1.6f;
+    float formula = bmr * act, spend = formula;
+    std::map<long long, float> eatenBy;
+    for (auto& d : docs) if (d.kind == "eat") {
+        const J* f = d.data.get("food"); if (!f) continue;
+        float k = (float)d.data.num("grams") / 100.f;
+        long long n = ParseDay(d.day);
+        if (d.day == today) { r.kcal += (float)f->num("kcal") * k; r.protein += (float)f->num("p") * k; }
+        if (n != LLONG_MIN) eatenBy[n] += (float)f->num("kcal") * k;
+    }
+    {
+        long long from = t - 21;
+        std::vector<std::pair<long long, float>> recent; for (auto& x : tr) if (x.first >= from) recent.push_back(x);
+        std::vector<float> full; for (auto& [n, kc] : eatenBy) if (n >= from && n <= t - 1 && kc >= 0.6f * bmr) full.push_back(kc);
+        if (recent.size() >= 8 && full.size() >= 10 && recent.back().first - recent.front().first >= 14) {
+            float perDay = (recent.back().second - recent.front().second) / (float)(recent.back().first - recent.front().first);
+            float eaten = 0; for (float x : full) eaten += x; eaten /= full.size();
+            spend = std::clamp(eaten - perDay * 7700.f, formula * 0.75f, formula * 1.25f);
+            r.measured = true;
+        }
+    }
+    std::string goal = prof->str("goal"), level = prof->str("level");
+    float factor = goal == "fat_loss" ? 0.82f : goal == "strength" ? 1.05f : goal == "muscle" ? (level == "beginner" ? 1.12f : level == "intermediate" ? 1.08f : 1.05f) : 1.0f;
+    float kcalT = spend * factor;
+    if (spend - kcalT > 500) kcalT = spend - 500;
+    kcalT = std::max(kcalT, bmr);
+    float m2 = (cm / 100) * (cm / 100), pmass = kg / m2 >= 30 ? 25 * m2 : kg;
+    r.kcalT = std::round(kcalT / 10) * 10;
+    r.proteinT = std::round((goal == "fat_loss" || goal == "recomp" ? 2.0f : 1.8f) * pmass);
+    r.ok = true;
+    {   // one line in shell.log whenever the numbers change (what the widget shows, to compare with the app)
+        static std::wstring last;
+        wchar_t b[512];
+        swprintf_s(b, L"widgets: Гарт: %ls (%ls, %d вправ) daysAhead=%d open=%d, тиждень %d/%d, %d тренувань; %.0f/%.0f ккал, %.0f/%.0f г білка%ls; вага %.1f (тренд %.1f, %+.1f за 7 дн)",
+                   r.next.c_str(), r.split.c_str(), r.exercises, r.daysAhead, (int)r.open, r.week, r.weeks, r.total, r.kcal, r.kcalT, r.protein, r.proteinT,
+                   r.measured ? L" (виміряно)" : L"", r.lastKg, r.trendKg, r.trend7);
+        if (last != b) { last = b; Log(L"%ls", b); }
+    }
+    std::lock_guard<std::mutex> l(g_mx);
+    g_gart = r;
+}
+
 // ---------------------------------------------------------------- downloads
 struct Prev { ULONGLONG bytes = 0, t = 0; double speed = 0; };
 std::map<std::wstring, Prev> g_prev;  // key -> last size (speed = delta)
@@ -532,6 +709,14 @@ void Worker() {
             }
             if (changed) Changed();
         }
+        {   // Гарт: when its database changed, else once a minute (the day, "today" and the week move on)
+            ULONGLONG stamp = GartStamp(), t2 = GetTickCount64();
+            if (stamp != g_gartStamp || !g_gartAt || t2 - g_gartAt > 60000) {
+                g_gartStamp = stamp; g_gartAt = t2;
+                FetchGart();
+                Changed();
+            }
+        }
         WaitForSingleObject(g_wake, 2000);  // SetOutlet wakes it
     }
 }
@@ -591,4 +776,5 @@ void dadosmesa::SetOutlet(const std::wstring& sn, const std::wstring& key, bool 
         Changed();
     }).detach();
 }
+dadosmesa::Gart dadosmesa::GartNow() { std::lock_guard<std::mutex> l(g_mx); return g_gart; }
 std::vector<dadosmesa::Down> dadosmesa::DownloadsNow() { std::lock_guard<std::mutex> l(g_mx); return g_downs; }

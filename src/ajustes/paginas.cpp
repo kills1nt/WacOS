@@ -1733,10 +1733,10 @@ Page CentralControle() {
                      [](int i) { SetSetting(L"barra_icones_todos", i == 2 ? L"1" : L"0"); SetSetting(L"barra_seta", i == 1 ? L"1" : L"0"); });
     tray.icon = 0xE71D; tray.iconColor = C_GRAY;
     Row trayStyle = Popup(L"Estilo dos ícones da barra de menus", { L"Original", L"Minimal" },
-                          [] { return Setting(L"barra_icone_estilo", L"minimal") == L"original" ? 0 : 1; },
+                          [] { return Setting(L"barra_icone_estilo", L"original") == L"original" ? 0 : 1; },
                           [](int i) { SetSetting(L"barra_icone_estilo", i == 0 ? L"original" : L"minimal"); });
     trayStyle.icon = 0xE790; trayStyle.iconColor = C_GRAY;
-    Row trayGray = Toggle(L"Filtro em tons de cinza para ícones originais", [] { return Setting(L"barra_icone_cinza", L"1") != L"0"; },
+    Row trayGray = Toggle(L"Filtro em tons de cinza para ícones originais", [] { return Setting(L"barra_icone_cinza", L"0") != L"0"; },
                           [](bool v) { SetSetting(L"barra_icone_cinza", v ? L"1" : L"0"); },
                           L"Aplica um filtro monocromático aos ícones originais na barra de menus. O estilo Minimal usa ícones macOS integrados apenas para aplicativos compatíveis.");
     trayGray.icon = 0xE771; trayGray.iconColor = C_GRAY;
@@ -1954,7 +1954,7 @@ Page PersonalizarMesa() {
     p.groups.push_back(G({ Flag(L"Tempo", L"widget.tempo.on", L"1"), Flag(L"Relógio", L"widget.relogio.on", L"1"), Flag(L"Calendário", L"widget.calendario.on", L"1"),
                            Flag(L"Relógio Mundial", L"widget.mundial.on", L"1"), Flag(L"Nascer do Sol", L"widget.sol.on", L"1"),
                            Flag(L"Música", L"widget.musica.on", L"1"), Flag(L"Downloads", L"widget.downloads.on", L"1"),
-                           Flag(L"Energia", L"widget.energia.on", L"1") }, L"Widgets na Mesa"));
+                           Flag(L"Energia", L"widget.energia.on", L"1"), Flag(L"Гарт", L"widget.gart.on", L"1") }, L"Widgets na Mesa"));
     p.groups.push_back(Plain(Buttons({ { L"Restaurar o Padrão", [] {
         for (auto k : { L"mesa_icone_tamanho", L"mesa_espaco", L"mesa_texto" }) SetSetting(k, L"");
         Rebuild();

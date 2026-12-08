@@ -33,7 +33,7 @@ inline float WidgetRadius() { return ui::ArkeUI() ? 12.f : liquid::On() ? 26.f :
 const UINT WM_WX_READY = WM_APP + 60, WM_DM_READY = WM_APP + 63;  // 61, 62: frame and desk below
 const float PI = 3.14159265f;
 
-enum Kind { K_WORLD, K_WEATHER, K_CLOCK, K_CALENDAR, K_SUN, K_MEDIA, K_POWER, K_DOWN };
+enum Kind { K_WORLD, K_WEATHER, K_CLOCK, K_CALENDAR, K_SUN, K_MEDIA, K_POWER, K_DOWN, K_GART };
 struct Widget {
     Kind kind; const wchar_t* id; const wchar_t* name; float w, h;
     HWND wnd = nullptr, back = nullptr;
@@ -729,7 +729,7 @@ std::wstring Clock(double s) {
 }
 void Header(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, wchar_t glyph, const std::wstring& title, const std::wstring& right, float w) {
     Glyph(dc, br, glyph, 14, D2D1::RectF(14, 12, 34, 32), AK().muted);
-    Ellip(dc, br, title, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(38, 12, w - 110, 32), AK().ink);
+    Ellip(dc, br, title, 13, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(38, 12, right.empty() ? w - 14 : w - 110, 32), AK().ink);  // no right text: the title takes the row
     if (!right.empty()) {
         IDWriteTextFormat* tf = F(12, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
         if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); br->SetColor(AK().muted); dc->DrawText(right.c_str(), (UINT32)right.size(), tf, D2D1::RectF(w - 160, 12, w - 14, 32), br); }
@@ -1020,6 +1020,178 @@ void PaintPower(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float
     if (outs) OutletRow(dc, br, p, 14, w - 14, h - 42, 26, false);
 }
 
+// ================= Гарт (12/2026): the owner's training app — next workout, the week, today's food, the weight trend
+std::wstring GartKg(float v, bool sign = false) {
+    wchar_t b[32]; swprintf_s(b, sign ? L"%+.1f" : L"%.1f", v);
+    std::wstring s = b;
+    if (idioma::DecimalComma()) for (auto& c : s) if (c == L'.') c = L',';
+    if (sign && v < 0) s[0] = L'\u2212';  // a real minus
+    return s;
+}
+std::wstring GartWhen(const dadosmesa::Gart& g) {
+    if (g.open) return Tr(L"Treino em andamento");
+    if (g.daysAhead < 0) return Tr(L"Sem treinos marcados");
+    std::wstring day = g.daysAhead == 0 ? std::wstring(Tr(L"Hoje")) : g.daysAhead == 1 ? std::wstring(Tr(L"Amanhã")) : idioma::Cap(idioma::DayName((g.nextWd + 1) % 7));
+    if (g.time.empty()) return day;
+    wchar_t b[128];
+    if (g.daysAhead == 0) swprintf_s(b, Tr(L"Hoje às %ls"), g.time.c_str());
+    else if (g.daysAhead == 1) swprintf_s(b, Tr(L"Amanhã às %ls"), g.time.c_str());
+    else swprintf_s(b, Tr(L"%ls às %ls"), day.c_str(), g.time.c_str());
+    return b;
+}
+// the week, Monday first: done = accent square, planned = ring (red when it is already past), rest = a dot; today outlined
+void GartWeek(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const dadosmesa::Gart& g, float x0, float x1, float y, float sz, bool labels) {
+    const arke::Look& k = AK();
+    float gap = 6, cw = (x1 - x0 - 6 * gap) / 7;
+    sz = std::min(sz, cw);
+    IDWriteTextFormat* tf = labels ? F(10, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_CENTER) : nullptr;
+    for (int i = 0; i < 7; i++) {
+        float cx = x0 + i * (cw + gap) + cw / 2, by = y;
+        if (tf) {
+            std::wstring d = idioma::DayName((i + 1) % 7, 2);
+            br->SetColor(i == g.todayWd ? k.ink : k.muted);
+            dc->DrawText(d.c_str(), (UINT32)d.size(), tf, D2D1::RectF(cx - cw / 2 - 3, y, cx + cw / 2 + 3, y + 13), br);
+            by = y + 15;
+        }
+        D2D1_RECT_F b = D2D1::RectF(cx - sz / 2, by, cx + sz / 2, by + sz);
+        float r = std::min(5.f, sz / 3);
+        if (g.done[i]) { br->SetColor(k.signal); dc->FillRoundedRectangle(D2D1::RoundedRect(b, r, r), br); }
+        else if (g.planned[i]) {
+            br->SetColor(i < g.todayWd ? arke::Alpha(k.danger, 0.7f) : k.lineStrong);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.left + 0.75f, b.top + 0.75f, b.right - 0.75f, b.bottom - 0.75f), r, r), br, 1.5f);
+        } else { br->SetColor(k.washStrong); dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, (b.top + b.bottom) / 2), 2, 2), br); }
+        if (i == g.todayWd) {
+            br->SetColor(k.ink);
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.left - 2.5f, b.top - 2.5f, b.right + 2.5f, b.bottom + 2.5f), r + 2, r + 2), br, 1.2f);
+        }
+    }
+}
+// a labelled amount with its bar ("Калорії   1 250 / 1 900"); over 105 % the bar turns red
+void GartAmount(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const wchar_t* label, float v, float target, const wchar_t* unit, float x0, float x1, float y, bool compact) {
+    const arke::Look& k = AK();
+    wchar_t b[64];
+    if (target > 0) swprintf_s(b, L"%.0f / %.0f %ls", v, target, unit); else swprintf_s(b, L"%.0f %ls", v, unit);
+    if (compact) {
+        std::wstring t = std::wstring(label) + L"  " + b;
+        Ellip(dc, br, t, 11, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x0, y, x1, y + 15), k.muted);
+    } else {
+        Ellip(dc, br, label, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x0, y, x0 + (x1 - x0) * 0.45f, y + 16), k.muted);
+        IDWriteTextFormat* tf = F(12, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); br->SetColor(k.ink); dc->DrawText(b, (UINT32)wcslen(b), tf, D2D1::RectF(x0 + (x1 - x0) * 0.3f, y, x1, y + 16), br); }
+    }
+    float f = target > 0 ? v / target : 0;
+    Bar(dc, br, D2D1::RectF(x0, y + (compact ? 17.f : 19.f), x1, y + (compact ? 20.f : 23.f)), f, f > 1.05f ? k.danger : k.signal);
+}
+void GartSpark(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, const std::vector<float>& v, D2D1_RECT_F r) {
+    if (v.size() < 2) return;
+    const arke::Look& k = AK();
+    float lo = *std::min_element(v.begin(), v.end()), hi = *std::max_element(v.begin(), v.end());
+    float mid = (lo + hi) / 2, span = std::max(hi - lo, 1.0f);  // at least 1 kg of range: a flat line stays flat
+    lo = mid - span / 2; hi = mid + span / 2;
+    ID2D1Factory* fac = nullptr; dc->GetFactory(&fac);
+    ID2D1PathGeometry* g = nullptr; if (fac) fac->CreatePathGeometry(&g);
+    if (g) {
+        ID2D1GeometrySink* s = nullptr; g->Open(&s);
+        for (size_t i = 0; i < v.size(); i++) {
+            D2D1_POINT_2F p = D2D1::Point2F(r.left + (r.right - r.left) * i / (v.size() - 1), r.bottom - (r.bottom - r.top) * (v[i] - lo) / (hi - lo));
+            if (!i) s->BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW); else s->AddLine(p);
+        }
+        s->EndFigure(D2D1_FIGURE_END_OPEN); s->Close(); s->Release();
+        br->SetColor(k.signal);
+        dc->DrawGeometry(g, br, 1.6f);
+        g->Release();
+    }
+    if (fac) fac->Release();
+}
+
+void PaintGart(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float w, float h) {
+    dadosmesa::Gart g = dadosmesa::GartNow();
+    const arke::Look& k = AK();
+    bool compact = w < SMALL + 1, large = h > SMALL + 1;
+    std::wstring right;
+    if (g.ok && g.weeks > 0 && !compact) {
+        wchar_t b[64]; swprintf_s(b, Tr(L"Semana %d de %d"), g.week, g.weeks);
+        right = g.easy ? std::wstring(Tr(L"Semana leve")) : std::wstring(b);
+    }
+    Header(dc, br, 0xE95E, L"Гарт", right, w);
+    if (!g.ok) {
+        const wchar_t* why = g.error == L"none" ? Tr(L"Гарт não encontrado neste PC") : g.error == L"profile" ? Tr(L"Abra o Гарт e preencha o perfil")
+                           : g.error.empty() ? L"…" : Tr(L"Não foi possível ler os dados do Гарт");
+        Center(dc, br, why, D2D1::RectF(14, 40, w - 14, h - 10));
+        return;
+    }
+    std::wstring when = g.doneToday && !g.open && g.daysAhead != 0 ? std::wstring(Tr(L"Feito hoje")) + L" · " + GartWhen(g) : GartWhen(g);
+    D2D1_COLOR_F whenC = g.open || g.daysAhead == 0 ? k.signal : k.muted;
+    int doneN = 0, planN = 0; for (int i = 0; i < 7; i++) { doneN += g.done[i]; planN += g.planned[i]; }
+    wchar_t wk[64]; swprintf_s(wk, Tr(L"%d de %d treinos"), doneN, planN);
+    std::wstring weight, kgNow, perWeek;
+    if (g.trendKg > 0) {
+        kgNow = GartKg(g.trendKg) + L" " + Tr(L"kg");
+        if (g.hasWeek) { wchar_t b[96]; swprintf_s(b, Tr(L"%ls kg por semana"), GartKg(g.trend7, true).c_str()); perWeek = b; }
+        weight = perWeek.empty() ? kgNow : kgNow + L" · " + perWeek;
+    }
+    if (compact) {  // 1 cell: the next workout, the week, calories
+        Ellip(dc, br, g.next.empty() ? Tr(L"Sem treinos marcados") : g.next, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(14, 36, w - 14, 56), k.ink);
+        Ellip(dc, br, GartWhen(g), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, 55, w - 14, 71), whenC);
+        GartWeek(dc, br, g, 16, w - 16, 84, 13, false);
+        GartAmount(dc, br, Tr(L"kcal"), g.kcal, g.kcalT, L"", 14, w - 14, 110, true);
+        GartAmount(dc, br, Tr(L"Proteína"), g.protein, g.proteinT, Tr(L"g"), 14, w - 14, 138, true);
+        return;
+    }
+    if (!large) {  // 2 cells: next workout and the week on the left, food and weight on the right
+        float mid = w / 2;
+        Ellip(dc, br, g.next.empty() ? Tr(L"Sem treinos marcados") : g.next, 15, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(14, 38, mid - 8, 60), k.ink);
+        Ellip(dc, br, when, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, 60, mid - 8, 76), whenC);
+        if (g.exercises > 0) { wchar_t b[48]; swprintf_s(b, Tr(L"Exercícios: %d"), g.exercises); Ellip(dc, br, b, 11, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, 76, mid - 8, 92), k.subtle); }
+        GartWeek(dc, br, g, 14, mid - 10, 108, 16, true);
+        br->SetColor(k.line); dc->DrawLine(D2D1::Point2F(mid, 40), D2D1::Point2F(mid, h - 16), br, 1);
+        float x0 = mid + 12, x1 = w - 14;
+        GartAmount(dc, br, Tr(L"Calorias"), g.kcal, g.kcalT, Tr(L"kcal"), x0, x1, 38, false);
+        GartAmount(dc, br, Tr(L"Proteína"), g.protein, g.proteinT, Tr(L"g"), x0, x1, 72, false);
+        Ellip(dc, br, Tr(L"Peso"), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x0, 106, x0 + (x1 - x0) * 0.45f, 122), k.muted);
+        if (kgNow.empty()) Ellip(dc, br, Tr(L"Sem pesagens"), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x0, 124, x1, 140), k.subtle);
+        else {
+            IDWriteTextFormat* tf = F(12, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); br->SetColor(k.ink); dc->DrawText(kgNow.c_str(), (UINT32)kgNow.size(), tf, D2D1::RectF(x0, 106, x1, 122), br); }
+            if (!perWeek.empty()) Ellip(dc, br, perWeek, 11, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(x0, 124, x1, 140), k.muted);
+        }
+        return;
+    }
+    // 4 cells: the next workout in a card, the week with its days, today's food, the weight with a 30-day line
+    D2D1_RECT_F card = D2D1::RectF(14, 40, w - 14, 100);
+    br->SetColor(g.open ? k.signalWash : k.wash);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(card, 8, 8), br);
+    Ellip(dc, br, g.next.empty() ? Tr(L"Sem treinos marcados") : g.next, 16, DWRITE_FONT_WEIGHT_SEMI_BOLD, D2D1::RectF(26, 48, w - 110, 72), k.ink);
+    Ellip(dc, br, when, 12, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(26, 72, w - 26, 92), whenC);
+    if (g.exercises > 0) {
+        wchar_t b[48]; swprintf_s(b, Tr(L"Exercícios: %d"), g.exercises);
+        IDWriteTextFormat* tf = F(11.5f, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (tf) { tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); br->SetColor(k.muted); dc->DrawText(b, (UINT32)wcslen(b), tf, D2D1::RectF(w - 140, 48, w - 26, 72), br); }
+    }
+    IDWriteTextFormat* lf = F(11, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    IDWriteTextFormat* rf = F(11, DWRITE_FONT_WEIGHT_NORMAL, false, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    auto section = [&](const wchar_t* name, const std::wstring& rt, float y) {
+        if (lf) { br->SetColor(k.muted); dc->DrawText(name, (UINT32)wcslen(name), lf, D2D1::RectF(14, y, w - 14, y + 14), br); }
+        if (rf && !rt.empty()) { br->SetColor(k.muted); dc->DrawText(rt.c_str(), (UINT32)rt.size(), rf, D2D1::RectF(w * 0.4f, y, w - 14, y + 14), br); }
+    };
+    wchar_t tot[64] = L""; if (g.total > 0) swprintf_s(tot, Tr(L"%ls · total %d"), wk, g.total);
+    section(Tr(L"Esta semana"), g.total > 0 ? tot : wk, 112);
+    GartWeek(dc, br, g, 14, w - 14, 130, 20, true);
+    section(Tr(L"Comida hoje"), L"", 184);
+    GartAmount(dc, br, Tr(L"Calorias"), g.kcal, g.kcalT, Tr(L"kcal"), 14, w - 14, 200, false);
+    GartAmount(dc, br, Tr(L"Proteína"), g.protein, g.proteinT, Tr(L"g"), 14, w - 14, 232, false);
+    section(Tr(L"Peso"), weight, 270);
+    if (g.trend.size() >= 2) GartSpark(dc, br, g.trend, D2D1::RectF(16, 292, w - 16, h - 18));
+    else {  // one weigh-in is not a line yet
+        std::wstring s = Tr(L"Sem pesagens");
+        if (g.lastDay.size() >= 10) {
+            wchar_t b[96]; std::wstring dm = g.lastDay.substr(8, 2) + L"." + g.lastDay.substr(5, 2);
+            swprintf_s(b, Tr(L"Pesagem de %ls · o gráfico aparece após algumas"), dm.c_str()); s = b;
+        }
+        Ellip(dc, br, s, 11.5f, DWRITE_FONT_WEIGHT_NORMAL, D2D1::RectF(14, 292, w - 14, 310), k.subtle);
+    }
+}
+
 // qBittorrent without its Web UI: the speed from its tray tooltip ("DL speed: 1.2 MiB/s ..." in its language)
 std::wstring QbitTipSpeed() {
     static std::map<HWND, bool> isQb;
@@ -1114,6 +1286,7 @@ void Paint(Widget& wd) {
         case K_MEDIA: PaintMedia(dc, br, wd.w, wd.h); break;
         case K_POWER: PaintPower(dc, br, wd.w, wd.h); break;
         case K_DOWN: PaintDownloads(dc, br, wd.w, wd.h); break;
+        case K_GART: PaintGart(dc, br, wd.w, wd.h); break;
         }
         if (&wd == g_gripHot || &wd == g_resize) {  // the resize corner: two short diagonal strokes
             br->SetColor(ui::K().muted);
@@ -1233,6 +1406,7 @@ void DefaultCell(const Widget& wd, int& rc, int& row) {
     case K_MEDIA: rc = 0; row = 2; break;
     case K_DOWN: rc = 2; row = 2; break;
     case K_POWER: rc = 0; row = 3; break;
+    case K_GART: rc = 2; row = 3; break;
     }
 }
 
@@ -1377,6 +1551,14 @@ void Click(Widget& wd, D2D1_POINT_2F p) {
         PWSTR pp = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &pp))) {
             std::wstring lnk = std::wstring(pp) + L"\\Power Hub.lnk"; CoTaskMemFree(pp);
+            if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) shell::Abrir(L"open", lnk.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+    case K_GART: {  // the Гарт app (its Start menu shortcut)
+        PWSTR pp = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &pp))) {
+            std::wstring lnk = std::wstring(pp) + L"\\Гарт.lnk"; CoTaskMemFree(pp);
             if (GetFileAttributesW(lnk.c_str()) != INVALID_FILE_ATTRIBUTES) shell::Abrir(L"open", lnk.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         return;
@@ -1580,7 +1762,7 @@ LRESULT CALLBACK TimerProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_WG_FRAME) { Frame(); return 0; }
     if (m == WM_WG_DESK) { if (!g_drag) for (auto& w : g_w) if (w.on && BelowDesktop(w)) { for (auto& x : g_w) if (x.on) PlaceAtDesktop(x); break; } return 0; }
     if (m == WM_WX_READY) { for (auto& w : g_w) if (w.kind == K_WEATHER || w.kind == K_SUN) Paint(w); return 0; }
-    if (m == WM_DM_READY) { for (auto& w : g_w) if (w.kind == K_POWER || w.kind == K_DOWN) Paint(w); return 0; }
+    if (m == WM_DM_READY) { for (auto& w : g_w) if (w.kind == K_POWER || w.kind == K_DOWN || w.kind == K_GART) Paint(w); return 0; }
     if (m == WM_TIMER && wp == 3) { KillTimer(h, 3); for (auto& w : g_w) if (w.kind == K_MEDIA) Paint(w); return 0; }
     if (m == WM_TIMER && wp == 4) { KillTimer(h, 4); for (auto& w : g_w) if (w.kind == K_POWER) Paint(w); return 0; }  // the "turn off?" ask lapsed
     if (m == WM_TIMER && wp == 1) {
@@ -1677,7 +1859,8 @@ void widgets::Create(HINSTANCE hi) {
             { K_SUN, L"sol", L"Nascer do Sol", SMALL, SMALL },
             { K_MEDIA, L"musica", L"Música", MEDIUM, SMALL },
             { K_DOWN, L"downloads", L"Downloads", MEDIUM, SMALL },
-            { K_POWER, L"energia", L"Energia", MEDIUM, SMALL } };
+            { K_POWER, L"energia", L"Energia", MEDIUM, SMALL },
+            { K_GART, L"gart", L"Гарт", MEDIUM, SMALL } };
     g_w.reserve(g_w.size());
     g_dark = ui::Dark();
     LoadCache();
