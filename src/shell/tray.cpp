@@ -235,7 +235,22 @@ void tray::Stop() {
     if (!g_semAviso) SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
 }
 
+// 12/2026: icons of windows that are gone. An app that is killed (or crashes) never sends NIM_DELETE: its icon stayed in
+// the list, and the app opened again added a second one (the "cloned" icons in the » grid). Windows drops them when the
+// pointer passes over; here, on the keepalive timer.
+void tray::Prune() {
+    size_t n = icons.size();
+    for (size_t i = icons.size(); i-- > 0;) {
+        if (IsWindow(icons[i].hwnd)) continue;
+        Log(L"bandeja: - \"%ls\" (a janela do ícone fechou)", icons[i].tip.c_str());
+        if (icons[i].icon) DestroyIcon(icons[i].icon);
+        icons.erase(icons.begin() + i);
+    }
+    if (icons.size() != n && g_changed) g_changed();
+}
+
 void tray::Keepalive() {
+    Prune();
     if (g_avisoPendente && (!OutroShellComBandeja() || GetTickCount() - g_avisoDesde > 15000)) {  // no máximo 15 s
         Log(L"bandeja: Shell antigo fechou, chamando os ícones");
         if (g_tray) SetWindowPos(g_tray, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

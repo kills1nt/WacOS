@@ -338,8 +338,6 @@ Page Energia() {
                            Popup(L"Repousar quando inativo", MinuteLabels(L"Após "), [] { return MinuteIndex(sys::SleepMinutes()); },
                                  [](int i) { sys::SetSleepMinutes(MINUTES[i]); }) }));
     // App Nap do Mac (shell\memoria.cpp): o Shell põe no modo eficiência do Windows quem está fora de vista
-    p.groups.push_back(G({ Toggle(L"Avisar quando a memória acabar", [] { return Setting(L"aviso_memoria", L"1") != L"0"; },
-                                  [](bool v) { SetSetting(L"aviso_memoria", v ? L"1" : L"0"); }) }));
     p.groups.push_back(G({ Toggle(L"Soneca de Apps", [] { return Setting(L"app_nap", L"1") != L"0"; },
                                   [](bool v) { SetSetting(L"app_nap", v ? L"1" : L"0"); },
                                   L"Programas com todas as janelas escondidas, minimizadas ou cobertas por 30 segundos passam a gastar menos processador, como o App Nap do Mac. Voltam ao normal assim que aparecem. Não vale para o que está tocando ou gravando som.") }));
@@ -1754,9 +1752,15 @@ Page CentralControle() {
         r.icon = icone; r.iconColor = C_GRAY;
         return r;
     };
+    // 12/2026: on which displays the usage shows (barra_uso_tela)
+    static const wchar_t* const usoTelas[] = { L"todas", L"principal", L"esquerda", L"direita" };
+    Row usoOnde = Popup(L"Mostrar em", { L"Todas as telas", L"Tela principal", L"Tela da esquerda", L"Tela da direita" },
+                        [] { std::wstring v = Setting(L"barra_uso_tela", L"todas"); for (int i = 0; i < 4; i++) if (v == usoTelas[i]) return i; return 0; },
+                        [](int i) { SetSetting(L"barra_uso_tela", usoTelas[std::clamp(i, 0, 3)]); });
+    usoOnde.icon = 0xE7F4; usoOnde.iconColor = C_GRAY;
     p.groups.push_back(G({ uso(L"CPU", L"barra_cpu", 0xE950), uso(L"GPU", L"barra_gpu", 0xE7F4), uso(L"Memória", L"barra_memoria", 0xE964),
-                           uso(L"Disco", L"barra_disco", 0xEDA2) },
-                         L"Uso do Sistema", L"Mostra o uso em porcentagem na barra de menus, atualizado a cada segundo. O disco é o espaço ocupado no disco do Windows. Clique para abrir o Monitor de Atividade."));
+                           uso(L"Disco", L"barra_disco", 0xEDA2), usoOnde },
+                         L"Uso do Sistema", L"Mostra o uso em porcentagem na barra de menus, à esquerda da », atualizado a cada segundo. Com a memória no fim o número dela fica vermelho. Clique para abrir o Monitor de Atividade."));
     Row clock = Popup(L"Relógio", { L"Dia, data e hora", L"Só a hora" }, [] { return Setting(L"relogio_curto", L"0") == L"1" ? 1 : 0; },
                       [](int i) { SetSetting(L"relogio_curto", i == 1 ? L"1" : L"0"); });
     clock.icon = 0xE787; clock.iconColor = C_GRAY;

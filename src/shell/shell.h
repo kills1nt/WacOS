@@ -246,6 +246,7 @@ void Stop();
 void SemAvisoAoSair();  // reinício: o Shell novo avisa ao abrir; avisar também ao sair confundia o Lively
 void Click(int index, UINT button, POINT screenPt);  // WM_LBUTTONUP / WM_RBUTTONUP
 void Keepalive();                                    // mantém o nosso Shell_TrayWnd na frente
+void Prune();                                        // drops the icons whose window is gone
 // O ícone "<app> está usando o microfone/a câmera" do próprio Windows (guid 7820AE82-...): não vai para a barra de
 // menus (lá fica a bolinha laranja/verde, como no Mac) e é o sinal de uso; 1 microfone, 2 câmera (pelo texto)
 bool IsPrivacy(const TrayIcon& t);

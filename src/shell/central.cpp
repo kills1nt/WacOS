@@ -168,6 +168,7 @@ const Ctl CTLS[] = {
     { L"spotlight", L"Spotlight", L"Mesa e Finder", 1, 1, L"magnifyingglass", 0xE721 },
     { L"monitor", L"Monitor de Atividade", L"Utilitários", 1, 1, L"waveform.path.ecg", 0xE9D9 },
     { L"terminal", L"PowerShell", L"Utilitários", 1, 1, L"terminal", 0xE756 },  // the WacOS Terminal is gone: Windows PowerShell
+    { L"terminal_admin", L"PowerShell (administrador)", L"Utilitários", 1, 1, L"lock.shield", 0xE7EF },  // 12/2026: the same, elevated (UAC asks)
     { L"lupa", L"Lupa", L"Acessibilidade", 1, 1, L"plus.magnifyingglass", 0xE71E },
     { L"teclado", L"Teclado na Tela", L"Teclados", 1, 1, L"keyboard", 0xE765 },
     { L"alarme", L"Alarme", L"Relógio", 1, 1, L"alarm", 0xEA8F },
@@ -2223,14 +2224,20 @@ bool AlternaHdr() {
     return true;
 }
 
-void RunExtra(const std::wstring& id) {  // controle da galeria clicado (fora da edição)
+void RunExtra(const std::wstring& id, bool admin = false) {  // controle da galeria clicado (fora da edição)
     Close();
     auto open = [](const std::wstring& t, const wchar_t* args = nullptr) { shell::Abrir(L"open", t.c_str(), args, nullptr, SW_SHOWNORMAL); };
     if (id == L"calculadora") open(shell::dir + L"\\" EXE_CALCULATOR);
-    else if (id == L"terminal") {  // Windows PowerShell in the user's folder (opens in the default terminal app)
+    else if (id == L"terminal" || id == L"terminal_admin") {  // Windows PowerShell in the user's folder (opens in the default terminal app)
         wchar_t home[MAX_PATH] = {};
         GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
-        shell::Abrir(L"open", L"powershell.exe", nullptr, home[0] ? home : nullptr, SW_SHOWNORMAL);
+        // 12/2026: as administrator from its own control, or from the plain one with the right button / Ctrl+Shift+click
+        // (what Windows does on the taskbar). Elevated, Windows starts it in System32 whatever folder is asked: it goes home itself.
+        if (admin || id == L"terminal_admin" || (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) < 0)) {
+            std::wstring args = home[0] ? L"-NoExit -Command \"Set-Location -LiteralPath '" + std::wstring(home) + L"'\"" : L"";
+            Log(L"central: PowerShell como administrador");
+            shell::Abrir(L"runas", L"powershell.exe", args.empty() ? nullptr : args.c_str(), nullptr, SW_SHOWNORMAL);
+        } else shell::Abrir(L"open", L"powershell.exe", nullptr, home[0] ? home : nullptr, SW_SHOWNORMAL);
     }
     else if (id == L"monitor") shell::OpenMonitor();
     else if (id == L"bloquear") bloqueio::Lock();
@@ -2511,6 +2518,16 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONDOWN:
         if (Tahoe() && !g_editing) { g_ccPress = Pt(l); g_ccPressAt = anim::Now(); ui::FrameClock(h, WM_CC_FRAME, true); }
         Click(Pt(l)); return 0;
+    case WM_RBUTTONUP: {  // the right button on the PowerShell control: as administrator
+        if (g_editing || g_detail != D_NONE) return 0;
+        D2D1_POINT_2F p = Pt(l);
+        const Hit* hit = nullptr;
+        for (auto& ht : g_hits) if (p.x >= ht.r.left && p.x < ht.r.right && p.y >= ht.r.top && p.y < ht.r.bottom) hit = &ht;
+        if (!hit || hit->id != H_EXTRA) return 0;
+        auto v = LayoutIds();
+        if (hit->arg >= 0 && hit->arg < (int)v.size() && v[hit->arg] == L"terminal") RunExtra(v[hit->arg], true);
+        return 0;
+    }
     case WM_MOUSEMOVE:
         if (Tahoe()) {  // o brilho segue o ponteiro
             D2D1_POINT_2F pt = Pt(l);

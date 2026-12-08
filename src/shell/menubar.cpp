@@ -76,6 +76,40 @@ HWND Cur() { return g_cur ? g_cur : g_bar; }
 #define g_s (g_state[Cur()].s)
 #define g_hits (g_state[Cur()].hits)
 int g_open = -1;                 // índice em g_hits do item com menu aberto (na barra g_openBar)
+// 12/2026: dragging a tray icon between the » grid and the bar. g_dropMark: where the icon dragged out of the grid would
+// land (a thin accent line in that bar; x in the bar's DIPs).
+struct DropMark { HWND bar = nullptr; float x = -1; } g_dropMark;
+HWND BarAt(POINT pt) {
+    std::vector<HWND> all{ g_bar };
+    all.insert(all.end(), g_extras.begin(), g_extras.end());
+    for (HWND b : all) { RECT r; if (b && IsWindowVisible(b) && GetWindowRect(b, &r) && PtInRect(&r, pt)) return b; }
+    return nullptr;
+}
+// The tray icon (index in tray::icons) the dropped one goes before in this bar; -1 = after the last one. markX: where
+// the line is drawn (-1: this bar has neither tray icons nor the »).
+int DropBefore(HWND bar, float x, float* markX) {
+    std::vector<Hit> tr;
+    float more = -1;
+    for (auto& h : g_state[bar].hits) { if (h.kind == K_TRAY) tr.push_back(h); else if (h.kind == K_MORE) more = h.r.right; }
+    std::sort(tr.begin(), tr.end(), [](const Hit& a, const Hit& b) { return a.r.left < b.r.left; });
+    if (markX) *markX = tr.empty() ? more : tr.back().r.right;
+    for (auto& h : tr) if (x < (h.r.left + h.r.right) / 2) { if (markX) *markX = h.r.left; return h.index; }
+    return -1;
+}
+// Where the system usage shows (barra_uso_tela): every bar ("todas"), the main display ("principal"), or the leftmost /
+// rightmost display ("esquerda" / "direita")
+bool StatsOnBar(HWND bar) {
+    std::wstring w = shell::Setting(L"barra_uso_tela", L"todas");
+    if (w.empty() || w == L"todas") return true;
+    MONITORINFO mi{ sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &mi)) return true;
+    if (w == L"principal") return (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    struct Ends { LONG lo = LONG_MAX, hi = LONG_MIN; } e;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT r, LPARAM p) -> BOOL {
+        auto* e = (Ends*)p; e->lo = std::min(e->lo, r->left); e->hi = std::max(e->hi, r->left); return TRUE;
+    }, (LPARAM)&e);
+    return w == L"esquerda" ? mi.rcMonitor.left == e.lo : mi.rcMonitor.left == e.hi;
+}
 int g_vaoE = 0, g_vaoD = 0;      // barra embaixo: o trecho do Dock na linha dela (px da janela da barra); 0-0 = em cima
 HWND g_fg;                       // janela do app ativo (fora as nossas)
 std::wstring g_appName = L"Arke";
@@ -136,9 +170,32 @@ std::wstring TrayId(const TrayIcon& t) {
     }
     return L"@" + p;
 }
+// 12/2026: icons taken out of the bar, by program ("@exe", barra_icones_fora). It wins over the old tooltip keys in
+// barra_icones: an app that changes its tooltip (Power Hub: "Світло є" / "Світла немає") came back to the bar under its
+// other name after being hidden.
+std::vector<std::wstring> TrayOutList() {
+    std::vector<std::wstring> v;
+    std::wstring s = shell::Setting(L"barra_icones_fora", L"");
+    size_t a = 0, b;
+    while ((b = s.find(L'|', a)) != std::wstring::npos) { if (b > a) v.push_back(s.substr(a, b - a)); a = b + 1; }
+    if (a < s.size()) v.push_back(s.substr(a));
+    return v;
+}
+void SetTrayOut(const std::wstring& id, bool out) {
+    if (id.empty()) return;
+    auto v = TrayOutList();
+    size_t n = v.size();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const std::wstring& x) { return !_wcsicmp(x.c_str(), id.c_str()); }), v.end());
+    if (!out && v.size() == n) return;  // was not there
+    if (out) v.push_back(id);
+    std::wstring s;
+    for (auto& x : v) { if (!s.empty()) s += L"|"; s += x; }
+    shell::SetSetting(L"barra_icones_fora", s);
+}
 bool IsShown(const TrayIcon& t) {
     if (shell::Setting(L"barra_icones_todos", L"0") == L"1") return true;  // Central de Controle: "Sempre na barra de menus"
     std::wstring k = TrayKey(t), id = TrayId(t);
+    if (!id.empty()) for (auto& s : TrayOutList()) if (!_wcsicmp(s.c_str(), id.c_str())) return false;
     for (auto& s : Shown()) if (!_wcsicmp(s.c_str(), k.c_str()) || (!id.empty() && !_wcsicmp(s.c_str(), id.c_str()))) return true;
     return false;
 }
@@ -150,6 +207,7 @@ void SetShown(const TrayIcon& t, bool on) {
     std::wstring out;
     for (auto& x : v) { if (!out.empty()) out += L"|"; out += x; }
     shell::SetSetting(L"barra_icones", out);
+    SetTrayOut(id, !on);
 }
 
 std::wstring Clean(const wchar_t* s, std::wstring* shortcut = nullptr) {
@@ -740,6 +798,7 @@ int g_dragTrayIdx = -1;
 HWND g_dragBar = nullptr;
 float g_dragStartX = 0.f;
 bool g_dragMoved = false;
+bool g_dragOut = false;  // the dragged icon left the bar: it follows the pointer and the » grid is open to take it
 
 bool CmdHeld() {
     return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -1908,31 +1967,6 @@ void Render() {
         sym(name, bx, g_st.phones ? 16 : 14);
     }
     if (batteries.empty() && showBluetooth) drawBluetooth();
-    // issue #44: uso do sistema, como os apps de monitor do Mac (Stats, iStat Menus): o nome pequeno em cima e a
-    // porcentagem embaixo, um ao lado do outro (CPU, GPU, memória, disco). Clique: Monitor de Atividade.
-    {
-        struct Uso { const wchar_t* chave; const wchar_t* nome; int v; };
-        Uso usos[4] = { { L"barra_cpu", L"CPU", g_st.cpu }, { L"barra_gpu", L"GPU", g_st.gpu },
-                        { L"barra_memoria", L"MEM", g_st.ram }, { L"barra_disco", L"SSD", g_st.disk } };
-        int n = 0;
-        for (auto& u : usos) if (shell::Setting(u.chave, L"0") == L"1") n++;
-        if (n) {
-            static IDWriteTextFormat* tfNome = ui::Format(7.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            static IDWriteTextFormat* tfValor = ui::Format(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
-            const float cw = 30, gap = 4;
-            auto bx = slot(n * cw + (n - 1) * gap, K_STATS, 0);
-            float x = bx.left, cy = H / 2;
-            for (auto& u : usos) {
-                if (shell::Setting(u.chave, L"0") != L"1") continue;
-                wchar_t val[8];
-                if (u.v < 0) wcscpy_s(val, L"–"); else swprintf_s(val, L"%d%%", u.v);
-                std::wstring nome = Tr(u.nome);
-                if (tfNome) rt->DrawTextW(nome.c_str(), (UINT32)nome.size(), tfNome, D2D1::RectF(x - 4, cy - 10.5f, x + cw + 4, cy), br);
-                if (tfValor) rt->DrawTextW(val, (UINT32)wcslen(val), tfValor, D2D1::RectF(x - 4, cy - 2.5f, x + cw + 4, cy + 11), br);
-                x += cw + gap;
-            }
-        }
-    }
     UINT px = (UINT)std::lround(17 * sc);
     auto visTray = OrderedVisibleTrayIndices();
     for (int k = (int)visTray.size() - 1; k >= 0; k--) {
@@ -1979,6 +2013,48 @@ void Render() {
             float cx = (bx.left + bx.right) / 2, cy = H / 2;
             rt->DrawLine({ cx + 2, cy - 5 }, { cx - 2.5f, cy }, br, 1.6f);
             rt->DrawLine({ cx - 2.5f, cy }, { cx + 2, cy + 5 }, br, 1.6f);
+        }
+    }
+
+    // issue #44: system usage (CPU, GPU, memory, disk) as percentages, the small name above and the figure below. Click:
+    // Activity Monitor. 12/2026: it sits to the left of the » (it was between the status icons and the tray), only on the
+    // displays chosen in barra_uso_tela, and it stands in for the old "out of memory" window: with the memory critically
+    // low the memory figure turns red.
+    if (StatsOnBar(bar)) {
+        struct Uso { const wchar_t* chave; const wchar_t* nome; int v; bool alerta; };
+        Uso usos[4] = { { L"barra_cpu", L"CPU", g_st.cpu, false }, { L"barra_gpu", L"GPU", g_st.gpu, false },
+                        { L"barra_memoria", L"MEM", g_st.ram, memoria::Level() == 2 }, { L"barra_disco", L"SSD", g_st.disk, false } };
+        int n = 0;
+        for (auto& u : usos) if (shell::Setting(u.chave, L"0") == L"1") n++;
+        if (n) {
+            static IDWriteTextFormat* tfNome = ui::Format(7.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            static IDWriteTextFormat* tfValor = ui::Format(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, DWRITE_TEXT_ALIGNMENT_CENTER);
+            const float cw = 30, gap = 4;
+            auto bx = slot(n * cw + (n - 1) * gap, K_STATS, 0);
+            float x = bx.left, cy = H / 2;
+            const D2D1_COLOR_F base = litNow ? D2D1::ColorF(1, 1, 1) : fgc;
+            for (auto& u : usos) {
+                if (shell::Setting(u.chave, L"0") != L"1") continue;
+                wchar_t val[8];
+                if (u.v < 0) wcscpy_s(val, L"–"); else swprintf_s(val, L"%d%%", u.v);
+                std::wstring nome = Tr(u.nome);
+                br->SetColor(wac && !litNow ? ui::K().muted : base);
+                if (tfNome) rt->DrawTextW(nome.c_str(), (UINT32)nome.size(), tfNome, D2D1::RectF(x - 4, cy - 10.5f, x + cw + 4, cy), br);
+                br->SetColor(u.alerta ? (wac ? ui::K().danger : D2D1::ColorF(1.f, 0.27f, 0.23f)) : base);
+                if (tfValor) rt->DrawTextW(val, (UINT32)wcslen(val), tfValor, D2D1::RectF(x - 4, cy - 2.5f, x + cw + 4, cy + 11), br);
+                x += cw + gap;
+            }
+            br->SetColor(base);
+        }
+    }
+    // 12/2026: a tray icon dragged out of the » grid: a thin accent line where it would land in this bar
+    if (g_dropMark.bar == bar && g_dropMark.x >= 0) {
+        float mx = -1;
+        DropBefore(bar, g_dropMark.x, &mx);
+        if (mx >= 0) {
+            br->SetColor(wac ? ui::K().signal : ui::Accent());
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mx - 1, 5, mx + 1, H - 5), 1, 1), br);
+            br->SetColor(fgc);
         }
     }
 
@@ -2258,6 +2334,61 @@ void ShowAt(int hit, const std::vector<ctxmenu::Item>& items, std::function<void
 // tiles hover on the wash, the name of the hovered icon in a muted line at the bottom).
 // Left click = the app's own left click (opens it), right click = the app's own tray menu,
 // Shift + right click = our options (show in the menu bar, stylized/custom icon).
+void RenderAll();
+// A tile dropped on a bar: shown there, before the icon under the pointer (or last)
+void TrayToBar(int i, HWND bar, float x) {
+    if (i < 0 || i >= (int)tray::icons.size()) return;
+    int before = DropBefore(bar, x, nullptr);
+    SetShown(tray::icons[i], true);
+    auto vis = OrderedVisibleTrayIndices();
+    vis.erase(std::remove(vis.begin(), vis.end(), i), vis.end());
+    auto at = before >= 0 ? std::find(vis.begin(), vis.end(), before) : vis.end();
+    vis.insert(at, i);
+    std::vector<std::wstring> order;
+    for (int k : vis) order.push_back(TrayFileKey(tray::icons[k]));
+    SaveTrayOrder(order);
+    Log(L"bandeja: \"%ls\" arrastado para a barra", TrayKey(tray::icons[i]).c_str());
+    menubar::IconsChanged();
+}
+
+// the icon under the pointer while it is dragged (a small layered window that takes no clicks)
+namespace tghost {
+HWND wnd;
+int size = 0;
+void Show(const std::vector<BYTE>& bgra, UINT n, POINT pt) {
+    if (!n || bgra.size() != (size_t)n * n * 4) return;
+    if (!wnd) {
+        WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"ShellBandejaArrasto";
+        RegisterClassW(&wc);
+        wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP,
+                              0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
+        if (!wnd) return;
+        apps::ours.push_back(wnd);
+    }
+    size = (int)n;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = size; bi.bmiHeader.biHeight = -size;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr), mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp && bits) {
+        memcpy(bits, bgra.data(), bgra.size());
+        HGDIOBJ old = SelectObject(mem, bmp);
+        POINT src{ 0, 0 }, dst{ pt.x - size / 2, pt.y - size / 2 };
+        SIZE sz{ size, size };
+        BLENDFUNCTION bf{ AC_SRC_OVER, 0, 235, AC_SRC_ALPHA };
+        UpdateLayeredWindow(wnd, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        SelectObject(mem, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(mem); ReleaseDC(nullptr, screen);
+    ShowWindow(wnd, SW_SHOWNOACTIVATE);
+}
+void Move(POINT pt) { if (wnd && IsWindowVisible(wnd)) SetWindowPos(wnd, HWND_TOPMOST, pt.x - size / 2, pt.y - size / 2, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE); }
+void Hide() { if (wnd && IsWindowVisible(wnd)) ShowWindow(wnd, SW_HIDE); }
+}  // namespace tghost
+
 namespace tgrid {
 const float TILE = 36, GAP = 2, PADG = 6, HINT = 24, ICON = 20;
 const int COLS = 6;
@@ -2266,6 +2397,9 @@ ui::Surface surf;
 float scale = 1;
 int hot = -1, down = -1, barHit = -1;
 HWND barOf = nullptr;
+bool dropMode = false, dropHot = false;  // open (without the focus) to take an icon dragged out of the bar; the pointer is over it
+bool dragging = false;                   // a tile is being dragged to the bar
+POINT pressPt{};
 std::vector<int> idx;                  // index in tray::icons of each tile
 std::vector<std::vector<BYTE>> px;     // its pixels (BGRA premultiplied, ipx x ipx)
 UINT ipx = 20;
@@ -2309,6 +2443,10 @@ void Paint() {
             if (ell) ell->Release();
         }
     }
+    if (dropHot && br) {  // an icon from the bar is over the grid: it lands here
+        br->SetColor(k.signalWash);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(4, 4, Wd() - 4, Ht() - HINT - 3), 8, 8), br);
+    }
     for (int i = 0; i < (int)idx.size() && br; i++) {
         auto r = TileRect(i);
         if (i == hot) {
@@ -2320,7 +2458,8 @@ void Paint() {
             D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
             if (SUCCEEDED(rt->CreateBitmap(D2D1::SizeU(ipx, ipx), px[i].data(), ipx * 4, bp, &bm))) {
                 float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
-                rt->DrawBitmap(bm, D2D1::RectF(cx - ICON / 2, cy - ICON / 2, cx + ICON / 2, cy + ICON / 2), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                rt->DrawBitmap(bm, D2D1::RectF(cx - ICON / 2, cy - ICON / 2, cx + ICON / 2, cy + ICON / 2), dragging && i == down ? 0.3f : 1.f,  // the one being dragged: faded
+                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 bm->Release();
             }
         }
@@ -2330,7 +2469,9 @@ void Paint() {
         br->SetColor(k.line);
         rt->FillRectangle(D2D1::RectF(0, H - HINT, W, H - HINT + 1.f / scale), br);
         std::wstring t;
-        if (hot >= 0 && hot < (int)idx.size() && idx[hot] < (int)tray::icons.size()) {
+        if (dropMode) t = Tr(L"Solte aqui para guardar");
+        else if (dragging) t = Tr(L"Solte na barra de menus");
+        else if (hot >= 0 && hot < (int)idx.size() && idx[hot] < (int)tray::icons.size()) {
             t = TrayKey(tray::icons[idx[hot]]);
             if (t.empty()) t = Tr(L"(sem nome)");
         }
@@ -2343,13 +2484,24 @@ void Paint() {
     ui::End(surf, false);
 }
 
+void EndDrag() {
+    if (!dragging) return;
+    dragging = false;
+    tghost::Hide();
+    if (g_dropMark.bar) { g_dropMark = {}; RenderAll(); }
+    if (wnd && GetCapture() == wnd) ReleaseCapture();
+}
 void Close() {
     if (!wnd || !IsWindowVisible(wnd)) return;
+    EndDrag();
     KillTimer(wnd, 1);
     ShowWindow(wnd, SW_HIDE);
     hot = down = -1;
+    const bool drop = dropMode;
+    dropMode = dropHot = false;
+    if (drop) return;  // it was only the place to drop an icon: no » was "open"
     g_closedHit = barHit; g_closedHitAt = GetTickCount();
-    if (g_open == barHit && g_openBar == barOf) { g_open = -1; Render(); }
+    if (g_open == barHit && g_openBar == barOf) { g_open = -1; HWND keep = g_cur; g_cur = barOf; Render(); g_cur = keep; }
 }
 
 POINT TileCenter(int k) {
@@ -2370,21 +2522,59 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 1) {
             static DWORD since;
+            if (dragging || dropMode) { since = 0; return 0; }  // a drag is on: it closes at the drop
             if (GetForegroundWindow() == h) since = 0;
             else if (!since) since = GetTickCount();
             else if (GetTickCount() - since > 250) { since = 0; Close(); }
         }
         return 0;
     case WM_MOUSEMOVE: {
-        int k = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
+        POINT cp{ GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        if (down >= 0 && down < (int)idx.size() && GetCapture() == h && (w & MK_LBUTTON)) {
+            // pressed tile pulled more than a few pixels: it is being dragged (to the bar, to show it there)
+            if (!dragging && (std::abs(cp.x - pressPt.x) > 5 * scale || std::abs(cp.y - pressPt.y) > 5 * scale)) {
+                dragging = true;
+                POINT c; GetCursorPos(&c);
+                tghost::Show(px[down], ipx, c);
+                hot = -1;
+                Paint();
+            }
+            if (dragging) {
+                POINT c; GetCursorPos(&c);
+                tghost::Move(c);
+                HWND b = BarAt(c);
+                float x = -1;
+                if (b) { RECT br; GetWindowRect(b, &br); x = (c.x - br.left) / ui::Scale(b); }
+                if (b != g_dropMark.bar || x != g_dropMark.x) { g_dropMark = { b, x }; RenderAll(); }
+                return 0;
+            }
+        }
+        int k = TileAt(cp);
         if (k != hot) { hot = k; if (k != down) down = -1; Paint(); }
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 }; TrackMouseEvent(&tme);
         return 0;
     }
-    case WM_MOUSELEAVE: if (hot >= 0) { hot = down = -1; Paint(); } return 0;
+    case WM_MOUSELEAVE: if (hot >= 0 && GetCapture() != h) { hot = down = -1; Paint(); } return 0;
+    case WM_CAPTURECHANGED: if ((HWND)l != h) EndDrag(); return 0;
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN:
-        down = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) }); Paint(); return 0;
+        down = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
+        if (m == WM_LBUTTONDOWN && down >= 0) { pressPt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) }; SetCapture(h); }
+        Paint();
+        return 0;
     case WM_LBUTTONUP: case WM_RBUTTONUP: {
+        if (m == WM_LBUTTONUP && dragging) {  // dropped: on a bar it goes there, anywhere else nothing changes
+            int kd = down;
+            POINT c; GetCursorPos(&c);
+            HWND b = BarAt(c);
+            float x = -1;
+            if (b) { RECT br; GetWindowRect(b, &br); x = (c.x - br.left) / ui::Scale(b); }
+            EndDrag();
+            down = -1;
+            if (b && kd >= 0 && kd < (int)idx.size()) { int i = idx[kd]; Close(); TrayToBar(i, b, x); }
+            else Paint();
+            return 0;
+        }
+        if (m == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
         int k = TileAt({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
         bool same = k >= 0 && k == down;
         down = -1;
@@ -2416,25 +2606,32 @@ bool Ensure() {
 }  // namespace tgrid
 
 namespace tgrid {
-void Open(int hit) {
+// The grid under the point cx (DIPs) of a bar. hit: the » of that bar (stays lit while it is open); drop: opened by an
+// icon being dragged out of the bar: no focus, no », also when there is nothing to list.
+void OpenAt(HWND bar, float cx, int hit, bool drop) {
     if (!Ensure()) return;
+    EndDrag();
     idx.clear(); px.clear();
-    scale = ui::Scale(Cur());
+    scale = ui::Scale(bar);
     ipx = (UINT)std::lround(ICON * scale);
     const bool dark = ui::Dark() && !liquid::Leopard();
+    // 12/2026: only what is NOT in this bar (the grid repeated the icons already shown), and no icon of a window that
+    // is gone (an app that was killed leaves its icon behind: it showed up twice after the app opened again)
+    std::vector<int> inBar;
+    for (auto& ht : g_state[bar].hits) if (ht.kind == K_TRAY) inBar.push_back(ht.index);
     for (int i = 0; i < (int)tray::icons.size(); i++) {
         auto& t = tray::icons[i];
-        if (t.hidden || !t.icon || tray::IsPrivacy(t)) continue;
+        if (t.hidden || !t.icon || tray::IsPrivacy(t) || !IsWindow(t.hwnd)) continue;
+        if (std::find(inBar.begin(), inBar.end(), i) != inBar.end()) continue;
         idx.push_back(i);
         px.push_back(ResolveTrayPixels(t, ipx, dark, true));
     }
-    if (idx.empty()) return;
-    RECT wr; GetWindowRect(Cur(), &wr);
-    const Hit& h = g_hits[hit];
+    if (idx.empty() && !drop) return;
+    RECT wr; GetWindowRect(bar, &wr);
     int pw = (int)std::lround(Wd() * scale), ph = (int)std::lround(Ht() * scale), gap = (int)std::lround(4 * scale);
-    int px0 = wr.left + (int)std::lround((h.r.left + h.r.right) / 2 * scale) - pw / 2;
-    int py0 = (Cur() == g_bar && menubar::Embaixo()) ? wr.top - gap - ph : wr.bottom + gap;
-    HMONITOR hm = MonitorFromWindow(Cur(), MONITOR_DEFAULTTONEAREST);
+    int px0 = wr.left + (int)std::lround(cx * scale) - pw / 2;
+    int py0 = (bar == g_bar && menubar::Embaixo()) ? wr.top - gap - ph : wr.bottom + gap;
+    HMONITOR hm = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{ sizeof(mi) }; GetMonitorInfoW(hm, &mi);
     px0 = std::clamp(px0, (int)mi.rcMonitor.left + gap, (int)mi.rcMonitor.right - pw - gap);
     py0 = std::clamp(py0, (int)mi.rcMonitor.top, (int)mi.rcMonitor.bottom - ph);
@@ -2444,14 +2641,19 @@ void Open(int hit) {
     DwmSetWindowAttribute(wnd, 34 /*DWMWA_BORDER_COLOR*/, &edge, sizeof(edge));
     BOOL dk = k.dark; DwmSetWindowAttribute(wnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dk, sizeof(dk));
     hot = down = -1;
-    barHit = hit; barOf = Cur();
-    g_open = hit; g_openBar = Cur();
-    Render();
-    SetWindowPos(wnd, HWND_TOPMOST, px0, py0, pw, ph, SWP_SHOWWINDOW);
+    dropMode = drop; dropHot = false;
+    barHit = hit; barOf = bar;
+    if (!drop) { g_open = hit; g_openBar = bar; HWND keep = g_cur; g_cur = bar; Render(); g_cur = keep; }
+    SetWindowPos(wnd, HWND_TOPMOST, px0, py0, pw, ph, SWP_SHOWWINDOW | (drop ? SWP_NOACTIVATE : 0));
     Paint();
+    if (drop) return;
     SetForegroundWindow(wnd);
     SetFocus(wnd);
     SetTimer(wnd, 1, 150, nullptr);  // the grid closes when something else takes the front (if it never got it, too)
+}
+void Open(int hit) {
+    const Hit h = g_hits[hit];
+    OpenAt(Cur(), (h.r.left + h.r.right) / 2, hit, false);
 }
 }  // namespace tgrid
 
@@ -2496,6 +2698,13 @@ void Click(D2D1_POINT_2F p, bool right) {
     for (int i = 0; i < (int)g_hits.size(); i++)
         if (p.x >= g_hits[i].r.left && p.x < g_hits[i].r.right) { hit = i; break; }
     if (hit < 0) return;
+    // 12/2026: the » grid is open and the bar was clicked (the bar takes no focus, so the grid did not close by itself):
+    // it closes; on the » itself that is all the click does (it opened again right away)
+    if (tgrid::wnd && IsWindowVisible(tgrid::wnd) && !tgrid::dropMode) {
+        const bool same = tgrid::barOf == Cur() && (g_hits[hit].kind == K_MORE || (g_hits[hit].kind == K_CC && right));
+        tgrid::Close();
+        if (same) { g_closedHit = -1; return; }
+    }
     if (!right && hit == g_closedHit && GetTickCount() - g_closedHitAt < 400) { g_closedHit = -1; return; }  // clique no mesmo título: só fechou
     g_closedHit = -1;
     Hit h = g_hits[hit];
@@ -2638,7 +2847,7 @@ void RenderIfChanged() {
     RECT rc; GetClientRect(g_bar, &rc);
     sig += std::to_wstring(rc.right) + L"x" + std::to_wstring(rc.bottom);
     for (HWND b : g_extras) { GetClientRect(b, &rc); sig += L"|" + std::to_wstring(rc.right) + L"x" + std::to_wstring(IsWindowVisible(b)); }
-    sig += L"|" + std::to_wstring(g_vaoE) + L"-" + std::to_wstring(g_vaoD);
+    sig += L"|" + std::to_wstring(g_vaoE) + L"-" + std::to_wstring(g_vaoD) + L"|" + std::to_wstring(memoria::Level()) + shell::Setting(L"barra_uso_tela", L"todas");
     sig += L"|" + shell::Setting(L"barra_icone_estilo", L"original") + L"|" + shell::Setting(L"barra_icone_cinza", L"0")
          + L"|" + shell::Setting(L"barra_icone_modos", L"") + L"|" + shell::Setting(L"barra_icones_ordem", L"") + L"|" + std::to_wstring(g_trayIconRev.load()) + L"|" + std::to_wstring(g_dragTrayIdx);
     if (sig == last) return;
@@ -2822,8 +3031,8 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         float sc = ui::Scale(h);
         if (m == WM_LBUTTONDOWN && g_open < 0) {  // empty part of the bar over a maximised window: grab it
             float px = (short)LOWORD(l) / sc;
-            bool onItem = false;
-            if (h == g_bar) for (auto& ht : g_hits) if (px >= ht.r.left && px < ht.r.right) { onItem = true; break; }
+            bool onItem = false;  // 12/2026: the items of THIS bar (on the other displays every click over a maximised window grabbed it)
+            for (auto& ht : g_state[h].hits) if (px >= ht.r.left && px < ht.r.right) { onItem = true; break; }
             POINT c; GetCursorPos(&c);
             HWND win = onItem ? nullptr : MaximisedUnder(h, c);
             Log(L"barra: clique em %.0f (item %d) janela maximizada embaixo %p", px, (int)onItem, win);
@@ -2832,13 +3041,17 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         D2D1_POINT_2F pt{ (short)LOWORD(l) / sc, (short)HIWORD(l) / sc };
         HWND keep = g_cur;
         g_cur = h;  // os menus abrem embaixo da barra clicada (no monitor dela)
-        if (m == WM_LBUTTONDOWN && CmdHeld()) {
+        // 12/2026: a tray icon is pressed, not clicked yet: pulled sideways it changes place, pulled out of the bar it
+        // goes to the » grid; let go where it was pressed, it is the app's click (before: Ctrl to drag, click on press)
+        if (m == WM_LBUTTONDOWN) {
             for (const auto& t : g_hits) {
                 if (t.kind == K_TRAY && pt.x >= t.r.left && pt.x < t.r.right && pt.y >= t.r.top && pt.y < t.r.bottom) {
+                    if (tgrid::wnd && IsWindowVisible(tgrid::wnd)) tgrid::Close();
                     g_dragTrayIdx = t.index;
                     g_dragBar = h;
                     g_dragStartX = pt.x;
                     g_dragMoved = false;
+                    g_dragOut = false;
                     SetCapture(h);
                     RenderAll();
                     g_cur = keep;
@@ -2859,11 +3072,37 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_dragTrayIdx >= 0) {
+            const int di = g_dragTrayIdx;
+            const bool moved = g_dragMoved, outside = g_dragOut;
+            HWND bar = g_dragBar;
+            g_dragTrayIdx = -1; g_dragBar = nullptr; g_dragMoved = false; g_dragOut = false;
             if (m == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
-            g_dragTrayIdx = -1;
-            g_dragBar = nullptr;
-            g_dragMoved = false;
+            tghost::Hide();
+            POINT c; GetCursorPos(&c);
+            bool hide = false;
+            if (m == WM_LBUTTONUP && outside) {  // out of the bar: only a drop on the grid keeps it there
+                RECT gr;
+                hide = tgrid::wnd && IsWindowVisible(tgrid::wnd) && GetWindowRect(tgrid::wnd, &gr) && PtInRect(&gr, c);
+            } else if (m == WM_LBUTTONUP && moved && bar) {  // dropped on the » of the bar
+                RECT wr; GetWindowRect(bar, &wr);
+                float x = (c.x - wr.left) / ui::Scale(bar);
+                if (c.y >= wr.top && c.y < wr.bottom)
+                    for (auto& t : g_state[bar].hits) if (t.kind == K_MORE && x >= t.r.left && x < t.r.right) hide = true;
+            }
+            if (tgrid::dropMode) tgrid::Close();
+            if (hide && di < (int)tray::icons.size()) {
+                Log(L"bandeja: \"%ls\" arrastado para a grade", TrayKey(tray::icons[di]).c_str());
+                SetShown(tray::icons[di], false);
+            }
             RenderAll();
+            if (m == WM_LBUTTONUP && !moved && bar && di < (int)tray::icons.size()) {  // not dragged: the app's own click
+                RECT wr; GetWindowRect(bar, &wr);
+                POINT spt{ c.x, wr.bottom };
+                for (auto& t : g_state[bar].hits)
+                    if (t.kind == K_TRAY && t.index == di) spt.x = wr.left + (LONG)std::lround((t.r.left + t.r.right) / 2 * ui::Scale(bar));
+                Log(L"bandeja: clique em \"%ls\"", TrayKey(tray::icons[di]).c_str());
+                tray::Click(di, WM_LBUTTONUP, spt);
+            }
             return 0;
         }
         return 0;
@@ -2873,7 +3112,32 @@ LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_dragTrayIdx >= 0 && h == g_dragBar) {
             float sc = ui::Scale(h);
             float px = (short)LOWORD(l) / sc;
-            if (std::abs(px - g_dragStartX) > 3.f) g_dragMoved = true;
+            if (std::abs(px - g_dragStartX) > 5.f) g_dragMoved = true;
+            {   // pulled out of the bar: the icon follows the pointer and the » grid opens under it to take the icon
+                POINT c; GetCursorPos(&c);
+                RECT wr; GetWindowRect(h, &wr);
+                const LONG slack = (LONG)std::lround(8 * sc);
+                const bool out = c.y >= wr.bottom + slack || c.y < wr.top - slack;
+                if (out && !g_dragOut && g_dragTrayIdx < (int)tray::icons.size()) {
+                    g_dragOut = g_dragMoved = true;
+                    UINT n = (UINT)std::lround(tgrid::ICON * sc);
+                    tghost::Show(ResolveTrayPixels(tray::icons[g_dragTrayIdx], n, ui::Dark() && !liquid::Leopard(), true), n, c);
+                    float cx = -1;
+                    for (auto& t : g_state[h].hits) if (t.kind == K_MORE) cx = (t.r.left + t.r.right) / 2;
+                    if (cx < 0) for (auto& t : g_state[h].hits) if (t.kind == K_TRAY && t.index == g_dragTrayIdx) cx = (t.r.left + t.r.right) / 2;
+                    tgrid::OpenAt(h, cx < 0 ? px : cx, -1, true);
+                }
+                if (g_dragOut) {
+                    tghost::Move(c);
+                    RECT gr;
+                    const bool over = tgrid::wnd && GetWindowRect(tgrid::wnd, &gr) && PtInRect(&gr, c);
+                    if (over != tgrid::dropHot) { tgrid::dropHot = over; tgrid::Paint(); }
+                    if (out) return 0;
+                    g_dragOut = false;  // back on the bar: it changes place there, as before
+                    tghost::Hide();
+                    tgrid::Close();
+                }
+            }
             HWND keep = g_cur;
             g_cur = h;
             int targetIdx = -1;

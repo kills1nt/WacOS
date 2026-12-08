@@ -57,7 +57,7 @@ struct Nap {
 std::map<DWORD, Nap> g_procs;
 HWINEVENTHOOK g_ev;
 int g_level;
-DWORD g_lastForceQuit, g_lastHelpers, g_startedAt;
+DWORD g_lastHelpers, g_startedAt;
 IMMDeviceEnumerator* g_mm;
 
 std::wstring Lower(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
@@ -376,7 +376,8 @@ void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD) {
             ultimaLimpeza = now | 1;
             Purge(p.nivel == 2 ? L"pressão crítica" : L"pressão alta");
         }
-        if (p.nivel == 2 && shell::Setting(L"aviso_memoria", L"1") != L"0" && (!g_lastForceQuit || now - g_lastForceQuit > 600000)) { g_lastForceQuit = now; shell::OpenForceQuit(true); }
+        // 12/2026: the "out of memory" window (Force Quit opened by itself) is gone, the owner did not want it popping up.
+        // The menu bar shows the memory in use and turns the figure red at this level (menubar.cpp, StatsOnBar).
         g_level = p.nivel;
     }
     static int k;

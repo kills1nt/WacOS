@@ -229,9 +229,10 @@ float WinH() { return g_large + PAD_TOP + PAD_BOTTOM + MARGIN + (Vert() ? 280 : 
 // dock_seguir=1 (default): pushing the pointer against the bottom edge of another display brings the Dock there
 // (like the Mac); g_follow is that display until the pointer does the same on another one
 HMONITOR g_follow;
+HMONITOR g_deskMon;  // the display where the desktop was clicked to the front (smart hiding, one answer per display)
 HMONITOR DockMon() {
     if (View().monitor) return View().monitor;
-    if (g_follow && shell::Setting(L"dock_seguir", L"1") != L"0") {
+    if (g_follow && !g_allMonitors && shell::Setting(L"dock_seguir", L"1") != L"0") {
         MONITORINFO mi{ sizeof(mi) };
         if (GetMonitorInfoW(g_follow, &mi)) return g_follow;
         g_follow = nullptr;
@@ -909,6 +910,12 @@ bool WindowOverDock() {
     // A mesa em foco (clicou na área de trabalho): o Dock aparece, como antes, a não ser que um app acabou de abrir.
     bool mesaNaFrente = false;
     if (fgRoot) { wchar_t cls[64] = {}; GetClassNameW(fgRoot, cls, 64); mesaNaFrente = mesa::IsDeskClass(cls); }
+    // 12/2026, more than one display: each display answers for itself. What counts is the frontmost app window ON THE
+    // DOCK'S DISPLAY (before: the frontmost of all; with the focus on the other display the Dock here came up over a
+    // maximised window, or stayed away from a free desktop), and the desktop "in front" only where it was clicked.
+    const bool varias = GetSystemMetrics(SM_CMONITORS) > 1;
+    const HMONITOR minha = DockMon();
+    if (varias && mesaNaFrente && g_deskMon && g_deskMon != minha) mesaNaFrente = false;
     // issue #64: o Chrome aberto pelo Dock aparecia por cima sem receber o foco (o Windows não deixa um app tirar o foco
     // de outro, e o foco ficava na mesa ou no app de antes), e o Dock continuava por cima dele até clicar no Chrome. Vale
     // a janela de app mais à frente na tela, que é a do foco quase sempre; uma de trás continua sem contar (issue #38).
@@ -918,6 +925,7 @@ bool WindowOverDock() {
             if (!IsWindowVisible(h) || IsIconic(h) || apps::IsShellWindow(h) || shell::Nossa(h) || !apps::IsAppWindow(h)) continue;
             DWORD cl = 0; DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cl, sizeof(cl)); if (cl) continue;
             if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) continue;  // "sempre por cima" (players, utilitários)
+            if (varias && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != minha) continue;  // of another display
             top = h; break;
         }
         if (top && mesaNaFrente) {  // na mesa: só um app aberto agora há pouco (o Chrome que acabou de abrir pelo Dock)
@@ -948,7 +956,7 @@ bool WindowOverDock() {
 // Esconder agora? Sempre (ocultação comum) ou só com janela por cima (inteligente); o mouse na borda de baixo mostra.
 bool WantHidden() {
     POINT c; GetCursorPos(&c);
-    if (Pos() == 0 && shell::Setting(L"dock_seguir", L"1") != L"0") {
+    if (Pos() == 0 && !g_allMonitors && shell::Setting(L"dock_seguir", L"1") != L"0") {  // on every display there is nothing to follow
         HMONITOR cm = MonitorFromPoint(c, MONITOR_DEFAULTTONULL);
         MONITORINFO mi{ sizeof(mi) };
         if (cm && cm != DockMon() && GetMonitorInfoW(cm, &mi) && c.y >= mi.rcMonitor.bottom - 2) {
@@ -1186,6 +1194,17 @@ void DrawBadge(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* br, D2D1_RECT_F ib, 
 void Paint();
 void CALLBACK FgEvent(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
     if (obj != OBJID_WINDOW || !h) return;
+    {   // the desktop came to the front: on which display it was clicked (WindowOverDock)
+        HWND root = GetAncestor(h, GA_ROOTOWNER);
+        wchar_t cls[64] = {}; GetClassNameW(root ? root : h, cls, 64);
+        if (mesa::IsDeskClass(cls)) { POINT c; GetCursorPos(&c); g_deskMon = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST); }
+    }
+    if (!g_docks.empty()) {  // a Dock on every display: all of them follow the focus (raised layers, the active-app dash)
+        ForEachDock([] { if (g_magnify && View().mouseX >= 0 && !View().fullscreen) RaiseLayers(); });
+        if (App* a = apps::OfWindow(h)) g_seen[a->id] = NowFt();
+        if (shell::Setting(L"wacos_ui", L"1") != L"0") ForEachDock([] { if (View().icons && !View().fullscreen) Paint(); });
+        return;
+    }
     if (g_magnify && View().mouseX >= 0 && !View().fullscreen) RaiseLayers();
     if (App* a = apps::OfWindow(h)) {
         bool had = BadgeCount(*a) > 0;
@@ -2480,6 +2499,7 @@ void SyncDisplays() {
     // continua o Dock só na tela principal, como antes
     std::wstring selected = shell::Setting(L"dock_monitor", L"");
     g_allMonitors = selected == L"todos";
+    if (g_allMonitors && g_follow) { g_follow = nullptr; g_primaryDock.lastBg = {}; }  // it had followed the pointer away: back home
     std::vector<HMONITOR> monitors;
     if (g_allMonitors)
         EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM p) -> BOOL {
