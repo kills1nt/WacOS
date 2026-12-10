@@ -690,6 +690,7 @@ void ReloadSettings();  // o Ajustes do Sistema mudou tamanho, ampliação...
 void ApplyTheme();      // claro/escuro mudou
 void IconsChanged(bool repaint = true);    // o pacote de ícones mudou (tema Sequoia/Tahoe): solta os ícones guardados
 void SetFullscreen(bool on, HMONITOR monitor = nullptr);
+void Watch();           // once a second: auto/smart hiding that stopped looking starts again
 bool OnMonitor(HMONITOR monitor);
 int ReservedOn(HMONITOR monitor);
 void StopSecondary();

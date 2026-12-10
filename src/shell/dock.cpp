@@ -120,6 +120,7 @@ struct DockView {
     double lastFrame{};
     int hover = -1;
     int press = -1;
+    int watchMiss = 0;  // dock::Watch: seconds in a row the hiding was out of step
     bool dragging = false;
     bool dragOut = false;
     int dragTo = -1;
@@ -969,7 +970,16 @@ bool WantHidden() {
     // distância do ponteiro até a borda do Dock (embaixo, a de baixo; dos lados, a esquerda ou a direita)
     bool along = Vert() ? c.y >= mon.top && c.y < mon.bottom : c.x >= mon.left && c.x < mon.right;
     LONG dist = Pos() == 1 ? c.x - mon.left : Pos() == 2 ? mon.right - 1 - c.x : mon.bottom - 1 - c.y;
-    bool nearEdge = along && dist >= 0 && (dist <= 1 || (View().reveal > 0.5f && dist < (LONG)((View().bg.bottom - View().bg.top + MARGIN + 30) * sc)));
+    // Shown, it stays while the pointer is over it (the band of its height + 30). 12/2026: only ALONG the Dock, not the
+    // whole width of the screen: a maximised Slack with the pointer on its message box (bottom of the window) kept the
+    // Dock up over it until the pointer went over the Dock and away
+    bool overDock = true;
+    if (View().reveal > 0.5f && dist > 1) {
+        RECT d = ToScreenRect(View().bg);
+        LONG pad = (LONG)(20 * sc);
+        overDock = Vert() ? c.y >= d.top - pad && c.y <= d.bottom + pad : c.x >= d.left - pad && c.x <= d.right + pad;
+    }
+    bool nearEdge = along && dist >= 0 && (dist <= 1 || (View().reveal > 0.5f && overDock && dist < (LONG)((View().bg.bottom - View().bg.top + MARGIN + 30) * sc)));
     if (g_smart && GetTickCount() - View().coverAt >= 100) { View().coverAt = GetTickCount(); View().covered = WindowOverDock(); }
     return (!g_smart || View().covered) && !nearEdge && View().press < 0;
 }
@@ -2591,6 +2601,29 @@ void dock::Update() {
         View().lastFrame = 0;
         if (View().icons && Animating()) ui::FrameClock(View().icons, WM_DOCKFRAME, true);
         Paint();
+    });
+}
+
+// 12/2026, once a second (main.cpp): smart/auto hiding that stopped looking. The owner saw the Dock stay over a maximised
+// Slack until the pointer passed over it: the 100 ms check (TIMER_HIDECHECK) or the frames had stopped with the Dock out
+// of step with what it should be. Whatever stopped them, this starts the frames again; the log says when it had to.
+void dock::Watch() {
+    if (!g_autohide || g_desligado) return;
+    ForEachDock([] {
+        if (!View().icons || View().fullscreen || View().dragging || View().resizing || ctxmenu::IsOpen()) return;
+        View().coverAt = 0;  // a fresh look at the windows, not the one cached for 100 ms
+        const bool want = WantHidden();
+        const bool settled = want == View().hidden && View().reveal == (want ? 0.f : 1.f);
+        if (settled) { View().watchMiss = 0; return; }
+        // one second out of step is normal mid-animation; two in a row is not
+        if (++View().watchMiss < 2) return;
+        View().watchMiss = 0;
+        Log(L"Dock: ocultação parada (quer %ls, está %ls, revelado %.2f, aperto %d): retomada", want ? L"escondido" : L"à mostra",
+            View().hidden ? L"escondido" : L"à mostra", View().reveal, View().press);
+        if (View().press >= 0 && GetCapture() != View().icons) View().press = -1;  // a press whose release never came
+        KillTimer(View().icons, TIMER_HIDECHECK);
+        ui::FrameClock(View().icons, WM_DOCKFRAME, false);
+        ui::FrameClock(View().icons, WM_DOCKFRAME, true);
     });
 }
 

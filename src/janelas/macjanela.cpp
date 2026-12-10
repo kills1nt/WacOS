@@ -1099,6 +1099,14 @@ void ApplyColors(Info* in);
 void PaintNC(Info* in) {
     if (in->custom || !in->rgn.cx) return;
     HWND h = in->owner;
+    {   // 12/2026: our region has its own corner; a round one asked by the app (NVIDIA App, once it loads) makes DWM draw its
+        // corner and border on the whole window rect, 8 px outside what is visible (see ApplyRegion)
+        DWORD cur = 0;
+        if (!IsZoomed(h) && SUCCEEDED(DwmGetWindowAttribute(h, 33, &cur, sizeof(cur))) && cur != 1) {
+            DWORD square = 1; DwmSetWindowAttribute(h, 33, &square, sizeof(square));
+            COLORREF none = 0xFFFFFFFE; DwmSetWindowAttribute(h, 34, &none, sizeof(none));
+        }
+    }
     HDC dc = GetWindowDC(h);
     if (!dc) return;
     RECT wr; GetWindowRect(h, &wr);
@@ -1402,7 +1410,19 @@ void ApplyRegion(Info* in) {
     }
     RECT wr; GetWindowRect(h, &wr);
     SIZE sz{ wr.right - wr.left, wr.bottom - wr.top };
-    if (sz.cx == in->rgn.cx && sz.cy == in->rgn.cy) return;
+    if (sz.cx == in->rgn.cx && sz.cy == in->rgn.cy) {
+        // 12/2026: the region stays, but the square corner may not have: Attach asked for the round one right after the
+        // first region (and an app may ask again). With the frame off, DWM draws that rounded corner and its border on the
+        // WHOLE window rect, 8 px outside what is visible: a grey outline with the wallpaper between it and the window
+        // (the "semi-transparent frame" around the NVIDIA App)
+        DWORD cur = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(h, 33, &cur, sizeof(cur))) && cur != 1) {
+            DWORD square = 1; DwmSetWindowAttribute(h, 33, &square, sizeof(square));
+            COLORREF none = 0xFFFFFFFE; DwmSetWindowAttribute(h, 34, &none, sizeof(none));
+            RedrawWindow(h, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);  // DWM redrew the old caption with it
+        }
+        return;
+    }
     int l, t, rr, b;
     Insets(in, l, t, rr, b);
     // por dentro do arco: a borda suavizada (UpdateCorners) cobre o que sobra
@@ -2552,7 +2572,7 @@ LRESULT CALLBACK OwnerProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_P
     static UINT msgSettings = RegisterWindowMessageW(L"ShellAjustesMudaram");  // tema trocado (Leopard, Tahoe…): redesenha já
     if (m == msgSettings && msgSettings) {
         semaforo::Ler(true); TemaTahoe(true); ApplyColors(in);
-        if (!in->custom) { DWORD c2 = leopard::On() ? 3 : 2; DwmSetWindowAttribute(h, 33, &c2, sizeof(c2)); }
+        if (!in->custom && !in->rgn.cx) { DWORD c2 = leopard::On() ? 3 : 2; DwmSetWindowAttribute(h, 33, &c2, sizeof(c2)); }
         // o tema pode ter mudado a altura da barra (Leopard: 22): refaz a moldura e reposiciona a faixa
         SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         Paint(in);
@@ -2647,9 +2667,10 @@ LRESULT CALLBACK OwnerProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_P
     // its own title, icon and the Windows buttons, under our bar, next to our buttons ("buttons on top of each other").
     // Also after a resize (the stale caption came back each time the window changed size), once it settles: a timer.
     const UINT_PTR FRAME_TIMER = 0x4D4D46;
-    if (m == WM_TIMER && w == FRAME_TIMER) {
-        KillTimer(h, FRAME_TIMER);
+    if (m == WM_TIMER && (w == FRAME_TIMER || w == FRAME_TIMER + 1)) {
+        KillTimer(h, w);
         if (!in->custom && IsWindowVisible(h) && !IsIconic(h)) {
+            ApplyRegion(in);  // also puts back the square corner if the app asked for a round one (NVIDIA App does, once shown)
             if (in->frameShown) SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             in->frameShown = false;
             RedrawWindow(h, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
@@ -2659,7 +2680,7 @@ LRESULT CALLBACK OwnerProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_P
     if (m == WM_WINDOWPOSCHANGED && !in->custom) {
         auto* wp = (WINDOWPOS*)l;
         if (wp->flags & SWP_SHOWWINDOW) in->frameShown = true;
-        if ((wp->flags & SWP_SHOWWINDOW) || !(wp->flags & SWP_NOSIZE)) SetTimer(h, FRAME_TIMER, 150, nullptr);
+        if ((wp->flags & SWP_SHOWWINDOW) || !(wp->flags & SWP_NOSIZE) || !(wp->flags & SWP_NOMOVE)) SetTimer(h, FRAME_TIMER, 150, nullptr);
     }
     switch (m) {
     case WM_WINDOWPOSCHANGED: {
@@ -2784,7 +2805,7 @@ LRESULT CALLBACK OwnerProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_P
             // e a barra só voltavam num WM_SIZE/timer depois). Refaz o recorte e a barra já ao mostrar.
             if (!in->custom && !IsIconic(h)) { ApplyRegion(in); Paint(in); }
             PlaceOverlay(in); UpdateShadow(in);
-            if (!in->custom) { in->frameShown = true; SetTimer(h, 0x4D4D46 /* FRAME_TIMER */, 150, nullptr); }  // the frame as it is now, not the stale one
+            if (!in->custom) { in->frameShown = true; SetTimer(h, 0x4D4D46 /* FRAME_TIMER */, 150, nullptr); SetTimer(h, 0x4D4D47, 1500, nullptr); }  // the frame as it is now, not the stale one
         }
         return r;
     }
@@ -2961,7 +2982,9 @@ void Attach(HWND h, int mode) {
         in->overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"MacJanelaBarra", L"", WS_POPUP, 0, 0, 1, 1, h, nullptr, g_mod, nullptr);
     if (in->overlay) { SetWindowLongPtrW(in->overlay, GWLP_USERDATA, (LONG_PTR)in); in->fastUntil = GetTickCount() + 900; SetTimer(in->overlay, 1, 16, nullptr); }
     DWORD corner = leopard::On() ? 3 : 2;  // DWMWCP_ROUND (Leopard: ROUNDSMALL, o canto pequeno do 10.5); mesmo em apps que pedem cantos retos
-    DwmSetWindowAttribute(h, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+    // (not over our region: it has its own corner, and DWM's round one would sit on the whole window rect, see ApplyRegion)
+    if (!in->rgn.cx) DwmSetWindowAttribute(h, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+    if (!in->custom) { SetTimer(h, 0x4D4D46, 150, nullptr); SetTimer(h, 0x4D4D47, 1500, nullptr); }  // FRAME_TIMER (+1: the app settled)
     // A sombra antiga do Windows (CS_DROPSHADOW, comum em diálogos) é do retângulo inteiro da janela:
     // aparecia como um retângulo escuro de bordas retas em volta do recorte. Fica só a nossa.
     ULONG_PTR cs = GetClassLongPtrW(h, GCL_STYLE);
@@ -2985,7 +3008,7 @@ void Attach(HWND h, int mode) {
 }
 
 void Detach(HWND h, Info* in) {
-    KillTimer(h, 0x4D4D46);  // FRAME_TIMER (OwnerProc)
+    KillTimer(h, 0x4D4D46); KillTimer(h, 0x4D4D47);  // FRAME_TIMER (OwnerProc)
     controles::Unstyle(h);
     if (in->thGrupo) { DwmUnregisterThumbnail(in->thGrupo); in->thGrupo = nullptr; }
     if (in->thSeta) { DwmUnregisterThumbnail(in->thSeta); in->thSeta = nullptr; }
