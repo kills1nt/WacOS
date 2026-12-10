@@ -182,6 +182,7 @@ struct Info {
     DWORD sizeAt = 0;            // barra própria: quando mudou de tamanho (maximizar, restaurar): SampleBar espera 700 ms
     bool remedir = false;        // a medição pediu outra (o Chrome refaz a linha): o fim dela não pode apagar o pedido
     POINT lastPos{ INT_MIN, INT_MIN };  // onde a janela estava (barra própria: a faixa só anda junto ao arrastar)
+    bool frameShown = false;            // shown since the last frame refresh (FRAME_TIMER): the frame is rebuilt too
     // janela de ferramenta com barra (plug-ins VST do Ableton e afins): barra escura compacta, como as janelas de
     // plug-in no Mac (botões menores, título cinza no meio), sem pegar a cor do app
     bool tool = false;
@@ -2641,6 +2642,25 @@ LRESULT CALLBACK OwnerProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_P
         else if ((in->style & WS_MAXIMIZEBOX) || in->zoomed) ToggleZoom(in);
         return 1;
     }
+    // 12/2026: the Windows frame refreshed once more after the window shows or (un)maximises. An app that keeps its
+    // window hidden while it is hooked (NVIDIA App, from the tray) came back with the stale caption DWM drew before:
+    // its own title, icon and the Windows buttons, under our bar, next to our buttons ("buttons on top of each other").
+    // Also after a resize (the stale caption came back each time the window changed size), once it settles: a timer.
+    const UINT_PTR FRAME_TIMER = 0x4D4D46;
+    if (m == WM_TIMER && w == FRAME_TIMER) {
+        KillTimer(h, FRAME_TIMER);
+        if (!in->custom && IsWindowVisible(h) && !IsIconic(h)) {
+            if (in->frameShown) SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            in->frameShown = false;
+            RedrawWindow(h, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+        }
+        return 0;
+    }
+    if (m == WM_WINDOWPOSCHANGED && !in->custom) {
+        auto* wp = (WINDOWPOS*)l;
+        if (wp->flags & SWP_SHOWWINDOW) in->frameShown = true;
+        if ((wp->flags & SWP_SHOWWINDOW) || !(wp->flags & SWP_NOSIZE)) SetTimer(h, FRAME_TIMER, 150, nullptr);
+    }
     switch (m) {
     case WM_WINDOWPOSCHANGED: {
         LRESULT r = DefSubclassProc(h, m, w, l);
@@ -2764,6 +2784,7 @@ LRESULT CALLBACK OwnerProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_P
             // e a barra só voltavam num WM_SIZE/timer depois). Refaz o recorte e a barra já ao mostrar.
             if (!in->custom && !IsIconic(h)) { ApplyRegion(in); Paint(in); }
             PlaceOverlay(in); UpdateShadow(in);
+            if (!in->custom) { in->frameShown = true; SetTimer(h, 0x4D4D46 /* FRAME_TIMER */, 150, nullptr); }  // the frame as it is now, not the stale one
         }
         return r;
     }
@@ -2964,6 +2985,7 @@ void Attach(HWND h, int mode) {
 }
 
 void Detach(HWND h, Info* in) {
+    KillTimer(h, 0x4D4D46);  // FRAME_TIMER (OwnerProc)
     controles::Unstyle(h);
     if (in->thGrupo) { DwmUnregisterThumbnail(in->thGrupo); in->thGrupo = nullptr; }
     if (in->thSeta) { DwmUnregisterThumbnail(in->thSeta); in->thSeta = nullptr; }
